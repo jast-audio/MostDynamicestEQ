@@ -162,6 +162,57 @@ fn ballistics_step_response_times() {
 }
 
 #[test]
+fn vca_ballistics_is_stable_at_every_sample_rate_and_fast_time() {
+    for fs in [44_100.0, 96_000.0, 192_000.0, 768_000.0] {
+        for time_ms in [0.05, 0.1, 5.0] {
+            let mut b = Ballistics::new(time_ms, time_ms, BallisticsShape::Vca, fs);
+            for _ in 0..(fs * 0.05) as usize {
+                let y = b.process(12.0);
+                assert!(
+                    y.is_finite() && y.abs() <= 20.0,
+                    "VCA ballistics unstable at fs={fs}, t={time_ms} ms: {y}"
+                );
+            }
+            approx(b.value(), 12.0, 0.1, &format!("VCA settled at fs={fs}, t={time_ms} ms"));
+        }
+    }
+}
+
+#[test]
+fn vca_compressor_with_peak_detector_does_not_pump_or_boost() {
+    // Regression: at minimum attack and a slow release a peak detector on a high-frequency
+    // signal used to pump the under-damped VCA tracker until the reduction ran away negative and
+    // the band gain was clamped at +36 dB.
+    let fs = 44_100.0;
+    let mut p = fast_params(DynamicsMode::DownwardCompression);
+    p.threshold_db = -3.0;
+    p.ratio = 8.0;
+    p.attack_ms = 0.05;
+    p.release_ms = 100.0;
+    p.shape = BallisticsShape::Vca;
+    p.max_range_db = 12.0;
+    let mut matrix = SidechainMatrix::own(1);
+    matrix.set_level_source(0, 1.0, DetectorMode::Peak);
+    let mut unit = DynamicsUnit::new(p, &matrix, fs);
+    let freq = 8000.0;
+    let mut min_r = f64::INFINITY;
+    let mut max_r = f64::NEG_INFINITY;
+    for i in 0..(fs as usize) {
+        let x = 0.8 * (2.0 * PI * freq * i as f64 / fs).sin();
+        let r = unit.process(&[x]);
+        assert!(r.is_finite(), "non-finite reduction at sample {i}");
+        min_r = min_r.min(r);
+        max_r = max_r.max(r);
+    }
+    // Downward compression may only cut; a small undershoot is allowed but it must not approach
+    // the +36 dB clamp or even the 12 dB max range.
+    assert!(min_r > -1.0, "downward compression boosted by {} dB", -min_r);
+    assert!(max_r < 12.0 + 1e-9, "reduction exceeded max range: {max_r}");
+    // The signal is well above the -3 dB threshold, so compression must actually be engaged.
+    assert!(max_r > 0.3, "compressor disengaged: max reduction {max_r}");
+}
+
+#[test]
 fn ballistics_attack_release_direction_and_reset() {
     // Attack while the target rises, release while it falls.
     let mut b = Ballistics::new(5.0, 200.0, BallisticsShape::Exponential, FS);

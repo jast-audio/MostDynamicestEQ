@@ -626,7 +626,7 @@ impl BandParamSet {
             dyn_knee: FloatParam::new(name("Knee"), d.knee_db as f32, FloatRange::Linear { min: 0.0, max: 24.0 })
                 .with_unit(" dB")
                 .with_step_size(0.01),
-            dyn_attack: FloatParam::new(name("Attack"), d.attack_ms as f32, FloatRange::Skewed { min: 0.05, max: 500.0, factor: FloatRange::skew_factor(-2.0) })
+            dyn_attack: FloatParam::new(name("Attack"), d.attack_ms as f32, FloatRange::Skewed { min: 0.02, max: 500.0, factor: FloatRange::skew_factor(-2.0) })
                 .with_unit(" ms")
                 .with_step_size(0.01),
             dyn_release: FloatParam::new(name("Release"), d.release_ms as f32, FloatRange::Skewed { min: 1.0, max: 5000.0, factor: FloatRange::skew_factor(-2.0) })

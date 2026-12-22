@@ -138,6 +138,9 @@ impl BallisticsShape {
 
 const LN9: f64 = 2.197_224_577_361_893;
 
+/// Damping ratio of the VCA/FET second-order tracker.
+const VCA_ZETA: f64 = 0.55;
+
 /// Precomputed smoothing coefficients for one time constant (attack or release). `t` is the
 /// 10 %–90 % step time in seconds; coefficients depend on the sample rate, so they are computed
 /// when parameters change and never per sample.
@@ -149,18 +152,39 @@ struct BallisticsCoeffs {
     opto_a: f64,
     /// Opto cascade: second stage `1 − exp(−LN9/(0.6·t·fs))`.
     opto_b: f64,
-    /// VCA/FET tracker natural frequency `1.9 / t`.
+    /// VCA/FET tracker natural frequency `1.9 / t` (rad/s).
     w: f64,
+    /// VCA/FET exact step transition matrix for `[error, velocity]` over one sample. The
+    /// continuous second-order system is integrated exactly so the tracker stays stable at every
+    /// sample rate and time constant (explicit integration became unstable once `w·dt` grew).
+    vca: [[f64; 2]; 2],
 }
 
 impl BallisticsCoeffs {
     fn new(t: f64, fs: f64) -> Self {
         let c = |frac: f64| 1.0 - (-LN9 / (frac * t * fs)).exp();
+        // VCA/FET tracker natural frequency `1.9 / t`, critically-ish damped (ζ = VCA_ZETA).
+        let w = 1.9 / t;
+        let dt = 1.0 / fs;
+        let wd = w * (1.0 - VCA_ZETA * VCA_ZETA).sqrt();
+        let decay = (-VCA_ZETA * w * dt).exp();
+        let cos = (wd * dt).cos();
+        let sin = (wd * dt).sin();
+        // e(t) = exp(-ζωt) (e0 cos(ωd t) + (v0 + ζω e0) sin(ωd t) / ωd)
+        // v(t) = exp(-ζωt) (v0 cos(ωd t) - (ω² e0 + ζω v0) sin(ωd t) / ωd)
+        let a = decay * cos;
+        let b = decay * sin / wd;
+        let zw = VCA_ZETA * w;
+        let vca = [
+            [a + b * zw, b],
+            [-b * w * w, a - b * zw],
+        ];
         Self {
             exp: c(1.0),
             opto_a: c(0.4),
             opto_b: c(0.6),
-            w: 1.9 / t,
+            w,
+            vca,
         }
     }
 }
@@ -176,7 +200,6 @@ impl BallisticsCoeffs {
 #[derive(Clone, Debug)]
 pub struct Ballistics {
     sample_rate: f64,
-    dt: f64,
     shape: BallisticsShape,
     attack: BallisticsCoeffs,
     release: BallisticsCoeffs,
@@ -195,7 +218,6 @@ impl Ballistics {
         let fs = sample_rate.max(1.0);
         let mut b = Self {
             sample_rate: fs,
-            dt: 1.0 / fs,
             shape,
             attack: BallisticsCoeffs::new(attack_ms.max(0.01) * 1e-3, fs),
             release: BallisticsCoeffs::new(release_ms.max(0.01) * 1e-3, fs),
@@ -238,6 +260,7 @@ impl Ballistics {
         // still moving away from zero in the direction of the overshoot) and switches to release
         // only once it turns back. Without this hysteresis the velocity accumulated during a fast
         // attack would carry into a slow release and the envelope would run away.
+        let prev_dir = self.dir;
         let attacking = match self.shape {
             BallisticsShape::Vca => {
                 let want_attack = target.abs() > self.y.abs();
@@ -249,6 +272,15 @@ impl Ballistics {
             _ => target.abs() > self.y.abs(),
         };
         let c = if attacking { &self.attack } else { &self.release };
+        if self.shape == BallisticsShape::Vca && prev_dir != 0 && (prev_dir > 0) != attacking {
+            // Switching between the fast attack and slow release oscillators changes the natural
+            // frequency (and thus the scale of the velocity coordinate). Rescale the velocity so
+            // it stays consistent with the new oscillator; otherwise fast-attack velocity carries
+            // into a slow release and can pump the under-damped tracker (e.g. a peak detector on a
+            // high-frequency signal, escalating to a clamped ±36 dB adjustment).
+            let prev_w = if prev_dir > 0 { self.attack.w } else { self.release.w };
+            self.vel *= c.w / prev_w;
+        }
         match self.shape {
             BallisticsShape::Exponential => {
                 self.y += (target - self.y) * c.exp;
@@ -258,12 +290,14 @@ impl Ballistics {
                 self.y += (self.aux - self.y) * c.opto_b;
             }
             BallisticsShape::Vca => {
-                // Semi-implicit Euler on y'' + 2ζω y' + ω²(y − target) = 0.
-                const ZETA: f64 = 0.55;
-                let w = c.w;
-                let dt = self.dt;
-                self.vel += dt * w * (w * (target - self.y) - 2.0 * ZETA * self.vel);
-                self.y += dt * self.vel;
+                // Exact one-sample step of y'' + 2ζω y' + ω²(y − target) = 0 around the held
+                // target. Error `e = y − target` and velocity form the state; the precomputed
+                // matrix includes the decay and oscillation over one sample.
+                let e = self.y - target;
+                let v = self.vel;
+                let m = &c.vca;
+                self.y = target + m[0][0] * e + m[0][1] * v;
+                self.vel = m[1][0] * e + m[1][1] * v;
             }
         }
         self.y

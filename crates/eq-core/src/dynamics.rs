@@ -138,18 +138,48 @@ impl BallisticsShape {
 
 const LN9: f64 = 2.197_224_577_361_893;
 
+/// Precomputed smoothing coefficients for one time constant (attack or release). `t` is the
+/// 10 %–90 % step time in seconds; coefficients depend on the sample rate, so they are computed
+/// when parameters change and never per sample.
+#[derive(Clone, Copy, Debug)]
+struct BallisticsCoeffs {
+    /// Exponential single pole: `1 − exp(−LN9/(t·fs))`.
+    exp: f64,
+    /// Opto cascade: first stage `1 − exp(−LN9/(0.4·t·fs))`.
+    opto_a: f64,
+    /// Opto cascade: second stage `1 − exp(−LN9/(0.6·t·fs))`.
+    opto_b: f64,
+    /// VCA/FET tracker natural frequency `1.9 / t`.
+    w: f64,
+}
+
+impl BallisticsCoeffs {
+    fn new(t: f64, fs: f64) -> Self {
+        let c = |frac: f64| 1.0 - (-LN9 / (frac * t * fs)).exp();
+        Self {
+            exp: c(1.0),
+            opto_a: c(0.4),
+            opto_b: c(0.6),
+            w: 1.9 / t,
+        }
+    }
+}
+
 /// Gain-reduction smoothing. Attack applies while the target reduction is rising (more cut, or
 /// less boost); release applies while it falls (recovering from a cut, or boosting more).
 ///
 /// Times are 10 %–90 % step-response times in milliseconds. `Exponential` uses one pole;
 /// `Opto` cascades two poles with 0.4/0.6 of the time each; `Vca` is an under-damped second-order
 /// tracker (ζ = 0.55) with its natural frequency chosen for a similar 10–90 % time.
+///
+/// The per-sample `process` only integrates the precomputed [`BallisticsCoeffs`].
 #[derive(Clone, Debug)]
 pub struct Ballistics {
     sample_rate: f64,
-    attack_ms: f64,
-    release_ms: f64,
+    dt: f64,
     shape: BallisticsShape,
+    attack: BallisticsCoeffs,
+    release: BallisticsCoeffs,
     /// Output (dB).
     y: f64,
     /// Second stage of the Opto cascade.
@@ -162,11 +192,13 @@ pub struct Ballistics {
 
 impl Ballistics {
     pub fn new(attack_ms: f64, release_ms: f64, shape: BallisticsShape, sample_rate: f64) -> Self {
+        let fs = sample_rate.max(1.0);
         let mut b = Self {
-            sample_rate: sample_rate.max(1.0),
-            attack_ms: attack_ms.max(0.01),
-            release_ms: release_ms.max(0.01),
+            sample_rate: fs,
+            dt: 1.0 / fs,
             shape,
+            attack: BallisticsCoeffs::new(attack_ms.max(0.01) * 1e-3, fs),
+            release: BallisticsCoeffs::new(release_ms.max(0.01) * 1e-3, fs),
             y: 0.0,
             aux: 0.0,
             vel: 0.0,
@@ -183,9 +215,11 @@ impl Ballistics {
         self.dir = 0;
     }
 
+    /// Update the times and shape; precomputes the smoothing coefficients for the next samples.
     pub fn set(&mut self, attack_ms: f64, release_ms: f64, shape: BallisticsShape) {
-        self.attack_ms = attack_ms.max(0.01);
-        self.release_ms = release_ms.max(0.01);
+        let fs = self.sample_rate;
+        self.attack = BallisticsCoeffs::new(attack_ms.max(0.01) * 1e-3, fs);
+        self.release = BallisticsCoeffs::new(release_ms.max(0.01) * 1e-3, fs);
         self.shape = shape;
     }
 
@@ -214,25 +248,20 @@ impl Ballistics {
             }
             _ => target.abs() > self.y.abs(),
         };
-        let t = if attacking { self.attack_ms } else { self.release_ms } * 1e-3;
-        let fs = self.sample_rate;
+        let c = if attacking { &self.attack } else { &self.release };
         match self.shape {
             BallisticsShape::Exponential => {
-                let c = 1.0 - (-LN9 / (t * fs)).exp();
-                self.y += (target - self.y) * c;
+                self.y += (target - self.y) * c.exp;
             }
             BallisticsShape::Opto => {
-                let ca = 1.0 - (-LN9 / (0.4 * t * fs)).exp();
-                let cb = 1.0 - (-LN9 / (0.6 * t * fs)).exp();
-                self.aux += (target - self.aux) * ca;
-                self.y += (self.aux - self.y) * cb;
+                self.aux += (target - self.aux) * c.opto_a;
+                self.y += (self.aux - self.y) * c.opto_b;
             }
             BallisticsShape::Vca => {
                 // Semi-implicit Euler on y'' + 2ζω y' + ω²(y − target) = 0.
                 const ZETA: f64 = 0.55;
-                const OMEGA_FACTOR: f64 = 1.9;
-                let w = OMEGA_FACTOR / t;
-                let dt = 1.0 / fs;
+                let w = c.w;
+                let dt = self.dt;
                 self.vel += dt * w * (w * (target - self.y) - 2.0 * ZETA * self.vel);
                 self.y += dt * self.vel;
             }
@@ -259,21 +288,43 @@ impl Default for DetectorMode {
     }
 }
 
+/// RMS one-pole coefficient `exp(−1/(τ·fs))` for a detector mode (0 for Peak).
+fn rms_coeff(mode: DetectorMode, fs: f64) -> f64 {
+    match mode {
+        DetectorMode::Peak => 0.0,
+        DetectorMode::Rms { window_ms } => {
+            let tau = window_ms.max(0.05) * 1e-3;
+            (-1.0 / (tau * fs)).exp()
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Detector {
     pub mode: DetectorMode,
     sample_rate: f64,
     /// Mean-square state for RMS mode.
     state: f64,
+    /// RMS smoothing coefficient derived from `mode` (precomputed, never per sample).
+    coeff: f64,
 }
 
 impl Detector {
     pub fn new(mode: DetectorMode, sample_rate: f64) -> Self {
+        let fs = sample_rate.max(1.0);
         Self {
             mode,
-            sample_rate: sample_rate.max(1.0),
+            sample_rate: fs,
             state: 0.0,
+            coeff: rms_coeff(mode, fs),
         }
+    }
+
+    /// Change the detector mode; the RMS coefficient is recomputed from the stored sample rate,
+    /// the RMS state is kept.
+    pub fn set_mode(&mut self, mode: DetectorMode) {
+        self.mode = mode;
+        self.coeff = rms_coeff(mode, self.sample_rate);
     }
 
     pub fn reset(&mut self) {
@@ -286,9 +337,8 @@ impl Detector {
     pub fn process(&mut self, x: f64) -> f64 {
         let level = match self.mode {
             DetectorMode::Peak => x.abs(),
-            DetectorMode::Rms { window_ms } => {
-                let tau = (window_ms.max(0.05)) * 1e-3;
-                let c = (-1.0 / (tau * self.sample_rate)).exp();
+            DetectorMode::Rms { .. } => {
+                let c = self.coeff;
                 self.state = c * self.state + (1.0 - c) * x * x;
                 self.state.max(0.0).sqrt()
             }

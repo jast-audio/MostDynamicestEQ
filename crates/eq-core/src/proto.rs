@@ -436,8 +436,10 @@ pub fn butterworth_db(order: usize, omega: f64) -> f64 {
 const MAX_BIQUADS: usize = MAX_BELL_ORDER;
 
 /// Real-time filter for the gain-like band types (bell, low/high shelf, tilt) whose gain control
-/// may change every sample (dynamics). The filter coefficients are recomputed from the control
-/// value on each call (a few dozen flops; no allocation, fixed state arrays).
+/// may change every sample (dynamics). The coefficient cascade for a control value is designed
+/// once and cached, so a constant or slowly moving control value (e.g. dynamics enabled but
+/// below threshold, or a slow release) costs only the biquad recurrences; the cache is
+/// invalidated whenever `value` changes. No allocation; fixed state arrays.
 ///
 /// With a constant control value the output is identical to the corresponding static band from
 /// [`design_band`]. `value` is the gain in dB for bell/shelves and the maximum tilt gain in dB
@@ -454,16 +456,13 @@ pub struct GainBandFilter {
     odd: bool,
     /// Scaled Butterworth section Qs for shelves.
     qs: [f64; MAX_BIQUADS],
-    bi: [StageState; MAX_BIQUADS],
-    one: StageState,
-    tilt: [StageState; 2],
-    /// Cached stage for the last Tilt control value; avoids recomputing coefficients when
-    /// the control is constant (e.g. dynamics enabled but below threshold).
-    cache: Option<(f64, Stage)>,
-    /// Cached biquad cascade for the last Bell control value.
-    bell_cache: Option<f64>,
-    bell_stages: [Stage; MAX_BIQUADS],
-    bell_count: usize,
+    /// Cascade designed for `last_value`, its stage states, and the branch gain (linear gain
+    /// `G` for the low shelf; 1 otherwise).
+    last_value: Option<f64>,
+    stages: [Stage; MAX_BIQUADS],
+    count: usize,
+    gain: f64,
+    states: [StageState; MAX_BIQUADS],
 }
 
 impl GainBandFilter {
@@ -488,13 +487,11 @@ impl GainBandFilter {
             sections: sections.min(MAX_BIQUADS),
             odd: order % 2 == 1 && matches!(p.kind, BandKind::LowShelf | BandKind::HighShelf),
             qs,
-            bi: [StageState::default(); MAX_BIQUADS],
-            one: StageState::default(),
-            tilt: [StageState::default(); 2],
-            cache: None,
-            bell_cache: None,
-            bell_stages: [Stage::IDENTITY; MAX_BIQUADS],
-            bell_count: 0,
+            last_value: None,
+            stages: [Stage::IDENTITY; MAX_BIQUADS],
+            count: 0,
+            gain: 1.0,
+            states: [StageState::default(); MAX_BIQUADS],
         }
     }
 
@@ -505,75 +502,71 @@ impl GainBandFilter {
         let new = Self::new(params, sample_rate);
         let same_layout = self.kind == new.kind && self.sections == new.sections && self.odd == new.odd;
         if same_layout {
-            let bi = self.bi;
-            let one = self.one;
-            let tilt = self.tilt;
+            let states = self.states;
             *self = new;
-            self.bi = bi;
-            self.one = one;
-            self.tilt = tilt;
+            self.states = states;
         } else {
             *self = new;
         }
     }
 
     pub fn reset(&mut self) {
-        self.bi = [StageState::default(); MAX_BIQUADS];
-        self.one = StageState::default();
-        self.tilt = [StageState::default(); 2];
+        self.states = [StageState::default(); MAX_BIQUADS];
     }
 
-    /// Process one sample with the current control value (gain in dB, or tilt in dB/oct).
+    /// Design the stage cascade for `value` unless it is already cached.
     #[inline]
-    pub fn process(&mut self, x: f64, value: f64) -> f64 {
+    fn design_value(&mut self, value: f64) {
+        if self.last_value == Some(value) {
+            return;
+        }
+        self.last_value = Some(value);
+        self.gain = 1.0;
         let gamma = self.gamma;
         match self.kind {
             BandKind::Bell => {
-                if self.bell_cache != Some(value) {
-                    let g = 10f64.powf(value / 20.0);
-                    self.bell_count = bell_stages_into(self.sections.max(1), self.q_user, g, gamma, &mut self.bell_stages);
-                    self.bell_cache = Some(value);
-                }
-                let mut v = x;
-                for k in 0..self.bell_count {
-                    v = self.bell_stages[k].process(&mut self.bi[k], v);
-                }
-                v
+                let g = 10f64.powf(value / 20.0);
+                self.count = bell_stages_into(self.sections.max(1), self.q_user, g, gamma, &mut self.stages);
             }
             BandKind::LowShelf | BandKind::HighShelf => {
                 let high = self.kind == BandKind::HighShelf;
                 let order = (self.sections * 2 + usize::from(self.odd)).max(1) as f64;
                 let g = 10f64.powf(value / 20.0);
                 let r = g.powf(1.0 / (2.0 * order));
-                let mut v = x;
                 for k in 0..self.sections {
-                    let st = bilinear_stage(shelf_section(self.qs[k], r, high), gamma);
-                    v = st.process(&mut self.bi[k], v);
+                    self.stages[k] = bilinear_stage(shelf_section(self.qs[k], r, high), gamma);
                 }
                 if self.odd {
-                    let st = bilinear_stage(shelf_first_order(r, high), gamma);
-                    v = st.process(&mut self.one, v);
+                    self.stages[self.sections] = bilinear_stage(shelf_first_order(r, high), gamma);
                 }
-                if high {
-                    v
-                } else {
-                    v * g
+                self.count = self.sections + usize::from(self.odd);
+                if !high {
+                    self.gain = g;
                 }
             }
             BandKind::Tilt => {
-                if self.cache.map(|(v, _)| v) != Some(value) {
-                    let (_, proto) = tilt_prototype(value);
-                    self.cache = Some((value, bilinear_stage(proto, gamma)));
+                let (n, proto) = tilt_prototype(value);
+                let stage = bilinear_stage(proto, gamma);
+                let n = n.min(MAX_BIQUADS);
+                for slot in &mut self.stages[..n] {
+                    *slot = stage;
                 }
-                let st = self.cache.unwrap().1;
-                let (n, _) = tilt_sections(value);
-                let mut v = x;
-                for state in &mut self.tilt[..n] {
-                    v = st.process(state, v);
-                }
-                v
+                self.count = n;
             }
-            _ => x,
+            _ => {
+                self.count = 0;
+            }
         }
+    }
+
+    /// Process one sample with the current control value (gain in dB, or maximum tilt gain in dB).
+    #[inline]
+    pub fn process(&mut self, x: f64, value: f64) -> f64 {
+        self.design_value(value);
+        let mut v = x;
+        for k in 0..self.count {
+            v = self.stages[k].process(&mut self.states[k], v);
+        }
+        v * self.gain
     }
 }

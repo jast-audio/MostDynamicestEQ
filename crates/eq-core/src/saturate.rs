@@ -347,14 +347,30 @@ impl OsState {
     }
 }
 
-/// Per-channel saturator state. Coefficients are derived from `SaturatorParams` on each call
-/// (only cheap scalars); all buffers are preallocated.
+/// Boxed part of a [`Saturator`]: the oversampling state plus the linear gains derived from the
+/// last prepared [`SaturatorParams`], kept behind one `Box` so the `Saturator` value itself stays
+/// small (see the struct-size note on `Saturator`).
+#[derive(Clone, Debug)]
+struct SaturatorInner {
+    os: OsState,
+    /// Parameters `drive`/`out_gain`/`mix` were derived from (`None` before the first prepare).
+    prepared: Option<SaturatorParams>,
+    drive: f64,
+    out_gain: f64,
+    mix: f64,
+}
+
+/// Per-channel saturator state. The linear drive / trim / mix gains are derived from
+/// `SaturatorParams` once per parameter change (lazily in [`Saturator::process`], or explicitly
+/// via [`Saturator::prepare`]); the per-sample path only runs the nonlinearity and filters.
+/// All buffers are preallocated.
 #[derive(Clone, Debug)]
 pub struct Saturator {
-    // Boxed: the half-band filters and delay rings are ~5 KB, and Saturator is embedded by value
-    // in linear-phase engine states and per-band slots. Keeping it small avoids huge plugin
-    // structs (stack overflow when hosts build the plugin wrapper on a small thread stack).
-    os: Box<OsState>,
+    // Boxed: the half-band filters, delay rings and prepared-gain cache are ~5 KB, and Saturator
+    // is embedded by value in linear-phase engine states and per-band slots. Keeping it small
+    // avoids huge plugin structs (stack overflow when hosts build the plugin wrapper on a small
+    // thread stack); the size test asserts the boxed footprint.
+    inner: Box<SaturatorInner>,
     dc_x1: f64,
     dc_y1: f64,
     tape_mem: f64,
@@ -369,16 +385,32 @@ impl Default for Saturator {
 impl Saturator {
     pub fn new() -> Self {
         Self {
-            os: Box::new(OsState::new()),
+            inner: Box::new(SaturatorInner {
+                os: OsState::new(),
+                prepared: None,
+                drive: 1.0,
+                out_gain: 1.0,
+                mix: 1.0,
+            }),
             dc_x1: 0.0,
             dc_y1: 0.0,
             tape_mem: 0.0,
         }
     }
 
+    /// Precompute the linear gain factors for `p`. Cheap (two `powf`); `process` calls this
+    /// automatically when the parameters differ from the last prepared set.
+    pub fn prepare(&mut self, p: &SaturatorParams) {
+        let inner = &mut *self.inner;
+        inner.drive = 10f64.powf(p.drive_db / 20.0);
+        inner.out_gain = 10f64.powf(p.output_db / 20.0);
+        inner.mix = p.mix.clamp(0.0, 1.0);
+        inner.prepared = Some(*p);
+    }
+
     pub fn reset(&mut self) {
-        let factor = self.os.factor;
-        self.os.reset(factor.max(1));
+        let factor = self.inner.os.factor;
+        self.inner.os.reset(factor.max(1));
         self.dc_x1 = 0.0;
         self.dc_y1 = 0.0;
         self.tape_mem = 0.0;
@@ -422,9 +454,10 @@ impl Saturator {
         if !p.is_active() {
             return x;
         }
-        let drive = 10f64.powf(p.drive_db / 20.0);
-        let out_gain = 10f64.powf(p.output_db / 20.0);
-        let mix = p.mix.clamp(0.0, 1.0);
+        if self.inner.prepared != Some(*p) {
+            self.prepare(p);
+        }
+        let (drive, out_gain, mix) = (self.inner.drive, self.inner.out_gain, self.inner.mix);
         let factor = p.oversample.factor().clamp(1, MAX_FACTOR);
 
         if factor <= 1 {
@@ -433,8 +466,8 @@ impl Saturator {
             return y * out_gain;
         }
 
-        if self.os.factor != factor || !self.os.ready {
-            self.os.reset(factor);
+        if self.inner.os.factor != factor || !self.inner.os.ready {
+            self.inner.os.reset(factor);
         }
         let stages = stages_for(factor);
 
@@ -445,7 +478,7 @@ impl Saturator {
         for stage in 0..stages {
             let mut next = [0.0f64; MAX_FACTOR];
             for (i, &v) in buf[..len].iter().enumerate() {
-                let (a, b) = self.os.up_sample(stage, v);
+                let (a, b) = self.inner.os.up_sample(stage, v);
                 next[2 * i] = a;
                 next[2 * i + 1] = b;
             }
@@ -464,14 +497,14 @@ impl Saturator {
         for stage in (0..stages).rev() {
             let mut next = [0.0f64; MAX_FACTOR];
             for (i, pair) in buf[..len].chunks_exact(2).enumerate() {
-                next[i] = self.os.down_pair(stage, pair[0], pair[1]);
+                next[i] = self.inner.os.down_pair(stage, pair[0], pair[1]);
             }
             buf = next;
             len /= 2;
         }
-        let wet_base = self.os.pad(buf[0]);
+        let wet_base = self.inner.os.pad(buf[0]);
 
-        let dry = self.os.dry_delayed(x);
+        let dry = self.inner.os.dry_delayed(x);
         let y = dry * (1.0 - mix) + wet_base * mix;
         y * out_gain
     }

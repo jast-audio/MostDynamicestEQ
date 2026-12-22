@@ -1,0 +1,749 @@
+//! Graph coordinate mapping, hit zones, drawing and interaction (handles, drag, context menu,
+//! hover ghost, dB-range dropdown).
+
+use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+use eq_core::params::{F_MAX, F_MIN, GAIN_MAX_DB, Q_MAX, Q_MIN, TILT_MAX_GAIN_DB};
+use eq_core::{
+    audition_design, depth_from_reduction, design_band, effective_tilt_db_oct, effective_value_db, BandKind,
+    BandParams as CoreBandParams, NEUTRAL_Q,
+};
+use nice_plug::context::gui::GuiContext;
+
+use super::theme::{band_color, COL_BG, COL_GRID, COL_GRID_STRONG, COL_OVERALL, COL_TEXT};
+use super::widgets::set_f32;
+use super::EqUi;
+use crate::params::{PhaseModeParam, NUM_BANDS};
+/// Fraction of the graph height (from the bottom) that acts as the HP/LP hot strip.
+const BOTTOM_STRIP: f32 = 0.22;
+/// Fraction of the graph width on each side that acts as the shelf zone.
+const SIDE_ZONE: f32 = 0.3;
+
+/// Handle hit radius in pixels.
+const HANDLE_HIT_RADIUS: f32 = 14.0;
+/// Drawn handle radius (normal / selected or hovered).
+const HANDLE_RADIUS: f32 = 8.0;
+const HANDLE_RADIUS_ACTIVE: f32 = 9.5;
+
+/// Hover/click hot zone (which band kind a double-click in this region creates).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Zone {
+    LowPass,
+    HighPass,
+    LowShelf,
+    HighShelf,
+    Bell,
+}
+
+impl Zone {
+    fn kind(self) -> BandKind {
+        match self {
+            Zone::LowPass => BandKind::LowPass,
+            Zone::HighPass => BandKind::HighPass,
+            Zone::LowShelf => BandKind::LowShelf,
+            Zone::HighShelf => BandKind::HighShelf,
+            Zone::Bell => BandKind::Bell,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        self.kind().label()
+    }
+
+    /// Hover-ghost / freshly created band parameters for this zone at the cursor position.
+    fn params(self, freq: f64, gain_db: f64) -> CoreBandParams {
+        let kind = self.kind();
+        CoreBandParams {
+            kind,
+            freq,
+            gain_db: match kind {
+                BandKind::Bell | BandKind::LowShelf | BandKind::HighShelf => gain_db.clamp(-(GAIN_MAX_DB as f64), GAIN_MAX_DB as f64),
+                _ => 0.0,
+            },
+            q: NEUTRAL_Q,
+            slope_db_oct: kind.default_slope_db_oct(),
+        }
+        .clamped()
+    }
+}
+
+/// Selectable graph dB ranges (symmetric around 0 dB).
+const DB_RANGES: [f32; 4] = [12.0, 18.0, 24.0, 36.0];
+
+// Graph coordinate mapping
+// ---------------------------------------------------------------------------------------------
+
+fn x_to_freq(x: f32, rect: Rect) -> f64 {
+    let t = ((x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64;
+    F_MIN * (F_MAX / F_MIN).powf(t)
+}
+
+pub(super) fn freq_to_x(f: f64, rect: Rect) -> f32 {
+    let t = ((f.clamp(F_MIN, F_MAX) / F_MIN).ln() / (F_MAX / F_MIN).ln()) as f32;
+    rect.left() + t * rect.width()
+}
+
+fn y_to_db(y: f32, rect: Rect, range: f32) -> f32 {
+    let t = ((y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+    range * (1.0 - 2.0 * t)
+}
+
+fn db_to_y(db: f32, rect: Rect, range: f32) -> f32 {
+    rect.top() + rect.height() * (0.5 - 0.5 * db / range)
+}
+
+fn zone_at(pos: Pos2, rect: Rect) -> Zone {
+    let fx = (pos.x - rect.left()) / rect.width();
+    let fy = (pos.y - rect.top()) / rect.height();
+    if fy >= 1.0 - BOTTOM_STRIP && (fx < 1.0 / 3.0 || fx > 2.0 / 3.0) {
+        // Low frequencies are on the left: the bottom-left corner is the high-pass, the
+        // bottom-right corner the low-pass.
+        if fx < 1.0 / 3.0 {
+            Zone::HighPass
+        } else {
+            Zone::LowPass
+        }
+    } else if fx < SIDE_ZONE {
+        Zone::LowShelf
+    } else if fx > 1.0 - SIDE_ZONE {
+        Zone::HighShelf
+    } else {
+        Zone::Bell
+    }
+}
+
+// View data
+// ---------------------------------------------------------------------------------------------
+
+/// Inputs a cached band curve was computed from. Exact equality is intended: any change to the
+/// band parameters, sample rate, point count or live reduction invalidates the entry.
+#[derive(Clone, Copy, PartialEq)]
+struct CurveKey {
+    core: CoreBandParams,
+    fs_bits: u64,
+    points: usize,
+    /// Live reduction bits when the live dynamics curve is drawn (`None` for static curves).
+    live_r_bits: Option<u64>,
+    /// Dynamics max-range bits (used by depth curves when live dynamics are drawn).
+    max_range_bits: u64,
+}
+
+/// One cached curve: the key it was computed for, the dB samples and the live dynamics label.
+#[derive(Clone)]
+struct CachedCurve {
+    key: CurveKey,
+    curve: Vec<f32>,
+    dyn_label: Option<String>,
+}
+
+/// Per-band curve cache stored on `EqUi`: a band's curve is re-derived (`design_band` at every
+/// frequency point) only when its key changes, not on every repaint.
+#[derive(Default)]
+pub(super) struct CurveCache {
+    entries: [Option<CachedCurve>; NUM_BANDS],
+}
+
+impl CurveCache {
+    fn get(&self, band: usize, key: CurveKey) -> Option<&CachedCurve> {
+        self.entries[band].as_ref().filter(|entry| entry.key == key)
+    }
+
+    fn insert(&mut self, band: usize, key: CurveKey, curve: Vec<f32>, dyn_label: Option<String>) {
+        self.entries[band] = Some(CachedCurve { key, curve, dyn_label });
+    }
+}
+
+/// Curve samples (dB at each frequency in `freqs`) and the live dynamics label for one band.
+/// `dyn_active` selects the live-dynamics rendering (signed reduction `r_db` dB, depth range
+/// `max_range_db`) instead of the static response.
+fn band_curve(
+    core: &CoreBandParams,
+    fs: f64,
+    freqs: &[f64],
+    dyn_active: bool,
+    r_db: f64,
+    max_range_db: f64,
+) -> (Vec<f32>, Option<String>) {
+    if !dyn_active {
+        let design = design_band(core, fs);
+        return (freqs.iter().map(|&f| design.response_db(f, fs) as f32).collect(), None);
+    }
+    match core.kind {
+        BandKind::LowPass | BandKind::HighPass => {
+            let depth = depth_from_reduction(r_db, max_range_db);
+            let design = design_band(core, fs);
+            let curve = freqs
+                .iter()
+                .map(|&f| {
+                    let h = design.response(f, fs).norm();
+                    // Linear-phase depth mix: 1 − d + d·H (never above flat for d∈[0,1)).
+                    let eff = (1.0 - depth) + depth * h;
+                    (20.0 * eff.max(1e-12).log10()) as f32
+                })
+                .collect();
+            // Show the dB attenuation at the filter floor (H → 0 gives 1 − d).
+            let floor_db = 20.0 * (1.0 - depth).max(1e-12).log10();
+            let label = if floor_db.abs() >= 0.05 {
+                Some(format!("Δ {floor_db:+.1} dB"))
+            } else {
+                None
+            };
+            (curve, label)
+        }
+        _ => {
+            let eff_value = if core.kind == BandKind::Tilt {
+                effective_tilt_db_oct(core.gain_db, r_db)
+            } else {
+                effective_value_db(core.gain_db, r_db, GAIN_MAX_DB)
+            };
+            let live_core = CoreBandParams {
+                gain_db: eff_value,
+                ..*core
+            }
+            .clamped();
+            let design = design_band(&live_core, fs);
+            let curve: Vec<f32> = freqs.iter().map(|&f| design.response_db(f, fs) as f32).collect();
+            let delta = eff_value - core.gain_db;
+            let label = if delta.abs() >= 0.05 {
+                Some(format!("Δ {:+.1} dB", delta))
+            } else {
+                None
+            };
+            (curve, label)
+        }
+    }
+}
+
+struct BandView {
+    index: usize,
+    color: Color32,
+    handle: Pos2,
+    curve: Vec<f32>,
+    /// Live dynamics adjustment text shown near the handle while dynamics are enabled.
+    dyn_label: Option<String>,
+    /// Switched off, or enabled but bypassed by Solo (not the soloed focused band): excluded
+    /// from the combined curve and drawn greyed out (including its handle and band-list entry).
+    /// Disabled bands stay draggable so they can be positioned before being switched back on.
+    inactive: bool,
+}
+
+fn handle_position(core: &CoreBandParams, rect: Rect, range: f32) -> Pos2 {
+    let x = freq_to_x(core.freq, rect);
+    let y = match core.kind {
+        BandKind::LowPass | BandKind::HighPass => db_to_y(0.0, rect, range),
+        _ => db_to_y(core.gain_db as f32, rect, range),
+    };
+    Pos2::new(x, y)
+}
+
+impl EqUi {    pub(super) fn draw_graph(&mut self, ui: &mut egui::Ui, gui_context: &GuiContext) {
+        let setter = gui_context.param_setter();
+        let fs = self.sample_rate();
+        let range = self.db_range;
+
+        let avail = ui.available_rect_before_wrap();
+        let (response, painter) = ui.allocate_painter(avail.size(), Sense::click_and_drag());
+        let rect = response.rect;
+        self.graph_rect = Some(rect);
+        let painter = painter.with_clip_rect(rect);
+
+        // Background.
+        painter.rect_filled(rect, 0.0, COL_BG);
+        self.draw_grid(&painter, rect, range);
+        if self.analyzer_on {
+            self.draw_analyzer(&painter, rect, fs);
+        }
+
+        // Frequency sample grid (about one point every 2 px).
+        let n = ((rect.width() / 2.0).round() as usize).max(64);
+        let freqs: Vec<f64> = (0..=n)
+            .map(|i| F_MIN * (F_MAX / F_MIN).powf(i as f64 / n as f64))
+            .collect();
+
+        let solo_target = if self.solo_on { self.focused_enabled_band() } else { None };
+        let audition_core: Option<CoreBandParams> = if self.audition_on {
+            self.focused_enabled_band()
+                .map(|i| self.params.bands[i].to_core())
+                .filter(|c| c.kind != BandKind::Tilt)
+        } else {
+            None
+        };
+
+        // Audition: dim the graph where the audition filter silences the signal (relative to its
+        // loudest point), so the isolated band region stays bright and the output analyzer shows
+        // the audition output on top of that.
+        if let Some(core) = audition_core {
+            if let Some(design) = audition_design(&core, fs) {
+                let mags: Vec<f32> = freqs.iter().map(|&f| design.response(f, fs).norm() as f32).collect();
+                let peak = mags.iter().copied().fold(0.0f32, f32::max).max(1e-9);
+                for k in 0..n {
+                    let m = 0.5 * (mags[k] + mags[k + 1]);
+                    let silence = (1.0 - m / peak).clamp(0.0, 1.0);
+                    let alpha = (silence * 150.0) as u8;
+                    if alpha > 0 {
+                        let x0 = rect.left() + rect.width() * k as f32 / n as f32;
+                        let x1 = rect.left() + rect.width() * (k + 1) as f32 / n as f32;
+                        painter.rect_filled(
+                            Rect::from_min_max(Pos2::new(x0, rect.top()), Pos2::new(x1 + 0.5, rect.bottom())),
+                            0.0,
+                            Color32::from_black_alpha(alpha),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Enabled bands -> views with curves. Bands with dynamics use the live reduction R
+        // published by the audio thread, so curves move in real time while audio is playing.
+        // Solo-silenced bands are greyed out and excluded from the combined curve; audition mode
+        // disables dynamics in the visualisation so the curves stop moving.
+        let mut views: Vec<BandView> = Vec::new();
+        let mut overall = vec![0.0f32; freqs.len()];
+        for i in 0..NUM_BANDS {
+            let b = &self.params.bands[i];
+            let enabled = b.enabled.value();
+            // Configured bands stay visible (greyed, draggable) while switched off; untouched
+            // disabled slots are not drawn.
+            if !enabled && !self.disabled_band_visible(i) {
+                continue;
+            }
+            let core = b.to_core();
+            let solo_silenced = enabled && solo_target.is_some_and(|s| s != i);
+            let inactive = !enabled || solo_silenced;
+            let dyn_active = !self.audition_on
+                && !inactive
+                && b.dyn_on.value()
+                && match core.kind {
+                    BandKind::LowPass | BandKind::HighPass => b.phase() == PhaseModeParam::Linear,
+                    _ => true,
+                };
+            // Curves are cached per band and recomputed only when the band parameters, sample
+            // rate, graph resolution or live reduction change (not on every repaint).
+            let max_range_db = b.dyn_range.value() as f64;
+            let key = CurveKey {
+                core,
+                fs_bits: fs.to_bits(),
+                points: freqs.len(),
+                live_r_bits: dyn_active.then(|| self.live_reduction(i).to_bits()),
+                max_range_bits: if dyn_active { max_range_db.to_bits() } else { 0 },
+            };
+            let (curve, dyn_label) = match self.curves.get(i, key) {
+                Some(cached) => (cached.curve.clone(), cached.dyn_label.clone()),
+                None => {
+                    let (curve, dyn_label) =
+                        band_curve(&core, fs, &freqs, dyn_active, self.live_reduction(i), max_range_db);
+                    self.curves.insert(i, key, curve.clone(), dyn_label.clone());
+                    (curve, dyn_label)
+                }
+            };
+            if !inactive {
+                for (sum, v) in overall.iter_mut().zip(curve.iter()) {
+                    *sum += *v;
+                }
+            }
+            views.push(BandView {
+                index: i,
+                handle: handle_position(&core, rect, range),
+                color: band_color(i),
+                curve,
+                dyn_label,
+                inactive,
+            });
+        }
+
+        // --- Interaction --------------------------------------------------------------------
+        let hit = |pos: Pos2| -> Option<usize> {
+            views
+                .iter()
+                .filter(|v| v.handle.distance(pos) <= HANDLE_HIT_RADIUS)
+                .min_by(|a, b| a.handle.distance(pos).total_cmp(&b.handle.distance(pos)))
+                .map(|v| v.index)
+        };
+
+        if response.drag_started() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                if let Some(i) = hit(pos) {
+                    self.drag = Some(i);
+                    self.selected = Some(i);
+                    self.drag_origin = Some((pos.y, self.params.bands[i].q.value() as f64));
+                } else {
+                    self.drag = None;
+                    self.drag_origin = None;
+                }
+            }
+        }
+        if response.clicked() {
+            if let Some(i) = response.interact_pointer_pos().and_then(hit) {
+                self.selected = Some(i);
+            }
+        }
+        if response.drag_stopped() {
+            self.drag = None;
+            self.drag_origin = None;
+        }
+
+        // Handle dragging: x -> frequency, y -> gain (bell/shelves/tilt) or Q (LP/HP). Disabled
+        // bands can still be dragged (they stay out of the combined curve until switched on).
+        if response.dragged() {
+            if let (Some(i), Some(pos)) = (self.drag, response.interact_pointer_pos()) {
+                let b = &self.params.bands[i];
+                let kind = b.kind.value().to_core();
+                let freq = x_to_freq(pos.x, rect).clamp(F_MIN, F_MAX);
+                set_f32(&setter, &b.freq, freq as f32);
+                if kind.uses_gain() || kind.uses_tilt() {
+                    let max = if kind.uses_tilt() { TILT_MAX_GAIN_DB as f32 } else { GAIN_MAX_DB as f32 };
+                    let gain = y_to_db(pos.y, rect, range).clamp(-max, max);
+                    set_f32(&setter, &b.gain, gain);
+                } else if matches!(kind, BandKind::LowPass | BandKind::HighPass) {
+                    // LP/HP handles stay on the 0 dB line and spread vertically: drag up for
+                    // more resonance, down for less. Relative to the drag start.
+                    if let Some((y0, q0)) = self.drag_origin {
+                        let q = (q0 * (((y0 - pos.y) as f64) * 0.012).exp()).clamp(Q_MIN, Q_MAX);
+                        set_f32(&setter, &b.q, q as f32);
+                    }
+                }
+            }
+        }
+
+        // Double-click on an empty spot creates a band from the zone ghost.
+        let mut created_here = false;
+        if response.double_clicked() && self.drag.is_none() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                if hit(pos).is_none() && rect.contains(pos) {
+                    let zone = zone_at(pos, rect);
+                    let core = zone.params(x_to_freq(pos.x, rect), y_to_db(pos.y, rect, range) as f64);
+                    if self.create_band(&core, &setter) {
+                        created_here = true;
+                    }
+                }
+            }
+        }
+
+        // Right-click on a handle focuses that band and opens its context menu.
+        if response.secondary_clicked() {
+            self.menu_band = response.interact_pointer_pos().and_then(hit);
+            if let Some(i) = self.menu_band {
+                self.selected = Some(i);
+            }
+        }
+        if let Some(i) = self.menu_band {
+            // Right-click focuses the band, and Solo is locked to the focus, so an active solo is
+            // always on this band here.
+            let soloed = self.solo_on;
+            // Solo needs an enabled band and at least one other active band.
+            let band_enabled = self.params.bands[i].enabled.value();
+            let show_solo = band_enabled && self.active_band_count() > 1;
+            let solo_enabled = !self.audition_on;
+            let _ = response.context_menu(|ui| {
+                ui.label(egui::RichText::new(format!("Band {}", i + 1)).strong());
+                if show_solo && solo_enabled && ui.button(if soloed { "Stop solo" } else { "Solo" }).clicked() {
+                    self.solo_on = !soloed;
+                    ui.close();
+                }
+                if ui.button("Remove band").clicked() {
+                    self.remove_band(&setter, i);
+                    ui.close();
+                }
+            });
+            if !response.context_menu_opened() {
+                self.menu_band = None;
+            }
+        }
+
+        // Hover: handle or ghost zone.
+        let hover_pos = if response.dragged() { None } else { response.hover_pos().filter(|p| rect.contains(*p)) };
+        let hover_handle = hover_pos.and_then(hit);
+        let ghost = match (hover_pos, hover_handle) {
+            (Some(pos), None) if !created_here => {
+                let zone = zone_at(pos, rect);
+                Some((pos, zone, zone.params(x_to_freq(pos.x, rect), y_to_db(pos.y, rect, range) as f64)))
+            }
+            _ => None,
+        };
+        if let Some(i) = self.drag {
+            let kind = self.params.bands[i].kind.value().to_core();
+            let icon = if matches!(kind, BandKind::LowPass | BandKind::HighPass) {
+                CursorIcon::ResizeVertical
+            } else {
+                CursorIcon::Grabbing
+            };
+            ui.ctx().set_cursor_icon(icon);
+        } else if hover_handle.is_some() {
+            ui.ctx().set_cursor_icon(CursorIcon::Grab);
+        } else if ghost.is_some() {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        }
+
+        // --- Drawing ------------------------------------------------------------------------
+        // Per-band curves (switched-off and Solo-bypassed bands are greyed out).
+        for v in &views {
+            let selected = self.selected == Some(v.index);
+            let color = if v.inactive {
+                if selected {
+                    COL_TEXT
+                } else {
+                    COL_TEXT.gamma_multiply(0.7)
+                }
+            } else if selected {
+                v.color
+            } else {
+                v.color.gamma_multiply(0.72)
+            };
+            let width = if v.inactive {
+                1.2
+            } else if selected {
+                2.2
+            } else {
+                1.3
+            };
+            let pts: Vec<Pos2> = v
+                .curve
+                .iter()
+                .enumerate()
+                .map(|(k, &db)| Pos2::new(rect.left() + rect.width() * k as f32 / n as f32, db_to_y(db, rect, range)))
+                .collect();
+            painter.add(Shape::line(pts, Stroke::new(width, color)));
+        }
+
+        // Overall curve.
+        let pts: Vec<Pos2> = overall
+            .iter()
+            .enumerate()
+            .map(|(k, &db)| Pos2::new(rect.left() + rect.width() * k as f32 / n as f32, db_to_y(db, rect, range)))
+            .collect();
+        painter.add(Shape::line(pts, Stroke::new(2.4, COL_OVERALL)));
+
+        // Ghost curve + handle for the hovered hot zone.
+        if let Some((pos, zone, core)) = ghost {
+            let design = design_band(&core, fs);
+            let ghost_color = Color32::from_rgba_unmultiplied(150, 195, 255, 120);
+            let pts: Vec<Pos2> = freqs
+                .iter()
+                .enumerate()
+                .map(|(k, &f)| Pos2::new(rect.left() + rect.width() * k as f32 / n as f32, db_to_y(design.response_db(f, fs) as f32, rect, range)))
+                .collect();
+            painter.add(Shape::line(pts, Stroke::new(1.6, ghost_color)));
+            let hp = handle_position(&core, rect, range);
+            painter.circle_stroke(hp, 7.0, Stroke::new(1.6, ghost_color));
+            painter.text(hp + Vec2::new(11.0, -11.0), Align2::LEFT_BOTTOM, format!("Double-click: {}", zone.label()), FontId::proportional(11.0), ghost_color);
+            let _ = pos;
+        }
+
+        // Handles: larger circles with the band number drawn inside. Switched-off / Solo-bypassed
+        // bands get a transparent (graph-coloured) background, a dim band-coloured outline and a
+        // grey number. Non-focused handles are dimmed (30 % transparency) relative to the focus.
+        for v in &views {
+            let selected = self.selected == Some(v.index);
+            let hovered = hover_handle == Some(v.index);
+            let r = if selected || hovered { HANDLE_RADIUS_ACTIVE } else { HANDLE_RADIUS };
+            if v.inactive {
+                painter.circle_filled(v.handle, r, Color32::from_rgba_unmultiplied(22, 24, 28, 190));
+                painter.circle_stroke(v.handle, r, Stroke::new(1.6, v.color.gamma_multiply(0.5)));
+                painter.text(
+                    v.handle,
+                    Align2::CENTER_CENTER,
+                    format!("{}", v.index + 1),
+                    FontId::proportional(10.0),
+                    COL_TEXT,
+                );
+            } else {
+                let fill = if selected {
+                    v.color
+                } else {
+                    // 50 % transparent fill for handles that are not currently focused.
+                    Color32::from_rgba_unmultiplied(v.color.r(), v.color.g(), v.color.b(), 128)
+                };
+                painter.circle_filled(v.handle, r, fill);
+                painter.circle_stroke(v.handle, r, Stroke::new(1.4, if selected { COL_OVERALL } else { Color32::from_black_alpha(160) }));
+                painter.text(
+                    v.handle,
+                    Align2::CENTER_CENTER,
+                    format!("{}", v.index + 1),
+                    FontId::proportional(10.0),
+                    Color32::from_rgb(18, 20, 24),
+                );
+            }
+        }
+
+        // Live dynamics adjustment near each handle that has dynamics enabled (above the handle
+        // when there is room, otherwise below), clamped horizontally inside the graph. Zero
+        // adjustments are hidden.
+        for v in &views {
+            let Some(label) = &v.dyn_label else {
+                continue;
+            };
+            let selected = self.selected == Some(v.index);
+            let hovered = hover_handle == Some(v.index);
+            let r = if selected || hovered { HANDLE_RADIUS_ACTIVE } else { HANDLE_RADIUS };
+            let x = v.handle.x.clamp(rect.left() + 42.0, rect.right() - 42.0);
+            let (pos, align) = if v.handle.y - (r + 18.0) > rect.top() + 10.0 {
+                (Pos2::new(x, v.handle.y - r - 5.0), Align2::CENTER_BOTTOM)
+            } else {
+                (Pos2::new(x, v.handle.y + r + 5.0), Align2::CENTER_TOP)
+            };
+            painter.text(pos, align, label, FontId::proportional(10.0), v.color);
+        }
+
+        // Border.
+        painter.rect_stroke(rect, 0.0, Stroke::new(1.0, COL_GRID_STRONG), egui::StrokeKind::Inside);
+
+        // Graph dB-range dropdown in the top-left corner of the graph: a compact transparent
+        // control with a slightly lighter border that doubles as the top axis label. Options omit
+        // the "dB" unit.
+        let mut new_range = self.db_range;
+        egui::Area::new(egui::Id::unique("graph_range_dropdown"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(rect.left_top() + Vec2::new(4.0, 4.0))
+            .constrain_to(rect)
+            .show(ui.ctx(), |ui| {
+                let w = &mut ui.style_mut().visuals.widgets;
+                w.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                w.inactive.bg_fill = Color32::TRANSPARENT;
+                w.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(86, 94, 108));
+                w.inactive.fg_stroke = Stroke::new(1.0, COL_TEXT);
+                w.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 16);
+                w.hovered.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 16);
+                w.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(120, 128, 142));
+                w.open.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 16);
+                w.open.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 16);
+                ui.spacing_mut().button_padding = Vec2::new(4.0, 1.0);
+                egui::ComboBox::from_id_salt("db_range")
+                    .selected_text(format!("±{:.0}", new_range))
+                    .width(46.0)
+                    .show_ui(ui, |ui| {
+                        for r in DB_RANGES {
+                            ui.selectable_value(&mut new_range, r, format!("±{r:.0}"));
+                        }
+                    });
+            });
+        self.db_range = new_range;
+    }
+
+    fn draw_grid(&self, painter: &egui::Painter, rect: Rect, range: f32) {
+        let font = FontId::proportional(10.0);
+        // Frequency lines and labels.
+        for &f in &[20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0] {
+            let x = freq_to_x(f, rect);
+            painter.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], Stroke::new(1.0, COL_GRID));
+            let label = if f >= 1000.0 { format!("{:.0}k", f / 1000.0) } else { format!("{f:.0}") };
+            painter.text(Pos2::new(x + 3.0, rect.bottom() - 3.0), Align2::LEFT_BOTTOM, label, font.clone(), COL_TEXT);
+        }
+        // dB lines: 3 dB steps for the ±12 and ±18 ranges (twice the lines), 6 dB otherwise;
+        // 0 dB is emphasised.
+        let step = if range <= 18.0 { 3.0f32 } else { 6.0f32 };
+        let mut db = -range.floor();
+        while db <= range {
+            let y = db_to_y(db, rect, range);
+            let strong = db.abs() < 0.01;
+            painter.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], Stroke::new(if strong { 1.4 } else { 1.0 }, if strong { COL_GRID_STRONG } else { COL_GRID }));
+            // Skip the extreme lines: the bottom-left corner is where the first frequency label
+            // ("20") sits, and the top-left corner holds the range dropdown (which also labels
+            // the top of the axis). This keeps the X and Y axis labels from overlapping.
+            let extreme = db <= -range + 0.01 || db >= range - 0.01;
+            if !extreme {
+                painter.text(Pos2::new(rect.left() + 4.0, y - 1.0), Align2::LEFT_BOTTOM, format!("{db:+.0}"), font.clone(), COL_TEXT);
+            }
+            db += step;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn graph_rect() -> Rect {
+        Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(700.0, 400.0))
+    }
+
+    fn at(rect: Rect, fx: f32, fy: f32) -> Pos2 {
+        Pos2::new(rect.left() + fx * rect.width(), rect.top() + fy * rect.height())
+    }
+
+    #[test]
+    fn frequency_axis_is_log_and_round_trips() {
+        let r = graph_rect();
+        assert!((x_to_freq(r.left(), r) - F_MIN).abs() < 1e-9);
+        assert!((x_to_freq(r.right(), r) - F_MAX).abs() < 1e-6);
+        // The geometric centre of the graph is the geometric mean of the range limits.
+        assert!((x_to_freq(r.center().x, r) - 632.4555).abs() < 0.01);
+        for f in [20.0, 100.0, 1000.0, 7321.0, 20000.0] {
+            let x = freq_to_x(f, r);
+            assert!((x_to_freq(x, r) - f).abs() / f < 1e-4);
+        }
+    }
+
+    #[test]
+    fn db_axis_maps_zero_to_the_centre_line() {
+        let r = graph_rect();
+        assert!((db_to_y(0.0, r, 18.0) - r.center().y).abs() < 1e-4);
+        assert!((db_to_y(18.0, r, 18.0) - r.top()).abs() < 1e-4);
+        assert!((db_to_y(-18.0, r, 18.0) - r.bottom()).abs() < 1e-4);
+        for db in [-18.0f32, -6.0, 3.5, 18.0] {
+            let y = db_to_y(db, r, 18.0);
+            assert!((y_to_db(y, r, 18.0) - db).abs() < 1e-4);
+        }
+        // Out-of-range values are clamped by the inverse mapping.
+        assert_eq!(y_to_db(r.top() - 50.0, r, 18.0), 18.0);
+    }
+
+    #[test]
+    fn hot_zones_follow_the_double_click_layout() {
+        let r = graph_rect();
+        // Bottom strip in the first/last third: HP on the left, LP on the right. Bottom middle
+        // stays a bell.
+        assert_eq!(zone_at(at(r, 0.10, 0.95), r), Zone::HighPass);
+        assert_eq!(zone_at(at(r, 0.90, 0.95), r), Zone::LowPass);
+        assert_eq!(zone_at(at(r, 0.50, 0.95), r), Zone::Bell);
+        // Sides: shelves; middle: bell.
+        assert_eq!(zone_at(at(r, 0.10, 0.50), r), Zone::LowShelf);
+        assert_eq!(zone_at(at(r, 0.90, 0.50), r), Zone::HighShelf);
+        assert_eq!(zone_at(at(r, 0.50, 0.50), r), Zone::Bell);
+        assert_eq!(zone_at(at(r, 0.30, 0.50), r), Zone::Bell);
+        assert_eq!(zone_at(at(r, 0.75, 0.50), r), Zone::HighShelf);
+        // Just above the bottom strip on the side is still the shelf zone.
+        assert_eq!(zone_at(at(r, 0.10, 0.70), r), Zone::LowShelf);
+    }
+
+    #[test]
+    fn hover_ghost_uses_type_defaults_and_follows_the_cursor_gain() {
+        // Hover defaults: Q 2, 6 dB/oct for LP/HP, bell and tilt, 12 dB/oct for shelves; ghost
+        // gain follows the cursor's y position (0 dB on the centre line).
+        let bell = Zone::Bell.params(1234.0, 5.0);
+        assert_eq!(bell.kind, BandKind::Bell);
+        assert_eq!(bell.slope_db_oct, 6.0);
+        assert_eq!(bell.gain_db, 5.0);
+        assert_eq!(bell.q, NEUTRAL_Q);
+        assert_eq!(Zone::Bell.params(1234.0, 0.0).gain_db, 0.0);
+
+        let ls = Zone::LowShelf.params(500.0, -7.5);
+        assert_eq!(ls.kind, BandKind::LowShelf);
+        assert_eq!(ls.slope_db_oct, 12.0);
+        assert_eq!(ls.gain_db, -7.5);
+        let hs = Zone::HighShelf.params(6000.0, 9.0);
+        assert_eq!(hs.kind, BandKind::HighShelf);
+        assert_eq!(hs.slope_db_oct, 12.0);
+
+        for zone in [Zone::LowPass, Zone::HighPass] {
+            let p = zone.params(300.0, 12.0);
+            assert_eq!(p.kind, zone.kind());
+            assert_eq!(p.slope_db_oct, 6.0);
+            assert_eq!(p.gain_db, 0.0); // LP/HP have no gain
+            assert_eq!(p.q, NEUTRAL_Q);
+            assert_eq!(p.freq, 300.0);
+        }
+        // Gain is clamped to the core range.
+        assert_eq!(Zone::Bell.params(1000.0, 100.0).gain_db, GAIN_MAX_DB);
+    }
+
+    #[test]
+    fn handle_positions_put_lp_hp_on_the_zero_line() {
+        let r = graph_rect();
+        let bell = Zone::Bell.params(1000.0, 6.0);
+        let hp = handle_position(&bell, r, 18.0);
+        assert!((hp.x - freq_to_x(1000.0, r)).abs() < 1e-3);
+        assert!(hp.y < r.center().y); // +6 dB is above the centre line
+
+        let lp = Zone::LowPass.params(1000.0, 0.0);
+        let hlp = handle_position(&lp, r, 18.0);
+        assert!((hlp.y - r.center().y).abs() < 1e-4);
+    }
+}

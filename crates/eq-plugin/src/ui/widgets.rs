@@ -1,0 +1,700 @@
+//! Shared editor widgets and parameter helpers: toggle buttons, aligned slider rows, choice
+//! rows, vector icons, value formatting, keyboard-focus release and the host-parameter setters
+//! (including the full-band reset).
+
+use egui::{Align2, Color32, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+use eq_core::BandParams as CoreBandParams;
+use nice_plug::context::gui::ParamSetter;
+use nice_plug::prelude::*;
+
+use super::theme::lighten;
+use crate::params::{BandKindParam, BandParamSet};
+/// Fixed-width label column shared by the control rows so the controls line up even for long
+/// labels.
+const LABEL_COL_WIDTH: f32 = 80.0;
+/// Fixed-width, right-aligned value column for slider rows.
+const VALUE_COL_WIDTH: f32 = 72.0;
+
+/// Display precision class for slider values.
+#[derive(Clone, Copy)]
+pub(super) enum Precision {
+    /// Frequency / dB / timing / ratio / mix: 0.01 below 100, 0.1 for 100..1000, 1 above.
+    General,
+    /// Q: 0.001 below 1, 0.01 above.
+    Q,
+}
+
+fn display_decimals(precision: Precision, value: f32) -> usize {
+    let a = value.abs();
+    match precision {
+        Precision::General => {
+            if a < 100.0 {
+                2
+            } else if a < 1000.0 {
+                1
+            } else {
+                0
+            }
+        }
+        Precision::Q => {
+            if a < 1.0 {
+                3
+            } else {
+                2
+            }
+        }
+    }
+}
+
+pub(super) fn label_cell(ui: &mut egui::Ui, label: &str) {
+    // Allocate the full column width and paint the label directly: child-UI helpers shrink the
+    // allocated space to the text width, which would shift the slider rail left for short labels.
+    let (rect, _) = ui.allocate_exact_size(
+        Vec2::new(LABEL_COL_WIDTH, ui.spacing().interact_size.y),
+        Sense::hover(),
+    );
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let color = if ui.is_enabled() {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().text_color().gamma_multiply(0.5)
+    };
+    ui.painter().text(
+        Pos2::new(rect.left(), rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        font,
+        color,
+    );
+}
+
+/// One option of a [`choice_row`]: value, abbreviated button label, full tooltip text.
+pub(super) type Choice<T> = (T, &'static str, &'static str);
+
+/// Build the option list for [`choice_row`] from an enum's values: abbreviated button labels now,
+/// with the original full labels in tooltips (icons replace the text later).
+pub(super) fn choices<T: Copy>(
+    values: impl IntoIterator<Item = T>,
+    short: fn(T) -> &'static str,
+    full: fn(T) -> &'static str,
+) -> Vec<Choice<T>> {
+    values.into_iter().map(|v| (v, short(v), full(v))).collect()
+}
+
+/// Row of side-by-side selectable text buttons for an enum-like control. Returns the newly picked
+/// value when the user selects a different option than `current`; each button's tooltip is the
+/// full label of the replaced dropdown.
+pub(super) fn choice_row<T: Copy + PartialEq>(ui: &mut egui::Ui, label: &str, current: T, options: &[Choice<T>]) -> Option<T> {
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        label_cell(ui, label);
+        for &(value, short, tip) in options {
+            let selected = value == current;
+            if toggle_button(ui, selected, short).on_hover_text(tip).clicked() && !selected {
+                picked = Some(value);
+            }
+        }
+    });
+    picked
+}
+
+/// One step along the slope ladder with wraparound (`dir` = −1 previous, +1 next). Unknown
+/// `current` values start from the first ladder step.
+pub(super) fn step_slope(options: &[f64], current: f64, dir: i32) -> f64 {
+    if options.is_empty() {
+        return current;
+    }
+    let n = options.len() as i32;
+    let idx = options.iter().position(|s| (s - current).abs() < 1e-6).unwrap_or(0) as i32;
+    options[(idx + dir).rem_euclid(n) as usize]
+}
+
+/// Compact step-arrow button for cycling a dropdown: square corners, tight left/right padding
+/// and tighter spacing to the neighbours placed after it (so the arrow hugs its dropdown).
+pub(super) fn step_arrow(ui: &mut egui::Ui, glyph: &str, tip: &str) -> bool {
+    ui.spacing_mut().button_padding.x = 2.0;
+    ui.spacing_mut().item_spacing.x = 2.0;
+    ui.add(egui::Button::new(glyph).small().corner_radius(0.0))
+        .on_hover_text(tip)
+        .clicked()
+}
+
+/// Paint the frame of a selectable button-like widget: selected buttons are blue and get a
+/// slightly lighter background on hover; unselected buttons use the normal hover fill/border.
+/// Returns the foreground colour for the content.
+fn paint_toggle_frame(ui: &egui::Ui, rect: Rect, response: &egui::Response, selected: bool) -> Color32 {
+    let enabled = ui.is_enabled();
+    let visuals = ui.style().interact_selectable(response, selected);
+    let hovered = response.hovered() && enabled;
+    let bg = if selected {
+        if hovered {
+            lighten(ui.visuals().selection.bg_fill, 0.14)
+        } else {
+            ui.visuals().selection.bg_fill
+        }
+    } else {
+        visuals.weak_bg_fill
+    };
+    let fg = if !enabled {
+        visuals.fg_stroke.color.gamma_multiply(0.5)
+    } else {
+        visuals.fg_stroke.color
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, visuals.corner_radius, bg);
+    if visuals.bg_stroke.width > 0.0 {
+        painter.rect_stroke(rect, visuals.corner_radius, visuals.bg_stroke, egui::StrokeKind::Inside);
+    }
+    fg
+}
+
+/// Selectable text button matching egui's selectable label look, with the selected+hover
+/// background lightening that egui's built-in button does not provide.
+pub(super) fn toggle_button(ui: &mut egui::Ui, selected: bool, text: &str) -> egui::Response {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
+    let padding = ui.spacing().button_padding;
+    let size = Vec2::new(
+        galley.size().x + 2.0 * padding.x,
+        (galley.size().y + 2.0 * padding.y).max(ui.spacing().interact_size.y),
+    );
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let fg = paint_toggle_frame(ui, rect, &response, selected);
+    ui.painter().galley(
+        Pos2::new(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        fg,
+    );
+    response
+}
+
+/// Simplified vector trash-can icon button (replaces the busy emoji glyph).
+pub(super) fn trash_button(ui: &mut egui::Ui) -> egui::Response {
+    let height = ui.spacing().interact_size.y;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(26.0, height), Sense::click());
+    let fg = paint_toggle_frame(ui, rect, &response, false);
+    let painter = ui.painter();
+    let c = rect.center();
+    let stroke = Stroke::new(1.5, fg);
+    // Lid with a small handle.
+    painter.line_segment([Pos2::new(c.x - 4.5, c.y - 2.8), Pos2::new(c.x + 4.5, c.y - 2.8)], stroke);
+    painter.line_segment([Pos2::new(c.x - 1.8, c.y - 2.8), Pos2::new(c.x - 1.8, c.y - 4.6)], stroke);
+    painter.line_segment([Pos2::new(c.x + 1.8, c.y - 2.8), Pos2::new(c.x + 1.8, c.y - 4.6)], stroke);
+    painter.line_segment([Pos2::new(c.x - 1.8, c.y - 4.6), Pos2::new(c.x + 1.8, c.y - 4.6)], stroke);
+    // Body.
+    let body = Rect::from_min_max(Pos2::new(c.x - 3.4, c.y - 1.6), Pos2::new(c.x + 3.4, c.y + 5.2));
+    painter.rect_stroke(body, 1.0, stroke, egui::StrokeKind::Middle);
+    response
+}
+
+/// Compact vector headphones icon button (the emoji glyph is too busy at small sizes). Draws a
+/// headband arc and two ear cups with egui shapes and paints the same frame as a selectable
+/// label (including hover/selected border and background).
+pub(super) fn headphones_button(ui: &mut egui::Ui, selected: bool) -> egui::Response {
+    let height = ui.spacing().interact_size.y;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(26.0, height), Sense::click());
+    let fg = paint_toggle_frame(ui, rect, &response, selected);
+    let painter = ui.painter();
+    let c = rect.center();
+    let r = 5.2f32;
+    // Centre the icon's bounding box (headband top to ear-cup bottom) vertically in the button.
+    let cy = c.y - 0.1;
+    let mut arc = Vec::with_capacity(13);
+    for k in 0..=12 {
+        let t = std::f64::consts::PI + std::f64::consts::PI * k as f64 / 12.0;
+        arc.push(Pos2::new(c.x + r * t.cos() as f32, cy + r * t.sin() as f32));
+    }
+    painter.add(Shape::line(arc, Stroke::new(1.6, fg)));
+    let cup = Vec2::new(3.4, 6.0);
+    for sx in [-1.0f32, 1.0] {
+        let cup_rect = Rect::from_center_size(Pos2::new(c.x + sx * r, cy + 2.4), cup);
+        painter.rect_filled(cup_rect, 1.2, fg);
+    }
+    response
+}
+
+/// Plain min/max bounds of a parameter range (reversed ranges become an ordinary min..=max).
+fn range_bounds(range: FloatRange) -> (f32, f32) {
+    match range {
+        FloatRange::Linear { min, max }
+        | FloatRange::Skewed { min, max, .. }
+        | FloatRange::SymmetricalSkewed { min, max, .. } => (min, max),
+        FloatRange::Reversed(inner) => {
+            let (min, max) = range_bounds(*inner);
+            (max, min)
+        }
+    }
+}
+
+/// Whether a parameter's range is skewed (slider drags logarithmically, as before).
+fn range_is_logarithmic(range: FloatRange) -> bool {
+    match range {
+        FloatRange::Linear { .. } => false,
+        FloatRange::Skewed { .. } | FloatRange::SymmetricalSkewed { .. } => true,
+        FloatRange::Reversed(inner) => range_is_logarithmic(*inner),
+    }
+}
+
+/// One "label + slider" row bound to a float parameter; writes the parameter when changed.
+/// Double-clicking the slider resets it to the parameter's default value; `tip` is an optional
+/// hover explanation (empty = none).
+///
+/// The slider bounds and logarithmic dragging are derived from the parameter's own range
+/// (`FloatParam::range`), so the editor can never drift from what the host parameter accepts.
+pub(super) fn slider_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    suffix: &str,
+    precision: Precision,
+    tip: &str,
+    setter: &ParamSetter,
+    param: &FloatParam,
+) {
+    let (min, max) = range_bounds(param.range());
+    slider_row_with_range(ui, label, suffix, precision, tip, setter, param, min, max);
+}
+
+/// `slider_row` with an explicit, narrower display range (tilt shares the ±36 dB gain parameter
+/// but only ±`TILT_MAX_GAIN_DB` is meaningful for it).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn slider_row_with_range(
+    ui: &mut egui::Ui,
+    label: &str,
+    suffix: &str,
+    precision: Precision,
+    tip: &str,
+    setter: &ParamSetter,
+    param: &FloatParam,
+    min: f32,
+    max: f32,
+) {
+    let range = min..=max;
+    let logarithmic = range_is_logarithmic(param.range());
+    let value = param.value();
+    // Three fixed columns: label | expanding slider rail | right-aligned value field. The rail
+    // width is derived from the available row width minus the two fixed columns, so the row
+    // always fits exactly (no panel-widening feedback loop) and values line up on the right.
+    let row_width = ui.available_width();
+    let spacing = ui.spacing().item_spacing.x;
+    let rail = (row_width - LABEL_COL_WIDTH - VALUE_COL_WIDTH - 2.0 * spacing).max(40.0);
+    ui.horizontal(|ui| {
+        label_cell(ui, label);
+        ui.spacing_mut().slider_width = rail;
+        let mut v = value.clamp(min, max);
+        // `smart_aim(false)`: no snapping to coarse "nice" steps; the value follows the pointer
+        // at pixel resolution (float precision).
+        let mut r = ui.add(
+            egui::Slider::new(&mut v, range.clone())
+                .logarithmic(logarithmic)
+                .smart_aim(false)
+                .show_value(false),
+        );
+        if !tip.is_empty() {
+            r = r.on_hover_text(tip);
+        }
+        // The rail only senses drags, so `Response::double_clicked` never fires on it; detect a
+        // primary double-click whose pointer is inside the rail rect instead. Double-clicking the
+        // value field keeps its normal click-to-edit behaviour.
+        let double_clicked = r.double_clicked()
+            || ui.input(|i| {
+                i.pointer.button_double_clicked(egui::PointerButton::Primary)
+                    && i.pointer.interact_pos().is_some_and(|p| r.rect.contains(p))
+            });
+        if let Some(new_value) = slider_commit(double_clicked, r.changed(), v, param.default_plain_value()) {
+            set_f32(setter, param, new_value);
+            v = new_value;
+        }
+        if double_clicked {
+            ui.ctx().request_repaint();
+        }
+        // Right-aligned value field in its own fixed-width column. Allocate the column rect
+        // explicitly (an auto-sized child would shrink to the text and lose the alignment).
+        let decimals = display_decimals(precision, v);
+        let (value_rect, _) = ui.allocate_exact_size(
+            Vec2::new(VALUE_COL_WIDTH, ui.spacing().interact_size.y),
+            Sense::hover(),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(value_rect)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            |ui| {
+                let span = (max - min).abs().max(1e-6);
+                let speed = (span / 300.0).max(0.001);
+                let mut dv = v;
+                let dr = ui.add(
+                    egui::DragValue::new(&mut dv)
+                        .range(range.clone())
+                        .speed(speed)
+                        .suffix(suffix)
+                        .fixed_decimals(decimals),
+                );
+                if dr.changed() {
+                    set_f32(setter, param, dv);
+                }
+            },
+        );
+    });
+}
+
+/// Which value a slider frame writes, if any. A double-click resets to `default` and wins over
+/// the click-position jump (`changed`) of that same frame; otherwise a changed slider writes the
+/// edited value.
+fn slider_commit(double_clicked: bool, changed: bool, edited: f32, default: f32) -> Option<f32> {
+    if double_clicked {
+        Some(default)
+    } else if changed {
+        Some(edited)
+    } else {
+        None
+    }
+}
+
+/// Keyboard pass-through: egui keeps keyboard focus on whatever was last clicked, which makes the
+/// editor report that it wants all keyboard input even when a key does nothing there. Only an
+/// active text field (editing a slider's number) needs the keyboard; any other focus is
+/// surrendered at the end of the frame so unconsumed keys reach the host's shortcuts.
+pub(super) fn release_transient_focus(ctx: &egui::Context) {
+    if ctx.memory(|m| m.focused()).is_some() && !ctx.text_edit_focused() {
+        ctx.memory_mut(|m| m.stop_text_input());
+    }
+}
+
+// Parameter helpers
+// ---------------------------------------------------------------------------------------------
+
+pub(super) fn set_f32(setter: &ParamSetter, p: &FloatParam, v: f32) {
+    setter.begin_set_parameter(p);
+    setter.set_parameter(p, v);
+    setter.end_set_parameter(p);
+}
+
+pub(super) fn set_i32(setter: &ParamSetter, p: &IntParam, v: i32) {
+    setter.begin_set_parameter(p);
+    setter.set_parameter(p, v);
+    setter.end_set_parameter(p);
+}
+
+pub(super) fn set_bool(setter: &ParamSetter, p: &BoolParam, v: bool) {
+    setter.begin_set_parameter(p);
+    setter.set_parameter(p, v);
+    setter.end_set_parameter(p);
+}
+
+pub(super) fn set_enum<T: Enum + PartialEq>(setter: &ParamSetter, p: &EnumParam<T>, v: T) {
+    setter.begin_set_parameter(p);
+    setter.set_parameter(p, v);
+    setter.end_set_parameter(p);
+}
+
+/// Write a full core band description into a band's plugin parameters.
+pub(super) fn apply_core(setter: &ParamSetter, b: &BandParamSet, core: &CoreBandParams) {
+    let p = core.clamped();
+    set_enum(setter, &b.kind, BandKindParam::from_core(p.kind));
+    set_f32(setter, &b.freq, p.freq as f32);
+    set_f32(setter, &b.gain, p.gain_db as f32);
+    set_f32(setter, &b.q, p.q as f32);
+    set_i32(setter, &b.order, (p.slope_db_oct / 6.0).round() as i32);
+}
+
+/// Write every host parameter in one field list (grouped by setter kind) from `$d` into `$b`.
+/// Keeping the list in one macro invocation means `reset_band` cannot silently skip a parameter
+/// added to `BandParamSet`; the "every host parameter must be written" test guards the count.
+macro_rules! reset_host_params {
+    ($setter:expr, $b:expr, $d:expr;
+        bool [$($b_field:ident),* $(,)?];
+        f32 [$($f_field:ident),* $(,)?];
+        i32 [$($i_field:ident),* $(,)?];
+        enum [$($e_field:ident),* $(,)?]
+    ) => {{
+        $( set_bool($setter, &$b.$b_field, $d.$b_field.value()); )*
+        $( set_f32($setter, &$b.$f_field, $d.$f_field.value()); )*
+        $( set_i32($setter, &$b.$i_field, $d.$i_field.value()); )*
+        $( set_enum($setter, &$b.$e_field, $d.$e_field.value()); )*
+    }};
+}
+
+/// Reset every parameter of band `index` to its slot default (including turning it off), so a
+/// later band created in this slot never inherits stale filter/dynamics/saturation settings.
+pub(super) fn reset_band(setter: &ParamSetter, b: &BandParamSet, index: usize) {
+    let d = BandParamSet::new(index);
+    reset_host_params!(
+        setter, b, d;
+        bool [enabled, dyn_on];
+        f32 [
+            freq, gain, q,
+            dyn_rms_ms, dyn_threshold, dyn_ratio, dyn_knee, dyn_attack, dyn_release, dyn_range,
+            dyn_src_own, dyn_src_full, dyn_offset,
+            sat_pre_drive, sat_pre_mix, sat_pre_trim, sat_post_drive, sat_post_mix, sat_post_trim,
+        ];
+        i32 [order];
+        enum [kind, dyn_mode, dyn_detector, dyn_weighting, dyn_shape]
+    );
+    // Persisted (non-parameter) mode settings live outside the host parameter list.
+    b.set_phase(d.phase());
+    b.set_kernel(d.kernel());
+    b.set_sat_pre_type(d.sat_pre_type());
+    b.set_sat_post_type(d.sat_post_type());
+    b.set_sat_os(d.sat_os());
+    b.set_used(false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::params::{
+        DetectorParam, DynamicsModeParam, KernelPresetParam, OversampleParam, PhaseModeParam, SaturationKindParam,
+        WeightingParam,
+    };
+    use eq_core::BandKind;
+    #[test]
+    fn removing_a_band_resets_every_parameter_to_its_slot_default() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+
+        use nice_plug::context::gui::GuiContextInner;
+        use nice_plug::prelude::ParamPtr;
+
+        struct MockCtx {
+            writes: Mutex<HashMap<ParamPtr, f32>>,
+        }
+        impl GuiContextInner for MockCtx {
+            fn plugin_api(&self) -> PluginApi {
+                PluginApi::Clap
+            }
+            unsafe fn raw_begin_set_parameter(&self, _param: ParamPtr) {}
+            unsafe fn raw_set_parameter_normalized(&self, param: ParamPtr, normalized: f32) {
+                self.writes.lock().unwrap().insert(param, normalized);
+            }
+            unsafe fn raw_end_set_parameter(&self, _param: ParamPtr) {}
+            fn get_state(&self) -> PluginState {
+                unimplemented!("not needed for parameter reset")
+            }
+            fn set_state(&self, _state: PluginState) {}
+            fn request_restart(&self) {}
+        }
+
+        let idx = 3;
+        let defaults = BandParamSet::new(idx);
+        // A band with non-default values everywhere it matters, simulating a configured band.
+        let mut b = BandParamSet::new(idx);
+        b.enabled = BoolParam::new("On", true);
+        b.kind = EnumParam::new("Type", BandKindParam::HighShelf);
+        b.freq = FloatParam::new("Frequency", 4321.0, defaults.freq.range());
+        b.gain = FloatParam::new("Gain", 7.5, defaults.gain.range());
+        b.q = FloatParam::new("Q", 2.5, defaults.q.range());
+        b.order = IntParam::new("Order", 8, defaults.order.range());
+        b.set_phase(PhaseModeParam::Linear);
+        b.set_kernel(KernelPresetParam::Long);
+        b.dyn_on = BoolParam::new("Dynamics on", true);
+        b.dyn_mode = EnumParam::new("Mode", DynamicsModeParam::UpwardCompression);
+        b.dyn_detector = EnumParam::new("Detector", DetectorParam::Peak);
+        b.dyn_weighting = EnumParam::new("Detector weighting", WeightingParam::K);
+        b.dyn_attack = FloatParam::new("Attack", 42.0, defaults.dyn_attack.range());
+        b.dyn_range = FloatParam::new("Max range", 30.0, defaults.dyn_range.range());
+        b.set_sat_pre_type(SaturationKindParam::Tape);
+        b.sat_pre_drive = FloatParam::new("Pre drive", 12.0, defaults.sat_pre_drive.range());
+        b.set_sat_post_type(SaturationKindParam::Tube);
+        b.set_sat_os(OversampleParam::X8);
+        b.set_used(true);
+
+        let ctx = MockCtx {
+            writes: Mutex::new(HashMap::new()),
+        };
+        let setter = ParamSetter::new(&ctx);
+        reset_band(&setter, &b, idx);
+
+        macro_rules! check {
+            ($($field:ident),* $(,)?) => {$(
+                let ptr = b.$field.as_ptr();
+                let want = defaults.$field.preview_normalized(defaults.$field.value());
+                let got = ctx.writes.lock().unwrap().get(&ptr).copied();
+                let got = got.unwrap_or_else(|| panic!("field {} was not reset", stringify!($field)));
+                assert!(
+                    (got - want).abs() < 1e-6,
+                    "field {} reset to normalized {got}, expected {want}",
+                    stringify!($field)
+                );
+            )*};
+        }
+        check!(
+            enabled, kind, freq, gain, q, order,
+            dyn_on, dyn_mode, dyn_detector, dyn_rms_ms, dyn_weighting, dyn_threshold, dyn_ratio, dyn_knee,
+            dyn_attack, dyn_release, dyn_shape, dyn_range, dyn_src_own, dyn_src_full, dyn_offset,
+            sat_pre_drive, sat_pre_mix, sat_pre_trim,
+            sat_post_drive, sat_post_mix, sat_post_trim,
+        );
+        assert_eq!(ctx.writes.lock().unwrap().len(), 27, "every host parameter must be written");
+        // Persisted (non-parameter) mode settings are reset directly too.
+        assert_eq!(b.phase(), PhaseModeParam::Minimum);
+        assert_eq!(b.kernel(), KernelPresetParam::Balanced);
+        assert_eq!(b.sat_pre_type(), SaturationKindParam::Off);
+        assert_eq!(b.sat_post_type(), SaturationKindParam::Off);
+        assert_eq!(b.sat_os(), OversampleParam::X2);
+        assert!(!b.is_used(), "removing a band clears its used flag");
+    }
+
+    #[test]
+    fn slope_step_arrows_wrap_around_both_ends() {
+        let ladder: Vec<f64> = BandKind::Bell.slope_options();
+        assert_eq!(ladder.first(), Some(&6.0));
+        assert_eq!(ladder.last(), Some(&96.0));
+        assert_eq!(step_slope(&ladder, 6.0, -1), 96.0, "previous on the first step wraps to the last");
+        assert_eq!(step_slope(&ladder, 96.0, 1), 6.0, "next on the last step wraps to the first");
+        assert_eq!(step_slope(&ladder, 12.0, 1), 18.0);
+        assert_eq!(step_slope(&ladder, 12.0, -1), 6.0);
+        // An off-ladder value starts from the first step.
+        assert_eq!(step_slope(&ladder, 17.0, 1), 12.0);
+        assert_eq!(step_slope(&[], 12.0, 1), 12.0);
+    }
+
+    #[test]
+    fn slider_double_click_resets_to_default_over_any_click_jump() {
+        // Double-click (even when the click-position jump also reported a change) -> default.
+        assert_eq!(slider_commit(true, true, 5.0, -24.0), Some(-24.0));
+        assert_eq!(slider_commit(true, false, 5.0, -24.0), Some(-24.0));
+        // Normal drag or click -> edited value.
+        assert_eq!(slider_commit(false, true, 5.0, -24.0), Some(5.0));
+        // Untouched slider -> nothing written.
+        assert_eq!(slider_commit(false, false, 5.0, -24.0), None);
+    }
+
+    #[test]
+    fn slider_display_precision_follows_magnitude() {
+        // Frequency / dB / timing: 0.01 below 100, 0.1 for 100..1000, 1 above.
+        for (v, want) in [(0.0, 2), (50.0, 2), (99.99, 2), (100.0, 1), (511.6, 1), (999.0, 1), (1000.0, 0), (12345.0, 0)] {
+            assert_eq!(display_decimals(Precision::General, v), want, "general {v}");
+            assert_eq!(display_decimals(Precision::General, -v), want, "general {v}");
+        }
+        // Q: 0.001 below 1, 0.01 above.
+        for (v, want) in [(0.1, 3), (0.707, 3), (0.999, 3), (1.0, 2), (2.5, 2), (30.0, 2)] {
+            assert_eq!(display_decimals(Precision::Q, v), want, "Q {v}");
+        }
+    }
+
+    #[test]
+    fn slider_rows_share_label_rail_and_value_columns() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 600.0))),
+            ..Default::default()
+        };
+        // (label, slider left, slider right, value field right)
+        let mut rows: Vec<(&str, f32, f32, f32)> = vec![];
+        let _ = ctx.run_ui(input, |ui| {
+            ui.set_max_width(300.0);
+            for (label, val, suffix) in [
+                ("Gain", 4.0f32, " dB"),
+                ("RMS window", 10.0, " ms"),
+                ("Own band ×", 1.0, ""),
+                ("Fullband in ×", 0.0, ""),
+            ] {
+                let row_width = ui.available_width();
+                let spacing = ui.spacing().item_spacing.x;
+                let rail = (row_width - LABEL_COL_WIDTH - VALUE_COL_WIDTH - 2.0 * spacing).max(40.0);
+                ui.horizontal(|ui| {
+                    label_cell(ui, label);
+                    ui.spacing_mut().slider_width = rail;
+                    let mut v = val;
+                    let slider = ui.add(egui::Slider::new(&mut v, -80.0..=100.0).show_value(false));
+                    let (value_rect, _) = ui.allocate_exact_size(
+                        Vec2::new(VALUE_COL_WIDTH, ui.spacing().interact_size.y),
+                        Sense::hover(),
+                    );
+                    let r = ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(value_rect)
+                            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                        |ui| ui.add(egui::DragValue::new(&mut v).suffix(suffix).fixed_decimals(1)),
+                    );
+                    rows.push((label, slider.rect.left(), slider.rect.right(), r.inner.rect.right()));
+                });
+            }
+        });
+        assert_eq!(rows.len(), 4);
+        let (_, left0, right0, value0) = rows[0];
+        for (label, left, right, value_right) in &rows {
+            assert!((left - left0).abs() < 0.01, "{label}: rail left {left} != {left0}");
+            assert!((right - right0).abs() < 0.01, "{label}: rail right {right} != {right0}");
+            assert!(
+                (value_right - value0).abs() < 0.01,
+                "{label}: value right {value_right} != {value0}"
+            );
+        }
+    }
+
+    #[test]
+    fn keyboard_focus_is_surrendered_unless_a_text_field_is_editing() {
+        let ctx = egui::Context::default();
+        // A clicked non-text widget (button, slider, ...) must not keep keyboard focus, otherwise
+        // the editor claims all keys and host shortcuts stop working.
+        let widget_id = egui::Id::unique("some_clicked_widget");
+        ctx.memory_mut(|m| m.request_focus(widget_id));
+        assert!(ctx.egui_wants_keyboard_input());
+        release_transient_focus(&ctx);
+        assert!(!ctx.egui_wants_keyboard_input(), "focus on a non-text widget must be released");
+
+        // An active text field (editing a slider's number) keeps focus so typing still works.
+        let mut text = String::new();
+        let mut edit_id = None;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            let r = ui.text_edit_singleline(&mut text);
+            r.request_focus();
+            edit_id = Some(r.id);
+        });
+        let edit_id = edit_id.expect("text edit was built");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(edit_id));
+        assert!(ctx.text_edit_focused());
+        release_transient_focus(&ctx);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(edit_id), "text editing must keep the keyboard");
+        assert!(ctx.egui_wants_keyboard_input());
+
+        // Clicking a slider's number part to type a value must also keep focus (the DragValue
+        // stores its edit state on the click frame).
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0));
+        let input = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            ..Default::default()
+        };
+        let mut number = 0.0f32;
+        let mut run = |ctx: &egui::Context, events: Vec<egui::Event>| -> Pos2 {
+            let mut pos = Pos2::ZERO;
+            let _ = ctx.run_ui(input(events), |ui| {
+                let r = ui.add(egui::DragValue::new(&mut number));
+                pos = r.rect.center();
+            });
+            pos
+        };
+        let pos = run(&ctx, vec![]);
+        run(
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+        );
+        run(
+            &ctx,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        );
+        assert!(ctx.text_edit_focused(), "clicking the number field must enter text editing");
+        release_transient_focus(&ctx);
+        assert!(ctx.egui_wants_keyboard_input(), "number editing must keep the keyboard");
+    }
+}

@@ -360,6 +360,22 @@ impl EqPlugin {
         }
     }
 
+    /// Early exit for blocks that pass the audio through untouched (bypass, no active bands):
+    /// clear the live dynamics readouts and feed the unchanged output to the analyzer.
+    fn finish_passthrough(
+        &self,
+        analyzer_on: bool,
+        channels: &[&mut [f32]],
+        num_channels: usize,
+        samples: usize,
+    ) -> ProcessStatus {
+        self.clear_live_reductions();
+        if analyzer_on {
+            capture_mono(channels, num_channels, samples, &self.analyzer.output);
+        }
+        ProcessStatus::Normal
+    }
+
     /// Read every band's parameters once for this block (filter, phase engine, dynamics,
     /// saturation). The same snapshot feeds the minimum-phase chain, the linear-phase engine
     /// and the reference latency, so all three see identical inputs.
@@ -550,11 +566,7 @@ impl Plugin for EqPlugin {
         };
         if let Some((core, phase, kernel)) = audition {
             if self.params.bypass.value() {
-                self.clear_live_reductions();
-                if analyzer_on {
-                    capture_mono(channels, num_channels, samples, &self.analyzer.output);
-                }
-                return ProcessStatus::Normal;
+                return self.finish_passthrough(analyzer_on, channels, num_channels, samples);
             }
             let fs = self.sample_rate;
             let filter_latency = match phase {
@@ -634,11 +646,7 @@ impl Plugin for EqPlugin {
                     }
                 }
             }
-            self.clear_live_reductions();
-            if analyzer_on {
-                capture_mono(channels, num_channels, samples, &self.analyzer.output);
-            }
-            return ProcessStatus::Normal;
+            return self.finish_passthrough(analyzer_on, channels, num_channels, samples);
         }
 
         // Transient listening modes: solo bypasses every other band, delta subtracts the
@@ -730,21 +738,13 @@ impl Plugin for EqPlugin {
         }
 
         if self.params.bypass.value() {
-            self.clear_live_reductions();
-            if analyzer_on {
-                capture_mono(channels, num_channels, samples, &self.analyzer.output);
-            }
-            return ProcessStatus::Normal;
+            return self.finish_passthrough(analyzer_on, channels, num_channels, samples);
         }
 
         let any_min_phase = run.iter().any(|r| !matches!(r, BandRun::Off));
         let any_linear = self.linear.latency_samples() > 0;
         if !any_min_phase && !any_linear && !delta_on {
-            self.clear_live_reductions();
-            if analyzer_on {
-                capture_mono(channels, num_channels, samples, &self.analyzer.output);
-            }
-            return ProcessStatus::Normal;
+            return self.finish_passthrough(analyzer_on, channels, num_channels, samples);
         }
 
         // Serial chain, sample by sample: minimum-phase bands (dry + effect branch) first, then

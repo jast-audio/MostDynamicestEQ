@@ -1,0 +1,54 @@
+//! Editor colours and per-band colour generation.
+
+use egui::Color32;
+pub(super) const COL_BG: Color32 = Color32::from_rgb(22, 24, 28);
+pub(super) const COL_GRID: Color32 = Color32::from_rgb(44, 48, 55);
+pub(super) const COL_GRID_STRONG: Color32 = Color32::from_rgb(70, 76, 86);
+pub(super) const COL_TEXT: Color32 = Color32::from_rgb(150, 156, 166);
+pub(super) const COL_OVERALL: Color32 = Color32::from_rgb(240, 242, 246);
+
+pub(super) fn band_color(i: usize) -> Color32 {
+    let h = (i as f32 * 0.618_034) % 1.0;
+    hsv_to_rgb(h, 0.58, 0.96)
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> Color32 {
+    let i = (h * 6.0).floor();
+    let f = h * 6.0 - i;
+    let p = v * (1.0 - s);
+    let q = v * (1.0 - f * s);
+    let t = v * (1.0 - (1.0 - f) * s);
+    let (r, g, b) = match (i as i32).rem_euclid(6) {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    };
+    Color32::from_rgb((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8)
+}
+
+/// Lighten a colour towards white by `amount` (0..=1), keeping its alpha.
+pub(super) fn lighten(c: Color32, amount: f32) -> Color32 {
+    let lift = |v: u8| (v as f32 + (255.0 - v as f32) * amount).clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(lift(c.r()), lift(c.g()), lift(c.b()), c.a())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::params::NUM_BANDS;
+
+    #[test]
+    fn band_colors_are_distinct_and_opaque() {
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..NUM_BANDS {
+            let c = band_color(i);
+            assert_eq!(c.a(), 255);
+            seen.insert((c.r(), c.g(), c.b()));
+        }
+        // Golden-angle hues: the first 24 bands should all differ (no exact RGB collisions).
+        assert!(seen.len() >= NUM_BANDS - 1, "band colours collide: {}", seen.len());
+    }
+}

@@ -26,7 +26,7 @@ use core::f64::consts::{PI, SQRT_2};
 
 use crate::complex::C;
 use crate::design::{bilinear_cascade, bilinear_stage, AnalogStage, BandDesign, Branch, Stage, StageState};
-use crate::params::{order_for_slope, BandKind, BandParams, ORDER_MAX};
+use crate::params::{slope_to_order, BandKind, BandParams, ORDER_MAX};
 
 /// Digital prewarping: the prototype frequency `|p| = 1` maps to `freq` at `sample_rate`.
 #[inline]
@@ -299,7 +299,7 @@ fn bell_stages(order: usize, q_user: f64, g_lin: f64, gamma: f64) -> Vec<Stage> 
 /// pivot). Up to two first-order tilt sections sharpen the transition around the pivot, with the
 /// per-section gain chosen so the cascaded asymptote always equals the configured amount.
 fn tilt_sections(gain_db: f64) -> (usize, f64) {
-    let s = gain_db.clamp(-crate::params::TILT_MAX_DB_OCT, crate::params::TILT_MAX_DB_OCT);
+    let s = gain_db.clamp(-crate::params::TILT_MAX_GAIN_DB, crate::params::TILT_MAX_GAIN_DB);
     let n = ((s.abs() / 6.0).ceil() as usize).clamp(1, 2);
     let a = 10f64.powf((s / n as f64) / 20.0);
     (n, a)
@@ -337,7 +337,7 @@ pub fn design_band(params: &BandParams, sample_rate: f64) -> BandDesign {
     let top = 0.49 * sample_rate;
     let freq = p.freq.min(top);
     let gamma = warp(freq, sample_rate);
-    let order = order_for_slope(p.kind, p.slope_db_oct);
+    let order = slope_to_order(p.slope_db_oct);
     let g_lin = 10f64.powf(p.gain_db / 20.0);
 
     let (stages, gain) = match p.kind {
@@ -468,7 +468,7 @@ pub struct GainBandFilter {
 impl GainBandFilter {
     pub fn new(params: &BandParams, sample_rate: f64) -> Self {
         let p = params.clamped();
-        let order = order_for_slope(p.kind, p.slope_db_oct);
+        let order = slope_to_order(p.slope_db_oct);
         let bw = butterworth_qs(order);
         let f = section_q_scale(p.q, bw.len());
         let mut qs = [0.0; MAX_BIQUADS];

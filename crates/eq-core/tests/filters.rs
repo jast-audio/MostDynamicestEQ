@@ -1,6 +1,6 @@
 use core::f64::consts::PI;
 
-use eq_core::params::{order_for_slope, Q_MAX, Q_MIN};
+use eq_core::params::{slope_to_order, Q_MAX, Q_MIN};
 use eq_core::proto::*;
 use eq_core::*;
 
@@ -55,16 +55,16 @@ fn slope_ladder_is_fixed_six_db_steps_up_to_96() {
     assert_eq!(BandKind::LowShelf.slope_options().len(), 16);
 
     // Slopes snap to the nearest valid step and clamp to the ladder.
-    assert_eq!(order_for_slope(BandKind::LowPass, 1.0), 1);
-    assert_eq!(order_for_slope(BandKind::LowPass, 47.0), 8);
-    assert_eq!(order_for_slope(BandKind::LowPass, 500.0), 16);
-    assert_eq!(order_for_slope(BandKind::Bell, 6.0), 1);
-    assert_eq!(order_for_slope(BandKind::Bell, 17.0), 3); // 18 dB/oct is the nearer bell step
-    assert_eq!(order_for_slope(BandKind::Bell, 19.0), 3);
-    assert_eq!(order_for_slope(BandKind::Bell, 26.0), 4);
-    assert_eq!(order_for_slope(BandKind::Bell, 95.0), 16);
-    assert_eq!(order_for_slope(BandKind::Bell, 96.0), 16);
-    assert_eq!(order_for_slope(BandKind::Bell, 100.0), 16);
+    assert_eq!(slope_to_order(1.0), 1);
+    assert_eq!(slope_to_order(47.0), 8);
+    assert_eq!(slope_to_order(500.0), 16);
+    assert_eq!(slope_to_order(6.0), 1);
+    assert_eq!(slope_to_order(17.0), 3); // 18 dB/oct is the nearer bell step
+    assert_eq!(slope_to_order(19.0), 3);
+    assert_eq!(slope_to_order(26.0), 4);
+    assert_eq!(slope_to_order(95.0), 16);
+    assert_eq!(slope_to_order(96.0), 16);
+    assert_eq!(slope_to_order(100.0), 16);
 
     let p = BandParams {
         kind: BandKind::LowPass,

@@ -495,7 +495,7 @@ pub struct BandParamSet {
     pub kind: EnumParam<BandKindParam>,
     #[id = "band_freq"]
     pub freq: FloatParam,
-    /// Gain in dB for shelves/bell, tilt slope in dB/oct for tilt.
+    /// Gain in dB for shelves/bell, maximum tilt gain in dB for tilt.
     #[id = "band_gain"]
     pub gain: FloatParam,
     #[id = "band_q"]
@@ -806,9 +806,9 @@ impl DynSnap {
     /// Sidechain matrix for the two wired sources: [own band, fullband input].
     pub fn matrix(&self) -> SidechainMatrix {
         let mut m = SidechainMatrix::empty(NUM_SC_SOURCES);
-        m.level_weights = vec![self.own, self.full];
-        m.level_detectors = vec![self.detector, self.detector];
-        m.level_offset_db = self.offset;
+        m.set_level_source(0, self.own, self.detector);
+        m.set_level_source(1, self.full, self.detector);
+        m.set_level_offset_db(self.offset);
         m
     }
 

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
-use eq_core::params::{F_MAX, F_MIN, GAIN_MAX_DB, Q_MAX, Q_MIN, TILT_MAX_DB_OCT};
+use eq_core::params::{F_MAX, F_MIN, GAIN_MAX_DB, Q_MAX, Q_MIN, TILT_MAX_GAIN_DB};
 use eq_core::{
     audition_design, depth_from_reduction, design_band, effective_tilt_db_oct, effective_value_db, BandKind,
     BandParams as CoreBandParams, NEUTRAL_Q,
@@ -19,7 +19,7 @@ use nice_plug::context::gui::{GuiContext, ParamSetter};
 use nice_plug::prelude::*;
 use nice_plug_egui::{Frame, NiceEguiApp};
 
-use crate::analyzer::{spectrum_db, AnalyzerShared, AuditionState, ANALYZER_FFT_SIZE};
+use crate::analyzer::{spectrum_db, AnalyzerShared, AuditionState, ListenMode, ANALYZER_FFT_SIZE};
 use crate::params::{
     BandKindParam, BandParamSet, DetectorParam, DynamicsModeParam, EqParams, KernelPresetParam, OversampleParam, PhaseModeParam,
     SaturationKindParam, ShapeParam, WeightingParam, NUM_BANDS,
@@ -369,7 +369,7 @@ fn slider_row(
 }
 
 /// `slider_row` with an explicit, narrower display range (tilt shares the ±36 dB gain parameter
-/// but only ±`TILT_MAX_DB_OCT` is meaningful for it).
+/// but only ±`TILT_MAX_GAIN_DB` is meaningful for it).
 #[allow(clippy::too_many_arguments)]
 fn slider_row_with_range(
     ui: &mut egui::Ui,
@@ -537,9 +537,7 @@ impl EqUi {
         let bins = ANALYZER_FFT_SIZE / 2 + 1;
         // Fresh editor: listening modes always start off.
         analyzer.enabled.store(false, Ordering::Relaxed);
-        audition.solo.store(-1, Ordering::Relaxed);
-        audition.audition.store(-1, Ordering::Relaxed);
-        audition.delta.store(false, Ordering::Relaxed);
+        audition.clear();
         Self {
             params,
             sample_rate_bits,
@@ -624,14 +622,22 @@ impl EqUi {
             self.solo_on = false;
             self.delta = false;
         }
-        let target = focused.map_or(-1, |i| i as i32);
-        self.audition.solo.store(if self.solo_on { target } else { -1 }, Ordering::Relaxed);
-        self.audition
-            .audition
-            .store(if self.audition_on { target } else { -1 }, Ordering::Relaxed);
-        self.audition
-            .delta
-            .store(self.delta && !self.audition_on, Ordering::Relaxed);
+        // Publish the single listening mode. After the checks above: Audition excludes Solo and
+        // Delta, Solo/Audition require a valid focused band, and Delta without Solo is the global
+        // processed-minus-dry delta.
+        let mode = match focused {
+            Some(band) if self.audition_on => ListenMode::Audition(band as u8),
+            Some(band) if self.solo_on => {
+                if self.delta {
+                    ListenMode::SoloDelta(band as u8)
+                } else {
+                    ListenMode::Solo(band as u8)
+                }
+            }
+            _ if self.delta && !self.audition_on && !self.solo_on => ListenMode::Delta,
+            _ => ListenMode::Off,
+        };
+        self.audition.set(mode);
     }
 
     /// Whether a switched-off band should still be shown (greyed, draggable) in the graph/list:
@@ -907,9 +913,7 @@ impl Drop for EqUi {
     fn drop(&mut self) {
         // Listening/analyzer modes are transient: never leave them active after the editor closes.
         self.analyzer.enabled.store(false, Ordering::Relaxed);
-        self.audition.solo.store(-1, Ordering::Relaxed);
-        self.audition.audition.store(-1, Ordering::Relaxed);
-        self.audition.delta.store(false, Ordering::Relaxed);
+        self.audition.clear();
     }
 }
 
@@ -1157,8 +1161,8 @@ impl EqUi {
             // Tilt uses the gain control as the maximum tilt gain in dB.
             if kind == BandKindParam::Tilt {
                 let g = b.gain.value();
-                if g.abs() > TILT_MAX_DB_OCT as f32 {
-                    set_f32(setter, &b.gain, g.clamp(-(TILT_MAX_DB_OCT as f32), TILT_MAX_DB_OCT as f32));
+                if g.abs() > TILT_MAX_GAIN_DB as f32 {
+                    set_f32(setter, &b.gain, g.clamp(-(TILT_MAX_GAIN_DB as f32), TILT_MAX_GAIN_DB as f32));
                 }
             }
         }
@@ -1186,8 +1190,8 @@ impl EqUi {
                 "Tilt gain in dB: asymptotes ±gain around the pivot.",
                 setter,
                 &b.gain,
-                -(TILT_MAX_DB_OCT as f32),
-                TILT_MAX_DB_OCT as f32,
+                -(TILT_MAX_GAIN_DB as f32),
+                TILT_MAX_GAIN_DB as f32,
             );
         } else if core_kind.uses_gain() {
             slider_row(
@@ -1796,7 +1800,7 @@ impl EqUi {
                 let freq = x_to_freq(pos.x, rect).clamp(F_MIN, F_MAX);
                 set_f32(&setter, &b.freq, freq as f32);
                 if kind.uses_gain() || kind.uses_tilt() {
-                    let max = if kind.uses_tilt() { TILT_MAX_DB_OCT as f32 } else { GAIN_MAX_DB as f32 };
+                    let max = if kind.uses_tilt() { TILT_MAX_GAIN_DB as f32 } else { GAIN_MAX_DB as f32 };
                     let gain = y_to_db(pos.y, rect, range).clamp(-max, max);
                     set_f32(&setter, &b.gain, gain);
                 } else if matches!(kind, BandKind::LowPass | BandKind::HighPass) {
@@ -2465,29 +2469,35 @@ mod tests {
         ui.solo_on = true;
         ui.delta = true;
         ui.sync_listening_state();
-        assert_eq!(audition.solo.load(Ordering::Relaxed), 0);
-        assert!(audition.delta.load(Ordering::Relaxed));
-        assert_eq!(audition.audition.load(Ordering::Relaxed), -1);
+        assert_eq!(audition.get(), ListenMode::SoloDelta(0));
 
         ui.selected = Some(1);
         ui.sync_listening_state();
         assert!(ui.solo_on, "solo follows the focused band");
-        assert_eq!(audition.solo.load(Ordering::Relaxed), 1);
+        assert_eq!(audition.get(), ListenMode::SoloDelta(1));
 
         // Audition is exclusive with both solo and delta.
         ui.audition_on = true;
         ui.sync_listening_state();
         assert!(ui.audition_on);
         assert!(!ui.solo_on && !ui.delta, "audition clears solo and delta");
-        assert_eq!(audition.audition.load(Ordering::Relaxed), 1);
-        assert_eq!(audition.solo.load(Ordering::Relaxed), -1);
-        assert!(!audition.delta.load(Ordering::Relaxed));
+        assert_eq!(audition.get(), ListenMode::Audition(1));
 
         // Audition follows focus too, but is unavailable for tilt (button hidden, state cleared).
         ui.selected = Some(2);
         ui.sync_listening_state();
         assert!(!ui.audition_on);
-        assert_eq!(audition.audition.load(Ordering::Relaxed), -1);
+        assert_eq!(audition.get(), ListenMode::Off);
+
+        // Delta without solo is the global delta; with solo it is the focused band's delta.
+        ui.selected = Some(0);
+        ui.delta = true;
+        ui.solo_on = false;
+        ui.sync_listening_state();
+        assert_eq!(audition.get(), ListenMode::Delta);
+        ui.solo_on = true;
+        ui.sync_listening_state();
+        assert_eq!(audition.get(), ListenMode::SoloDelta(0));
 
         // Solo needs at least two active bands.
         let (mut ui1, _p1, audition1) = make_ui([true, false, false]);
@@ -2495,7 +2505,7 @@ mod tests {
         ui1.solo_on = true;
         ui1.sync_listening_state();
         assert!(!ui1.solo_on, "solo clears when only one band is active");
-        assert_eq!(audition1.solo.load(Ordering::Relaxed), -1);
+        assert_eq!(audition1.get(), ListenMode::Off);
     }
 
     #[test]

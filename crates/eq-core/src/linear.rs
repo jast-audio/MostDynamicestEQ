@@ -9,7 +9,7 @@
 use core::f64::consts::PI;
 
 use crate::complex::C;
-use crate::params::{BandKind, TILT_MAX_DB_OCT};
+use crate::params::{BandKind, TILT_MAX_GAIN_DB};
 
 /// Partition hop of the FFT convolution engine. The engine delays every signal by one hop (on
 /// top of the kernel's centre delay) while collecting a full partition.
@@ -20,7 +20,7 @@ pub const HOP: usize = 64;
 fn gain_unit_impl(kind: BandKind, value: f64) -> f64 {
     if kind == BandKind::Tilt {
         // Tilt's scalar is normalized so −12..+12 dB/oct maps to 0..2 with 1 = flat.
-        1.0 + value / TILT_MAX_DB_OCT
+        1.0 + value / TILT_MAX_GAIN_DB
     } else {
         10f64.powf(value / 20.0)
     }

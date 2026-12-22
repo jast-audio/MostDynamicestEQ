@@ -25,7 +25,7 @@ mod linear_phase;
 mod params;
 mod ui;
 
-use analyzer::{AnalyzerShared, AuditionState, CaptureRing, DelayRing};
+use analyzer::{AnalyzerShared, AuditionState, CaptureRing, DelayRing, ListenMode};
 use dynamics_slot::DynamicsSlot;
 
 pub use params::{
@@ -535,16 +535,18 @@ impl Plugin for EqPlugin {
             capture_mono(channels, num_channels, samples, &self.analyzer.input);
         }
 
+        // Transient listening mode (not a host parameter), read once per block.
+        let listen = self.audition.get();
         // Audition (headphones): output only the focused band's isolated contribution. Dynamics
         // and saturation are disabled; the filter follows the band's phase mode (min-phase IIR or
         // a separate zero-phase FIR design).
-        let audition_raw = self.audition.audition.load(Ordering::Relaxed);
-        let audition = if audition_raw >= 0 && (audition_raw as usize) < NUM_BANDS {
-            let b = &self.params.bands[audition_raw as usize];
-            let core = b.to_core();
-            (b.enabled.value() && core.kind != BandKind::Tilt).then(|| (core, b.phase().to_core(), b.kernel().to_core()))
-        } else {
-            None
+        let audition = match listen {
+            ListenMode::Audition(band) if (band as usize) < NUM_BANDS => {
+                let b = &self.params.bands[band as usize];
+                let core = b.to_core();
+                (b.enabled.value() && core.kind != BandKind::Tilt).then(|| (core, b.phase().to_core(), b.kernel().to_core()))
+            }
+            _ => None,
         };
         if let Some((core, phase, kernel)) = audition {
             if self.params.bypass.value() {
@@ -639,18 +641,18 @@ impl Plugin for EqPlugin {
             return ProcessStatus::Normal;
         }
 
-        // Transient listening modes (not host parameters): solo bypasses every other band, delta
-        // subtracts the latency-aligned plugin input from the output.
-        let solo_raw = self.audition.solo.load(Ordering::Relaxed);
-        let solo_band = if solo_raw >= 0
-            && (solo_raw as usize) < NUM_BANDS
-            && self.params.bands[solo_raw as usize].enabled.value()
-        {
-            Some(solo_raw as usize)
-        } else {
-            None
+        // Transient listening modes: solo bypasses every other band, delta subtracts the
+        // latency-aligned plugin input from the output; SoloDelta is both (the soloed band's
+        // added signal). A soloed band only takes effect while it is enabled.
+        let (solo_band, delta_on) = match listen {
+            ListenMode::Solo(band) | ListenMode::SoloDelta(band) => {
+                let idx = band as usize;
+                let valid = idx < NUM_BANDS && self.params.bands[idx].enabled.value();
+                (valid.then_some(idx), matches!(listen, ListenMode::SoloDelta(_)))
+            }
+            ListenMode::Delta => (None, true),
+            _ => (None, false),
         };
-        let delta_on = self.audition.delta.load(Ordering::Relaxed);
 
         // One parameter snapshot for the whole block, split into the minimum-phase IIR chain and
         // the linear-phase FIR section (bands bypassed by Solo are masked out of `inputs`).

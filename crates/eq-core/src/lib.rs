@@ -18,8 +18,8 @@ pub mod saturate;
 
 pub use complex::C;
 pub use dynamics::{
-    depth_from_reduction, effective_tilt_db_oct, effective_value_db, BallisticsShape, DetectorMode, DynamicsMode, DynamicsParams,
-    DynamicsUnit, SidechainMatrix, Weighting,
+    depth_from_reduction, effective_tilt_db_oct, effective_value_db, BallisticsShape, DetectorMode, DynamicsMode,
+    DynamicsParams, DynamicsUnit, SidechainMatrix, SidechainSource, Weighting,
 };
 pub use design::{bilinear_stage, AnalogStage, BandDesign, Branch, Stage, StageState};
 pub use linear::{

@@ -15,7 +15,7 @@ use core::f64::consts::PI;
 
 use crate::complex::C;
 use crate::design::{bilinear_stage, AnalogStage, Stage, StageState};
-use crate::params::TILT_MAX_DB_OCT;
+use crate::params::TILT_MAX_GAIN_DB;
 
 /// Levels are floored at this value so the gain computer never sees −∞.
 pub const LEVEL_FLOOR_DB: f64 = -160.0;
@@ -478,13 +478,37 @@ fn c_weighting_stages(fs: f64) -> Vec<Stage> {
 // Sidechain matrix and dynamics unit
 // ---------------------------------------------------------------------------------------------
 
-/// Sidechain mixing matrix over `N` sources (own band, other bands, fullband, external, …).
+/// Routing of one sidechain source: its gain on the audio mix path, its weight on the dB level
+/// path, and the detector used for it on the level path.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SidechainSource {
+    /// Gain in the audio waveform mix (`Σ audio_gain[i] · weighted_i`); 0 = not in the mix.
+    pub audio_gain: f64,
+    /// Weight on the dB level path (`Σ level_weight[i] · level_i(dB)`); 0 = not in the sum.
+    pub level_weight: f64,
+    /// Detector mode of this source on the level path.
+    pub level_detector: DetectorMode,
+}
+
+impl Default for SidechainSource {
+    fn default() -> Self {
+        Self {
+            audio_gain: 0.0,
+            level_weight: 0.0,
+            level_detector: DetectorMode::default(),
+        }
+    }
+}
+
+/// Sidechain mixing matrix over `N` sources (own band, other bands, fullband, external, …), one
+/// [`SidechainSource`] per source so the audio gain, level weight and detector of a source can
+/// never go out of sync.
 ///
 /// * **Level path (primary):** every source is weighted, detected and combined in dB:
-///   `Σ level_weights[i] · level_i(dB) + level_offset_db`. Signed weights allow differences such
+///   `Σ level_weight[i] · level_i(dB) + level_offset_db`. Signed weights allow differences such
 ///   as wideband RMS minus band peak.
 /// * **Audio path (secondary):** weighted source signals are summed as audio
-///   (`Σ audio_gains[i] · weighted_i`), then weighted and detected as one signal. Signed gains
+///   (`Σ audio_gain[i] · weighted_i`), then weighted and detected as one signal. Signed gains
 ///   allow waveform cancellation (e.g. external minus band).
 ///
 /// If both paths are configured, the detected level is the sum of the level-path dB value and
@@ -492,22 +516,17 @@ fn c_weighting_stages(fs: f64) -> Vec<Stage> {
 /// minus band peak), so level-relative sidechains with mixed detectors work out of the box.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SidechainMatrix {
-    pub audio_gains: Vec<f64>,
-    pub audio_detector: DetectorMode,
-    pub level_weights: Vec<f64>,
-    /// Detector mode per source on the level path (same length as `level_weights`).
-    pub level_detectors: Vec<DetectorMode>,
-    pub level_offset_db: f64,
+    sources: Vec<SidechainSource>,
+    audio_detector: DetectorMode,
+    level_offset_db: f64,
 }
 
 impl SidechainMatrix {
     /// `n` sources with both paths silent.
     pub fn empty(n: usize) -> Self {
         Self {
-            audio_gains: vec![0.0; n],
+            sources: vec![SidechainSource::default(); n],
             audio_detector: DetectorMode::default(),
-            level_weights: vec![0.0; n],
-            level_detectors: vec![DetectorMode::default(); n],
             level_offset_db: 0.0,
         }
     }
@@ -515,20 +534,60 @@ impl SidechainMatrix {
     /// Only source 0 at 0 dB on the level path (the usual "detect the band itself").
     pub fn own(n: usize) -> Self {
         let mut m = Self::empty(n);
-        m.level_weights[0] = 1.0;
+        if let Some(source) = m.sources.first_mut() {
+            source.level_weight = 1.0;
+        }
         m
     }
 
+    /// Per-source routing, in source order.
+    pub fn sources(&self) -> &[SidechainSource] {
+        &self.sources
+    }
+
+    /// Detector applied to the summed audio path.
+    pub fn audio_detector(&self) -> DetectorMode {
+        self.audio_detector
+    }
+
+    /// Offset added to the dB-level sidechain sum.
+    pub fn level_offset_db(&self) -> f64 {
+        self.level_offset_db
+    }
+
     pub fn num_sources(&self) -> usize {
-        self.audio_gains.len().max(self.level_weights.len())
+        self.sources.len()
+    }
+
+    /// Configure source `index` on the level path (ignored when out of range).
+    pub fn set_level_source(&mut self, index: usize, weight: f64, detector: DetectorMode) {
+        if let Some(source) = self.sources.get_mut(index) {
+            source.level_weight = weight;
+            source.level_detector = detector;
+        }
+    }
+
+    /// Configure source `index` on the audio waveform-mix path (ignored when out of range).
+    pub fn set_audio_gain(&mut self, index: usize, gain: f64) {
+        if let Some(source) = self.sources.get_mut(index) {
+            source.audio_gain = gain;
+        }
+    }
+
+    pub fn set_audio_detector(&mut self, detector: DetectorMode) {
+        self.audio_detector = detector;
+    }
+
+    pub fn set_level_offset_db(&mut self, offset_db: f64) {
+        self.level_offset_db = offset_db;
     }
 
     pub fn has_level_path(&self) -> bool {
-        self.level_weights.iter().any(|&w| w != 0.0)
+        self.sources.iter().any(|s| s.level_weight != 0.0)
     }
 
     pub fn has_audio_path(&self) -> bool {
-        self.audio_gains.iter().any(|&g| g != 0.0)
+        self.sources.iter().any(|s| s.audio_gain != 0.0)
     }
 }
 
@@ -583,24 +642,23 @@ pub struct DynamicsUnit {
 impl DynamicsUnit {
     pub fn new(params: DynamicsParams, matrix: &SidechainMatrix, sample_rate: f64) -> Self {
         let fs = sample_rate.max(1.0);
-        let n = matrix.num_sources();
-        let level_weights: Vec<f64> = (0..n).map(|i| matrix.level_weights.get(i).copied().unwrap_or(0.0)).collect();
-        let audio_gains: Vec<f64> = (0..n).map(|i| matrix.audio_gains.get(i).copied().unwrap_or(0.0)).collect();
+        let sources = matrix.sources();
+        let n = sources.len();
+        let level_weights: Vec<f64> = sources.iter().map(|s| s.level_weight).collect();
+        let audio_gains: Vec<f64> = sources.iter().map(|s| s.audio_gain).collect();
         let has_level = level_weights.iter().any(|&w| w != 0.0);
         let has_audio = audio_gains.iter().any(|&g| g != 0.0);
-        let level_detectors: Vec<Detector> = (0..n)
-            .map(|i| Detector::new(matrix.level_detectors.get(i).copied().unwrap_or_default(), fs))
-            .collect();
+        let level_detectors: Vec<Detector> = sources.iter().map(|s| Detector::new(s.level_detector, fs)).collect();
         Self {
             params,
             sample_rate: fs,
             level_weights,
             audio_gains,
-            level_offset_db: matrix.level_offset_db,
+            level_offset_db: matrix.level_offset_db(),
             level_filters: (0..n).map(|_| WeightingFilter::new(params.weighting, fs)).collect(),
             level_detectors,
             audio_filter: WeightingFilter::new(params.weighting, fs),
-            audio_detector: Detector::new(matrix.audio_detector, fs),
+            audio_detector: Detector::new(matrix.audio_detector(), fs),
             ballistics: Ballistics::new(params.attack_ms, params.release_ms, params.shape, fs),
             has_level,
             has_audio,
@@ -725,8 +783,9 @@ pub fn depth_from_reduction(r_db: f64, max_range_db: f64) -> f64 {
     1.0 - 10f64.powf(-r / 20.0)
 }
 
-/// Effective tilt slope (dB/oct) after dynamics: `S = static − R`, clamped to the tilt range.
+/// Effective tilt gain (dB, the maximum tilt amount) after dynamics: `value = static − R`,
+/// clamped to ±[`TILT_MAX_GAIN_DB`].
 #[inline]
 pub fn effective_tilt_db_oct(static_db_oct: f64, r_db: f64) -> f64 {
-    effective_value_db(static_db_oct, r_db, TILT_MAX_DB_OCT)
+    effective_value_db(static_db_oct, r_db, TILT_MAX_GAIN_DB)
 }

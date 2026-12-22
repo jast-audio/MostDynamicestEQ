@@ -1,12 +1,12 @@
 //! Audio→GUI analyzer capture, audition state and spectrum helpers.
 //!
 //! Everything shared between the audio thread and the editor is lock-free: analyzer rings use
-//! per-sample atomics (f32 bits) plus a published write cursor, and the audition toggles are
-//! atomics read once per audio block. No allocation happens on the audio thread for the analyzer;
-//! the delta dry-delay line allocates only when the audition mode or latency changes.
+//! per-sample atomics (f32 bits) plus a published write cursor, and the listening mode is a
+//! single atomic word read once per audio block. No allocation happens on the audio thread for
+//! the analyzer; the delta dry-delay line allocates only when the audition mode or latency changes.
 
 use core::f64::consts::PI;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use eq_core::linear::fft;
 use eq_core::C;
@@ -89,25 +89,80 @@ impl Default for AnalyzerShared {
     }
 }
 
-/// Transient listening-mode state shared UI → audio (not host parameters, not persisted).
+/// Transient listening mode shared UI → audio (not a host parameter, not persisted).
+///
+/// One value instead of three independent flags: the combinations the UI allows (and nothing
+/// else) are representable, so the audio thread never has to resolve conflicting solo / audition
+/// / delta state. The band index is the focused band the mode is locked to; the audio thread
+/// still validates it against `NUM_BANDS` and the band's enabled flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListenMode {
+    /// Normal processing.
+    Off,
+    /// Bypass every other band: hear the indexed band alone.
+    Solo(u8),
+    /// Solo combined with delta: hear only the indexed band's added signal.
+    SoloDelta(u8),
+    /// Processed output minus the latency-aligned dry input (all bands).
+    Delta,
+    /// Replace the output with the indexed band's isolated audition contribution.
+    Audition(u8),
+}
+
+impl ListenMode {
+    const TAG_DELTA: u32 = 0x400;
+    const TAG_SOLO: u32 = 0x100;
+    const TAG_SOLO_DELTA: u32 = 0x200;
+    const TAG_AUDITION: u32 = 0x300;
+    const BAND_MASK: u32 = 0xFF;
+
+    /// Encode into an atomic word: a tag in the upper bits plus the band index in the low byte.
+    pub fn encode(self) -> u32 {
+        match self {
+            ListenMode::Off => 0,
+            ListenMode::Delta => Self::TAG_DELTA,
+            ListenMode::Solo(band) => Self::TAG_SOLO | band as u32,
+            ListenMode::SoloDelta(band) => Self::TAG_SOLO_DELTA | band as u32,
+            ListenMode::Audition(band) => Self::TAG_AUDITION | band as u32,
+        }
+    }
+
+    /// Decode an atomic word; unknown tags decode as `Off`.
+    pub fn decode(bits: u32) -> Self {
+        let band = (bits & Self::BAND_MASK) as u8;
+        match bits & !Self::BAND_MASK {
+            Self::TAG_DELTA => ListenMode::Delta,
+            Self::TAG_SOLO => ListenMode::Solo(band),
+            Self::TAG_SOLO_DELTA => ListenMode::SoloDelta(band),
+            Self::TAG_AUDITION => ListenMode::Audition(band),
+            _ => ListenMode::Off,
+        }
+    }
+}
+
+/// The shared listening mode, written by the editor and read once per audio block.
 pub struct AuditionState {
-    /// Index of the soloed band (focused band while Solo is on), or −1 for no solo.
-    pub solo: AtomicI32,
-    /// Index of the auditioned band (focused band while headphones mode is on), or −1 for off.
-    /// Audition replaces the whole output with that band's isolated contribution.
-    pub audition: AtomicI32,
-    /// Delta listening: output = processed − latency-aligned dry input (with solo active this is
-    /// the soloed band's added signal).
-    pub delta: AtomicBool,
+    mode: AtomicU32,
 }
 
 impl AuditionState {
     pub fn new() -> Self {
         Self {
-            solo: AtomicI32::new(-1),
-            audition: AtomicI32::new(-1),
-            delta: AtomicBool::new(false),
+            mode: AtomicU32::new(ListenMode::Off.encode()),
         }
+    }
+
+    pub fn get(&self) -> ListenMode {
+        ListenMode::decode(self.mode.load(Ordering::Relaxed))
+    }
+
+    pub fn set(&self, mode: ListenMode) {
+        self.mode.store(mode.encode(), Ordering::Relaxed);
+    }
+
+    /// Return to normal processing (editor open / close).
+    pub fn clear(&self) {
+        self.set(ListenMode::Off);
     }
 }
 
@@ -239,6 +294,24 @@ mod tests {
         let mut db = vec![0.0f32; n / 2 + 1];
         spectrum_db(&signal, &mut scratch, &mut db);
         assert!(db.iter().all(|&v| v <= -119.0), "silence spectrum not at floor: {:?}", &db[..4]);
+    }
+
+    #[test]
+    fn listen_mode_encoding_round_trips_and_rejects_unknown_tags() {
+        for mode in [
+            ListenMode::Off,
+            ListenMode::Delta,
+            ListenMode::Solo(0),
+            ListenMode::Solo(23),
+            ListenMode::SoloDelta(7),
+            ListenMode::Audition(11),
+        ] {
+            assert_eq!(ListenMode::decode(mode.encode()), mode);
+        }
+        // Unknown tags and unused low bits without a tag decode as Off.
+        assert_eq!(ListenMode::decode(0x500), ListenMode::Off);
+        assert_eq!(ListenMode::decode(0x2), ListenMode::Off);
+        assert_eq!(ListenMode::decode(u32::MAX), ListenMode::Off);
     }
 
     #[test]

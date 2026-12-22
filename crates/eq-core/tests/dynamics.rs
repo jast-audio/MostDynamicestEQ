@@ -408,8 +408,8 @@ fn depth_mapping_is_cut_only_and_correct() {
 fn level_relative_sidechain_fullband_rms_minus_band_peak() {
     // Sources: [0] fullband (RMS), [1] band (peak). Weights [+1, −1].
     let mut m = SidechainMatrix::empty(2);
-    m.level_weights = vec![1.0, -1.0];
-    m.level_detectors = vec![DetectorMode::Rms { window_ms: 20.0 }, DetectorMode::Peak];
+    m.set_level_source(0, 1.0, DetectorMode::Rms { window_ms: 20.0 });
+    m.set_level_source(1, -1.0, DetectorMode::Peak);
 
     let mut p = fast_params(DynamicsMode::DownwardCompression);
     p.threshold_db = 0.0;
@@ -439,7 +439,7 @@ fn level_relative_sidechain_fullband_rms_minus_band_peak() {
     approx(last, 0.0, 0.02, "below threshold → no reduction");
 
     // level_offset_db shifts the sidechain level.
-    m.level_offset_db = 12.0;
+    m.set_level_offset_db(12.0);
     let mut unit = DynamicsUnit::new(p, &m, FS);
     let mut last = 0.0;
     for i in 0..(FS * 2.0) as usize {
@@ -454,8 +454,8 @@ fn difference_sidechain_is_gated_in_silence() {
     // Rel mode: full − band. In silence both detectors sit at the floor, so the raw difference
     // would be 0 dB and trigger maximum reduction. The silence gate must keep reduction at 0.
     let mut m = SidechainMatrix::empty(2);
-    m.level_weights = vec![-1.0, 1.0];
-    m.level_detectors = vec![DetectorMode::Peak, DetectorMode::Peak];
+    m.set_level_source(0, -1.0, DetectorMode::Peak);
+    m.set_level_source(1, 1.0, DetectorMode::Peak);
     let mut p = fast_params(DynamicsMode::DownwardCompression);
     p.threshold_db = -24.0;
     p.ratio = 8.0;
@@ -482,8 +482,9 @@ fn difference_sidechain_is_gated_in_silence() {
 fn audio_domain_sidechain_mixes_waveforms_before_detection() {
     // External (source 0) minus band (source 1) as audio: identical signals cancel.
     let mut m = SidechainMatrix::empty(2);
-    m.audio_gains = vec![1.0, -1.0];
-    m.audio_detector = DetectorMode::Peak;
+    m.set_audio_gain(0, 1.0);
+    m.set_audio_gain(1, -1.0);
+    m.set_audio_detector(DetectorMode::Peak);
     let mut p = fast_params(DynamicsMode::DownwardCompression);
     p.threshold_db = -20.0;
     p.ratio = 4.0;
@@ -502,17 +503,15 @@ fn audio_domain_sidechain_mixes_waveforms_before_detection() {
     // (gain 1 on source 0, peak −6.02 dB) → SC = −12.04 dB. With the −20 dB threshold:
     // R = (−12.04 + 20)·0.75 = 5.97 dB.
     let mut both = SidechainMatrix::empty(2);
-    both.level_weights[0] = 1.0;
-    both.level_detectors[0] = DetectorMode::Peak;
-    both.audio_gains[0] = 1.0;
-    both.audio_detector = DetectorMode::Peak;
+    both.set_level_source(0, 1.0, DetectorMode::Peak);
+    both.set_audio_gain(0, 1.0);
+    both.set_audio_detector(DetectorMode::Peak);
     let mut unit = DynamicsUnit::new(p, &both, FS);
     let r = sine_peak(&mut unit, 1000.0, FS, 6, |x| vec![0.5 * x, 0.0]);
     approx(r, (-12.0412 + 20.0) * 0.75, 0.06, "combined level path + audio path");
     // A single path gives the same 5.97 dB: the combination is the two detected levels added.
     let mut level_only = SidechainMatrix::empty(2);
-    level_only.level_weights[0] = 1.0;
-    level_only.level_detectors[0] = DetectorMode::Peak;
+    level_only.set_level_source(0, 1.0, DetectorMode::Peak);
     let mut unit = DynamicsUnit::new(p, &level_only, FS);
     let one_path = sine_peak(&mut unit, 1000.0, FS, 6, |x| vec![0.5 * x, 0.0]);
     approx(one_path, 10.4846, 0.06, "level path alone");
@@ -552,7 +551,7 @@ fn weighting_scales_the_detected_level() {
     // threshold, while the same level at 100 Hz (about −1.6 dB) is reduced less.
     let matrix = {
         let mut m = SidechainMatrix::own(1);
-        m.level_detectors[0] = DetectorMode::Peak;
+        m.set_level_source(0, 1.0, DetectorMode::Peak);
         m
     };
     let mut p = fast_params(DynamicsMode::DownwardCompression);
@@ -633,7 +632,7 @@ fn shape_and_times_apply_to_the_smoothed_reduction() {
     // Fast attack, slow release: a short loud burst cuts quickly and recovers slowly.
     let matrix = {
         let mut m = SidechainMatrix::own(1);
-        m.level_detectors[0] = DetectorMode::Peak;
+        m.set_level_source(0, 1.0, DetectorMode::Peak);
         m
     };
     for shape in BallisticsShape::ALL {

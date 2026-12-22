@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use eq_core::dynamics::{DetectorMode, DynamicsMode, Weighting};
-use eq_core::params::{TILT_MAX_DB_OCT, GAIN_MAX_DB};
+use eq_core::params::{TILT_MAX_GAIN_DB, GAIN_MAX_DB};
 use eq_core::{BandKind, NEUTRAL_Q};
 use eq_plugin::{
     BandKindParam, BandParamSet, DetectorParam, DynamicsModeParam, EqParams, KernelPresetParam, PhaseModeParam, WeightingParam,
@@ -309,9 +309,11 @@ fn dynamics_defaults_and_snapshot_mapping() {
     // Matrix: two sources (own band, fullband input) on the level path, same detector for both.
     let m = snap.matrix();
     assert_eq!(m.num_sources(), 2);
-    assert_eq!(m.level_weights, vec![1.0, 0.0]);
-    assert_eq!(m.level_detectors, vec![DetectorMode::Rms { window_ms: 10.0 }; 2]);
-    assert_eq!(m.level_offset_db, 0.0);
+    let weights: Vec<f64> = m.sources().iter().map(|s| s.level_weight).collect();
+    let detectors: Vec<DetectorMode> = m.sources().iter().map(|s| s.level_detector).collect();
+    assert_eq!(weights, vec![1.0, 0.0]);
+    assert_eq!(detectors, vec![DetectorMode::Rms { window_ms: 10.0 }; 2]);
+    assert_eq!(m.level_offset_db(), 0.0);
     assert!(!m.has_audio_path());
 
     // Structure changes only when a structural control changes; continuous controls do not.
@@ -345,14 +347,15 @@ fn dynamics_defaults_and_snapshot_mapping() {
     assert_eq!(snap.own, 1.0);
     assert_eq!(snap.full, -0.5);
     let m = snap.matrix();
-    assert_eq!(m.level_weights, vec![1.0, -0.5]);
+    let weights: Vec<f64> = m.sources().iter().map(|s| s.level_weight).collect();
+    assert_eq!(weights, vec![1.0, -0.5]);
 }
 
 #[test]
 fn core_mapping_clamps_and_snaps() {
-    // Tilt: gain is a tilt slope clamped to ±12 dB/oct.
+    // Tilt: gain is the maximum tilt gain in dB, clamped to ±12.
     let tilt = band_with(BandKindParam::Tilt, 1000.0, 30.0, 0.707, 2);
-    assert_eq!(tilt.to_core().gain_db, TILT_MAX_DB_OCT);
+    assert_eq!(tilt.to_core().gain_db, TILT_MAX_GAIN_DB);
     assert_eq!(tilt.to_core().kind, BandKind::Tilt);
 
     // Bell keeps odd orders now: order 3 = 18 dB/oct (three biquad sections).

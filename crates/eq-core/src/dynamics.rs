@@ -20,6 +20,12 @@ use crate::params::TILT_MAX_DB_OCT;
 /// Levels are floored at this value so the gain computer never sees −∞.
 pub const LEVEL_FLOOR_DB: f64 = -160.0;
 
+/// If every weighted level-path source is at or below this level, the level path is treated as
+/// silent (`LEVEL_FLOOR_DB`) instead of summing to 0 dB. Without this, difference-based
+/// sidechains such as `full − band` read 0 dB in silence (both sources at the floor) and trigger
+/// maximum reduction.
+pub const SIDECHAIN_SILENCE_DB: f64 = -120.0;
+
 // ---------------------------------------------------------------------------------------------
 // Modes and gain computer
 // ---------------------------------------------------------------------------------------------
@@ -621,17 +627,27 @@ impl DynamicsUnit {
         debug_assert!(sources.len() >= n);
         let mut sc_db = 0.0;
         let mut audio_sum = 0.0;
+        let mut max_level = LEVEL_FLOOR_DB;
         for i in 0..n {
             let x = sources.get(i).copied().unwrap_or(0.0);
             let w = self.level_filters[i].process(x);
             audio_sum += self.audio_gains[i] * w;
             if self.has_level {
                 let level = self.level_detectors[i].process(w);
+                if self.level_weights[i] != 0.0 {
+                    max_level = max_level.max(level);
+                }
                 sc_db += self.level_weights[i] * level;
             }
         }
         if self.has_level {
-            sc_db += self.level_offset_db;
+            // Difference-based sidechains (e.g. full − band) would read 0 dB in silence because
+            // both sources sit at the floor; gate the level path to silence instead.
+            if max_level <= SIDECHAIN_SILENCE_DB {
+                sc_db = LEVEL_FLOOR_DB;
+            } else {
+                sc_db += self.level_offset_db;
+            }
         }
         if self.has_audio {
             sc_db += self.audio_detector.process(audio_sum);

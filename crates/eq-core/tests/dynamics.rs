@@ -450,6 +450,35 @@ fn level_relative_sidechain_fullband_rms_minus_band_peak() {
 }
 
 #[test]
+fn difference_sidechain_is_gated_in_silence() {
+    // Rel mode: full − band. In silence both detectors sit at the floor, so the raw difference
+    // would be 0 dB and trigger maximum reduction. The silence gate must keep reduction at 0.
+    let mut m = SidechainMatrix::empty(2);
+    m.level_weights = vec![-1.0, 1.0];
+    m.level_detectors = vec![DetectorMode::Peak, DetectorMode::Peak];
+    let mut p = fast_params(DynamicsMode::DownwardCompression);
+    p.threshold_db = -24.0;
+    p.ratio = 8.0;
+    p.max_range_db = 12.0;
+    let mut unit = DynamicsUnit::new(p, &m, FS);
+    let mut last = 0.0;
+    for _ in 0..(FS * 0.5) as usize {
+        last = unit.process(&[0.0, 0.0]);
+    }
+    approx(last, 0.0, 1e-9, "silence must not trigger a difference sidechain");
+
+    // Once the fullband source has signal, the difference sidechain works normally again.
+    let mut unit = DynamicsUnit::new(p, &m, FS);
+    let mut last = 0.0;
+    for i in 0..(FS * 0.5) as usize {
+        let full = 0.5 * (2.0 * PI * 1000.0 * i as f64 / FS).sin();
+        last = unit.process(&[0.0, full]);
+    }
+    // full peak −6.02 dB, band at floor −160 dB → difference +153.98 dB, clamped to max range 12.
+    approx(last, 12.0, 0.05, "difference sidechain active with signal present");
+}
+
+#[test]
 fn audio_domain_sidechain_mixes_waveforms_before_detection() {
     // External (source 0) minus band (source 1) as audio: identical signals cancel.
     let mut m = SidechainMatrix::empty(2);

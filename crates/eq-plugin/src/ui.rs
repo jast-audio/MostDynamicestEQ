@@ -120,6 +120,37 @@ const LABEL_COL_WIDTH: f32 = 80.0;
 /// Fixed-width, right-aligned value column for slider rows.
 const VALUE_COL_WIDTH: f32 = 72.0;
 
+/// Display precision class for slider values.
+#[derive(Clone, Copy)]
+enum Precision {
+    /// Frequency / dB / timing / ratio / mix: 0.01 below 100, 0.1 for 100..1000, 1 above.
+    General,
+    /// Q: 0.001 below 1, 0.01 above.
+    Q,
+}
+
+fn display_decimals(precision: Precision, value: f32) -> usize {
+    let a = value.abs();
+    match precision {
+        Precision::General => {
+            if a < 100.0 {
+                2
+            } else if a < 1000.0 {
+                1
+            } else {
+                0
+            }
+        }
+        Precision::Q => {
+            if a < 1.0 {
+                3
+            } else {
+                2
+            }
+        }
+    }
+}
+
 fn label_cell(ui: &mut egui::Ui, label: &str) {
     ui.allocate_ui_with_layout(
         Vec2::new(LABEL_COL_WIDTH, ui.spacing().interact_size.y),
@@ -295,7 +326,7 @@ fn slider_row(
     range: std::ops::RangeInclusive<f32>,
     logarithmic: bool,
     suffix: &str,
-    decimals: usize,
+    precision: Precision,
     tip: &str,
     setter: &ParamSetter,
     param: &FloatParam,
@@ -310,9 +341,12 @@ fn slider_row(
         label_cell(ui, label);
         ui.spacing_mut().slider_width = rail;
         let mut v = value.clamp(*range.start(), *range.end());
+        // `smart_aim(false)`: no snapping to coarse "nice" steps; the value follows the pointer
+        // at pixel resolution (float precision).
         let mut r = ui.add(
             egui::Slider::new(&mut v, range.clone())
                 .logarithmic(logarithmic)
+                .smart_aim(false)
                 .show_value(false),
         );
         if !tip.is_empty() {
@@ -333,10 +367,17 @@ fn slider_row(
         if double_clicked {
             ui.ctx().request_repaint();
         }
-        // Right-aligned value field in its own fixed column.
-        ui.allocate_ui_with_layout(
+        // Right-aligned value field in its own fixed-width column. Allocate the column rect
+        // explicitly (an auto-sized child would shrink to the text and lose the alignment).
+        let decimals = display_decimals(precision, v);
+        let (value_rect, _) = ui.allocate_exact_size(
             Vec2::new(VALUE_COL_WIDTH, ui.spacing().interact_size.y),
-            egui::Layout::right_to_left(egui::Align::Center),
+            Sense::hover(),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(value_rect)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
             |ui| {
                 let span = (*range.end() - *range.start()).abs().max(1e-6);
                 let speed = (span / 300.0).max(0.001);
@@ -346,7 +387,7 @@ fn slider_row(
                         .range(range.clone())
                         .speed(speed)
                         .suffix(suffix)
-                        .max_decimals(decimals),
+                        .fixed_decimals(decimals),
                 );
                 if dr.changed() {
                     set_f32(setter, param, dv);
@@ -417,6 +458,9 @@ pub struct EqUi {
     /// Audition (headphones) toggle for the focused band: listen only to that band's isolated
     /// contribution. Mutually exclusive with Solo and Delta; unavailable for tilt bands.
     audition_on: bool,
+    /// Per-band UI-local flag: the sidechain source row is in Custom mode (weights may still
+    /// equal a preset value right after clicking Custom; editing them keeps Custom selected).
+    sidechain_custom: [bool; NUM_BANDS],
     // Analyzer scratch buffers (allocated once).
     an_raw_in: Vec<f32>,
     an_raw_out: Vec<f32>,
@@ -461,6 +505,7 @@ impl EqUi {
             delta: false,
             solo_on: false,
             audition_on: false,
+            sidechain_custom: [false; NUM_BANDS],
             an_raw_in: vec![0.0; ANALYZER_FFT_SIZE],
             an_raw_out: vec![0.0; ANALYZER_FFT_SIZE],
             an_fft: vec![eq_core::C::ZERO; ANALYZER_FFT_SIZE],
@@ -987,12 +1032,23 @@ impl EqUi {
             -24.0..=36.0,
             false,
             " dB",
-            1,
+            Precision::General,
             "Input drive into the nonlinearity, in dB.",
             setter,
             drive_p,
         );
-        slider_row(ui, "Mix", mix_p.value(), 0.0..=1.0, false, "", 2, "Blend between clean (0) and saturated (1).", setter, mix_p);
+        slider_row(
+            ui,
+            "Mix",
+            mix_p.value(),
+            0.0..=1.0,
+            false,
+            "",
+            Precision::General,
+            "Blend between clean (0) and saturated (1).",
+            setter,
+            mix_p,
+        );
         slider_row(
             ui,
             "Trim",
@@ -1000,7 +1056,7 @@ impl EqUi {
             -24.0..=24.0,
             false,
             " dB",
-            1,
+            Precision::General,
             "Output trim of the saturation branch, in dB.",
             setter,
             trim_p,
@@ -1071,7 +1127,7 @@ impl EqUi {
             F_MIN as f32..=F_MAX as f32,
             true,
             " Hz",
-            1,
+            Precision::General,
             "Centre frequency (bell / tilt pivot) or cutoff frequency.",
             setter,
             &b.freq,
@@ -1086,7 +1142,7 @@ impl EqUi {
                 -(TILT_MAX_DB_OCT as f32)..=(TILT_MAX_DB_OCT as f32),
                 false,
                 " dB",
-                1,
+                Precision::General,
                 "Tilt gain in dB: asymptotes ±gain around the pivot.",
                 setter,
                 &b.gain,
@@ -1099,7 +1155,7 @@ impl EqUi {
                 -(GAIN_MAX_DB as f32)..=(GAIN_MAX_DB as f32),
                 false,
                 " dB",
-                2,
+                Precision::General,
                 "Static gain in dB (positive boosts, negative cuts).",
                 setter,
                 &b.gain,
@@ -1115,7 +1171,7 @@ impl EqUi {
                 Q_MIN as f32..=Q_MAX as f32,
                 true,
                 "",
-                3,
+                Precision::Q,
                 "Q / resonance. 0.707 is neutral for LP/HP and shelves; sets the bell's half-gain width.",
                 setter,
                 &b.q,
@@ -1174,6 +1230,13 @@ impl EqUi {
         let kind = b.kind.value().to_core();
         let is_depth = matches!(kind, BandKind::LowPass | BandKind::HighPass);
 
+        // LP/HP dynamics are only supported in linear phase: hide the controls entirely in
+        // minimum phase and just explain why.
+        if is_depth && b.phase() != PhaseModeParam::Linear {
+            ui.small("LP/HP dynamics require Linear phase. Select Linear phase in the Filter section's phase controls.");
+            return;
+        }
+
         let mut on = b.dyn_on.value();
         if ui.checkbox(&mut on, "Enable dynamics").changed() {
             set_bool(setter, &b.dyn_on, on);
@@ -1183,11 +1246,7 @@ impl EqUi {
             return;
         }
         if is_depth {
-            if b.phase() == PhaseModeParam::Linear {
-                ui.small("Depth dynamics (linear phase): R ≥ 0 modulates depth d = 1 − 10^(−R/20); the band starts flat and deepens. Cut-only.");
-            } else {
-                ui.small("LP/HP dynamics require Linear phase. Select Linear phase in the Filter tab phase controls; in minimum phase this band stays a static filter.");
-            }
+            ui.small("Depth dynamics (linear phase): R ≥ 0 modulates depth d = 1 − 10^(−R/20); the band starts flat and deepens. Cut-only.");
         }
         ui.add_space(4.0);
 
@@ -1239,7 +1298,7 @@ impl EqUi {
                 1.0..=100.0,
                 true,
                 " ms",
-                1,
+                Precision::General,
                 "Averaging window of the RMS detector.",
                 setter,
                 &b.dyn_rms_ms,
@@ -1260,13 +1319,35 @@ impl EqUi {
             -80.0..=0.0,
             false,
             " dB",
-            1,
+            Precision::General,
             "Sidechain level (dB) where dynamics start.",
             setter,
             &b.dyn_threshold,
         );
-        slider_row(ui, "Ratio", b.dyn_ratio.value(), 1.0..=20.0, true, ":1", 2, "Gain-change ratio.", setter, &b.dyn_ratio);
-        slider_row(ui, "Knee", b.dyn_knee.value(), 0.0..=24.0, false, " dB", 1, "Soft-knee width in dB.", setter, &b.dyn_knee);
+        slider_row(
+            ui,
+            "Ratio",
+            b.dyn_ratio.value(),
+            1.0..=20.0,
+            true,
+            ":1",
+            Precision::General,
+            "Gain-change ratio.",
+            setter,
+            &b.dyn_ratio,
+        );
+        slider_row(
+            ui,
+            "Knee",
+            b.dyn_knee.value(),
+            0.0..=24.0,
+            false,
+            " dB",
+            Precision::General,
+            "Soft-knee width in dB.",
+            setter,
+            &b.dyn_knee,
+        );
         slider_row(
             ui,
             "Max range",
@@ -1274,7 +1355,7 @@ impl EqUi {
             0.0..=36.0,
             false,
             " dB",
-            1,
+            Precision::General,
             "Maximum gain reduction (or depth) in dB.",
             setter,
             &b.dyn_range,
@@ -1288,7 +1369,7 @@ impl EqUi {
             0.05..=500.0,
             true,
             " ms",
-            1,
+            Precision::General,
             "Attack time (10–90 %) in ms.",
             setter,
             &b.dyn_attack,
@@ -1300,7 +1381,7 @@ impl EqUi {
             1.0..=5000.0,
             true,
             " ms",
-            1,
+            Precision::General,
             "Release time (10–90 %) in ms.",
             setter,
             &b.dyn_release,
@@ -1319,7 +1400,7 @@ impl EqUi {
         let own = b.dyn_src_own.value();
         let full = b.dyn_src_full.value();
         let near = |a: f32, b: f32| (a - b).abs() < 0.005;
-        let source = if near(own, 1.0) && near(full, 0.0) {
+        let preset_source = if near(own, 1.0) && near(full, 0.0) {
             0
         } else if near(own, 0.0) && near(full, 1.0) {
             1
@@ -1328,6 +1409,10 @@ impl EqUi {
         } else {
             3
         };
+        // Custom stays selected after clicking it even while the weights still equal a preset;
+        // any non-preset weight combination is Custom regardless of the flag.
+        let source = if preset_source == 3 || self.sidechain_custom[i] { 3 } else { preset_source };
+        let mut new_source = source;
         ui.horizontal(|ui| {
             label_cell(ui, "Source");
             for (idx, label, tip) in [
@@ -1337,6 +1422,7 @@ impl EqUi {
                 (3, "Custom", "Set the own-band and fullband weights manually"),
             ] {
                 if toggle_button(ui, source == idx, label).on_hover_text(tip).clicked() && source != idx {
+                    new_source = idx;
                     match idx {
                         0 => {
                             set_f32(setter, &b.dyn_src_own, 1.0);
@@ -1355,6 +1441,9 @@ impl EqUi {
                 }
             }
         });
+        if new_source != source {
+            self.sidechain_custom[i] = new_source == 3;
+        }
         if source == 3 {
             slider_row(
                 ui,
@@ -1363,7 +1452,7 @@ impl EqUi {
                 -2.0..=2.0,
                 false,
                 "",
-                2,
+                Precision::General,
                 "dB-level weight of the band's own signal in the sidechain sum.",
                 setter,
                 &b.dyn_src_own,
@@ -1375,7 +1464,7 @@ impl EqUi {
                 -2.0..=2.0,
                 false,
                 "",
-                2,
+                Precision::General,
                 "dB-level weight of the fullband input in the sidechain sum.",
                 setter,
                 &b.dyn_src_full,
@@ -1389,7 +1478,7 @@ impl EqUi {
             -60.0..=60.0,
             false,
             " dB",
-            1,
+            Precision::General,
             "Offset added to the sidechain level sum, in dB.",
             setter,
             &b.dyn_offset,
@@ -2264,6 +2353,58 @@ mod tests {
         assert_eq!(slider_commit(false, true, 5.0, -24.0), Some(5.0));
         // Untouched slider -> nothing written.
         assert_eq!(slider_commit(false, false, 5.0, -24.0), None);
+    }
+
+    #[test]
+    fn slider_display_precision_follows_magnitude() {
+        // Frequency / dB / timing: 0.01 below 100, 0.1 for 100..1000, 1 above.
+        for (v, want) in [(0.0, 2), (50.0, 2), (99.99, 2), (100.0, 1), (511.6, 1), (999.0, 1), (1000.0, 0), (12345.0, 0)] {
+            assert_eq!(display_decimals(Precision::General, v), want, "general {v}");
+            assert_eq!(display_decimals(Precision::General, -v), want, "general {v}");
+        }
+        // Q: 0.001 below 1, 0.01 above.
+        for (v, want) in [(0.1, 3), (0.707, 3), (0.999, 3), (1.0, 2), (2.5, 2), (30.0, 2)] {
+            assert_eq!(display_decimals(Precision::Q, v), want, "Q {v}");
+        }
+    }
+
+    #[test]
+    fn slider_value_column_is_right_aligned() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 600.0))),
+            ..Default::default()
+        };
+        let mut rights = vec![];
+        let _ = ctx.run_ui(input, |ui| {
+            ui.set_max_width(300.0);
+            for (val, suffix) in [(400.0f32, " Hz"), (10.0, " ms"), (-24.0, " dB")] {
+                let row_width = ui.available_width();
+                let spacing = ui.spacing().item_spacing.x;
+                let rail = (row_width - LABEL_COL_WIDTH - VALUE_COL_WIDTH - 2.0 * spacing).max(40.0);
+                ui.horizontal(|ui| {
+                    label_cell(ui, "X");
+                    ui.spacing_mut().slider_width = rail;
+                    let mut v = val;
+                    ui.add(egui::Slider::new(&mut v, -80.0..=100.0).show_value(false));
+                    let (value_rect, _) = ui.allocate_exact_size(
+                        Vec2::new(VALUE_COL_WIDTH, ui.spacing().interact_size.y),
+                        Sense::hover(),
+                    );
+                    let r = ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(value_rect)
+                            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                        |ui| ui.add(egui::DragValue::new(&mut v).suffix(suffix).fixed_decimals(1)),
+                    );
+                    rights.push(r.inner.rect.right());
+                });
+            }
+        });
+        assert_eq!(rights.len(), 3);
+        for r in &rights {
+            assert!((r - rights[0]).abs() < 0.01, "value fields not right-aligned: {rights:?}");
+        }
     }
 
     #[test]

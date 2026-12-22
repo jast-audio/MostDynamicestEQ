@@ -148,6 +148,19 @@ impl EqUi {
             .filter(|&i| i < NUM_BANDS && self.params.bands[i].enabled.value())
     }
 
+    /// Mark bands enabled from outside the UI (e.g. host automation) as used so they show up.
+    /// Must run before interaction/drawing only: editing a parameter through `ParamSetter` is
+    /// queued to the host and its new value is not visible in the parameter until a later audio
+    /// cycle, so a band removed this frame would otherwise look "enabled but unused" and be
+    /// marked used again (leaving it behind as a greyed-out disabled band).
+    fn reconcile_used_flags(&mut self) {
+        for b in &self.params.bands {
+            if b.enabled.value() && !b.is_used() {
+                b.set_used(true);
+            }
+        }
+    }
+
     /// Reconcile the transient listening modes with the current focus and publish them to the
     /// audio thread.
     ///
@@ -156,12 +169,6 @@ impl EqUi {
     /// Delta; Solo + Delta remain combinable and mean the focused band's added signal, while
     /// Delta without Solo is the global (all bands) delta. Audition is not available for tilt.
     fn sync_listening_state(&mut self) {
-        // A band enabled from outside the UI (e.g. host automation) still counts as used.
-        for b in &self.params.bands {
-            if b.enabled.value() && !b.is_used() {
-                b.set_used(true);
-            }
-        }
         let focused = self.focused_enabled_band();
         // Solo is only meaningful with at least two active bands.
         if self.active_band_count() <= 1 || focused.is_none() {
@@ -216,6 +223,7 @@ impl EqUi {
         if self.menu_band == Some(i) {
             self.menu_band = None;
         }
+        self.sidechain_custom[i] = false;
     }
 
     /// Create a band from a zone ghost in the first inactive slot.
@@ -262,6 +270,7 @@ impl NiceEguiApp for EqUi {
         let Some(gui_context) = self.gui_context.clone() else {
             return;
         };
+        self.reconcile_used_flags();
         self.sync_listening_state();
         // Header with a small margin from the view border; the sidebar and graph share the same
         // top margin so their contents start on the same line.
@@ -328,6 +337,70 @@ mod tests {
         let restored = BandParamSet::new(0);
         restored.deserialize_fields(&fields);
         assert!(restored.is_used());
+    }
+
+    #[test]
+    fn removing_a_band_is_not_undone_by_the_stale_parameter_value() {
+        use nice_plug::context::gui::GuiContextInner;
+        use nice_plug::prelude::{ParamPtr, PluginApi, PluginState};
+
+        // ParamSetter updates are queued to the host: like the CLAP/VST3 wrappers, this mock does
+        // not change the parameter values synchronously, so `enabled.value()` stays true until
+        // the next audio cycle.
+        struct MockCtx;
+        impl GuiContextInner for MockCtx {
+            fn plugin_api(&self) -> PluginApi {
+                PluginApi::Clap
+            }
+            unsafe fn raw_begin_set_parameter(&self, _param: ParamPtr) {}
+            unsafe fn raw_set_parameter_normalized(&self, _param: ParamPtr, _normalized: f32) {}
+            unsafe fn raw_end_set_parameter(&self, _param: ParamPtr) {}
+            fn get_state(&self) -> PluginState {
+                unimplemented!("not needed for band removal")
+            }
+            fn set_state(&self, _state: PluginState) {}
+            fn request_restart(&self) {}
+        }
+
+        let mut params = EqParams::default();
+        params.bands[0].enabled = BoolParam::new("On", true);
+        params.bands[0].set_used(true);
+        let params = Arc::new(params);
+        let mut ui = EqUi::new(
+            params.clone(),
+            Arc::new(AtomicU32::new(48_000.0f32.to_bits())),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new((0..NUM_BANDS).map(|_| AtomicU32::new(0)).collect()),
+            Arc::new(AnalyzerShared::new()),
+            Arc::new(AuditionState::new()),
+        );
+
+        let ctx = MockCtx;
+        let setter = ParamSetter::new(&ctx);
+        ui.remove_band(&setter, 0);
+        assert!(!params.bands[0].is_used(), "remove clears the used flag");
+        // End-of-frame sync must not mistake the stale `enabled == true` for host automation.
+        ui.sync_listening_state();
+        assert!(!params.bands[0].is_used(), "removed band stayed marked used");
+
+        // Once the host applies the queued disable the band is off and unused; reconcile leaves it
+        // hidden, while a band enabled from outside the UI (host automation) is still picked up.
+        let mut params = EqParams::default();
+        params.bands[0].enabled = BoolParam::new("On", false);
+        params.bands[1].enabled = BoolParam::new("On", true);
+        let params = Arc::new(params);
+        let mut ui = EqUi::new(
+            params.clone(),
+            Arc::new(AtomicU32::new(48_000.0f32.to_bits())),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new((0..NUM_BANDS).map(|_| AtomicU32::new(0)).collect()),
+            Arc::new(AnalyzerShared::new()),
+            Arc::new(AuditionState::new()),
+        );
+        ui.reconcile_used_flags();
+        assert!(!params.bands[0].is_used());
+        assert!(!ui.disabled_band_visible(0));
+        assert!(params.bands[1].is_used());
     }
 
     #[test]

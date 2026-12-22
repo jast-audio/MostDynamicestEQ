@@ -117,6 +117,8 @@ fn post_sat_warning(b: &BandParamSet) -> Option<&'static str> {
 /// Fixed-width label column shared by the control rows so the controls line up even for long
 /// labels.
 const LABEL_COL_WIDTH: f32 = 80.0;
+/// Fixed-width, right-aligned value column for slider rows.
+const VALUE_COL_WIDTH: f32 = 72.0;
 
 fn label_cell(ui: &mut egui::Ui, label: &str) {
     ui.allocate_ui_with_layout(
@@ -237,6 +239,25 @@ fn toggle_button(ui: &mut egui::Ui, selected: bool, text: &str) -> egui::Respons
     response
 }
 
+/// Simplified vector trash-can icon button (replaces the busy emoji glyph).
+fn trash_button(ui: &mut egui::Ui) -> egui::Response {
+    let height = ui.spacing().interact_size.y;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(26.0, height), Sense::click());
+    let fg = paint_toggle_frame(ui, rect, &response, false);
+    let painter = ui.painter();
+    let c = rect.center();
+    let stroke = Stroke::new(1.5, fg);
+    // Lid with a small handle.
+    painter.line_segment([Pos2::new(c.x - 4.5, c.y - 2.8), Pos2::new(c.x + 4.5, c.y - 2.8)], stroke);
+    painter.line_segment([Pos2::new(c.x - 1.8, c.y - 2.8), Pos2::new(c.x - 1.8, c.y - 4.6)], stroke);
+    painter.line_segment([Pos2::new(c.x + 1.8, c.y - 2.8), Pos2::new(c.x + 1.8, c.y - 4.6)], stroke);
+    painter.line_segment([Pos2::new(c.x - 1.8, c.y - 4.6), Pos2::new(c.x + 1.8, c.y - 4.6)], stroke);
+    // Body.
+    let body = Rect::from_min_max(Pos2::new(c.x - 3.4, c.y - 1.6), Pos2::new(c.x + 3.4, c.y + 5.2));
+    painter.rect_stroke(body, 1.0, stroke, egui::StrokeKind::Middle);
+    response
+}
+
 /// Compact vector headphones icon button (the emoji glyph is too busy at small sizes). Draws a
 /// headband arc and two ear cups with egui shapes and paints the same frame as a selectable
 /// label (including hover/selected border and background).
@@ -279,31 +300,59 @@ fn slider_row(
     setter: &ParamSetter,
     param: &FloatParam,
 ) {
-    // The slider rail expands to fill the remaining row width (same width for every row in the
-    // panel, so label, rail and value columns line up across rows).
+    // Three fixed columns: label | expanding slider rail | right-aligned value field. The rail
+    // width is derived from the available row width minus the two fixed columns, so the row
+    // always fits exactly (no panel-widening feedback loop) and values line up on the right.
     let row_width = ui.available_width();
+    let spacing = ui.spacing().item_spacing.x;
+    let rail = (row_width - LABEL_COL_WIDTH - VALUE_COL_WIDTH - 2.0 * spacing).max(40.0);
     ui.horizontal(|ui| {
         label_cell(ui, label);
-        let reserve_for_value = 62.0;
-        let rail = (row_width - LABEL_COL_WIDTH - ui.spacing().item_spacing.x - reserve_for_value).max(40.0);
         ui.spacing_mut().slider_width = rail;
         let mut v = value.clamp(*range.start(), *range.end());
         let mut r = ui.add(
             egui::Slider::new(&mut v, range.clone())
                 .logarithmic(logarithmic)
-                .suffix(suffix)
-                .max_decimals(decimals),
+                .show_value(false),
         );
         if !tip.is_empty() {
             r = r.on_hover_text(tip);
         }
-        let double_clicked = r.double_clicked();
+        // The rail only senses drags, so `Response::double_clicked` never fires on it; detect a
+        // primary double-click whose pointer is inside the rail rect instead. Double-clicking the
+        // value field keeps its normal click-to-edit behaviour.
+        let double_clicked = r.double_clicked()
+            || ui.input(|i| {
+                i.pointer.button_double_clicked(egui::PointerButton::Primary)
+                    && i.pointer.interact_pos().is_some_and(|p| r.rect.contains(p))
+            });
         if let Some(new_value) = slider_commit(double_clicked, r.changed(), v, param.default_plain_value()) {
             set_f32(setter, param, new_value);
+            v = new_value;
         }
         if double_clicked {
             ui.ctx().request_repaint();
         }
+        // Right-aligned value field in its own fixed column.
+        ui.allocate_ui_with_layout(
+            Vec2::new(VALUE_COL_WIDTH, ui.spacing().interact_size.y),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                let span = (*range.end() - *range.start()).abs().max(1e-6);
+                let speed = (span / 300.0).max(0.001);
+                let mut dv = v;
+                let dr = ui.add(
+                    egui::DragValue::new(&mut dv)
+                        .range(range.clone())
+                        .speed(speed)
+                        .suffix(suffix)
+                        .max_decimals(decimals),
+                );
+                if dr.changed() {
+                    set_f32(setter, param, dv);
+                }
+            },
+        );
     });
 }
 
@@ -843,7 +892,6 @@ impl EqUi {
 
     fn draw_side_panel(&mut self, ui: &mut egui::Ui, gui_context: &GuiContext) {
         let setter = gui_context.param_setter();
-        ui.spacing_mut().slider_width = 118.0;
         self.draw_band_editor(ui, &setter);
         ui.add_space(6.0);
         ui.separator();
@@ -877,11 +925,7 @@ impl EqUi {
             let title_color = if soloed_out || !b.enabled.value() { COL_TEXT } else { band_color(i) };
             ui.label(egui::RichText::new(format!("Band {}", i + 1)).strong().color(title_color));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(egui::Button::new("🗑").small())
-                    .on_hover_text("Remove band")
-                    .clicked()
-                {
+                if trash_button(ui).on_hover_text("Remove band").clicked() {
                     remove = true;
                 }
             });
@@ -896,15 +940,22 @@ impl EqUi {
         }
 
         // Collapsible sections instead of tabs; open/closed state is remembered by egui.
+        // Unindented bodies (no vertical line / extra left padding), separated by a subtle rule.
         egui::CollapsingHeader::new(egui::RichText::new("Filter").strong())
             .default_open(true)
-            .show(ui, |ui| self.draw_filter_tab(ui, setter, i));
+            .show_unindented(ui, |ui| self.draw_filter_tab(ui, setter, i));
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
         egui::CollapsingHeader::new(egui::RichText::new("Dynamics").strong())
             .default_open(true)
-            .show(ui, |ui| self.draw_dynamics_tab(ui, setter, i));
+            .show_unindented(ui, |ui| self.draw_dynamics_tab(ui, setter, i));
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
         egui::CollapsingHeader::new(egui::RichText::new("Saturation").strong())
             .default_open(true)
-            .show(ui, |ui| self.draw_saturation_tab(ui, setter, i));
+            .show_unindented(ui, |ui| self.draw_saturation_tab(ui, setter, i));
     }
 
     fn draw_sat_slot(ui: &mut egui::Ui, setter: &ParamSetter, b: &BandParamSet, pre: bool) {
@@ -1444,11 +1495,12 @@ impl EqUi {
             let visuals = ui.visuals().clone();
             let painter = ui.painter().clone();
             if selected {
-                painter.rect_filled(rect, 2.0, visuals.selection.bg_fill);
+                // Selected row uses the band's own colour instead of the global focus blue.
+                painter.rect_filled(rect, 2.0, band_color(i));
             } else if hovered {
                 painter.rect_filled(rect, 2.0, visuals.widgets.hovered.weak_bg_fill);
             }
-            let text_color = if selected { visuals.selection.stroke.color } else { color };
+            let text_color = if selected { Color32::from_rgb(18, 20, 24) } else { color };
             let y = rect.center().y;
             painter.text(Pos2::new(rect.left() + 4.0, y), Align2::LEFT_CENTER, format!("{}", i + 1), font.clone(), text_color);
             painter.text(Pos2::new(rect.left() + 26.0, y), Align2::LEFT_CENTER, core.kind.label(), font.clone(), text_color);

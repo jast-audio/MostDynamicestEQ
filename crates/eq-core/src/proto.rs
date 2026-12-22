@@ -435,11 +435,23 @@ pub fn butterworth_db(order: usize, omega: f64) -> f64 {
 
 const MAX_BIQUADS: usize = MAX_BELL_ORDER;
 
+/// Control-value deadband (dB) for redesigning [`GainBandFilter`]'s cascade.
+///
+/// A fixed control rate would blunt very fast dynamics attacks (a sub-millisecond attack moves
+/// several dB per sample, so holding or interpolating coefficients across a block softens the
+/// leading edge of the transient). Instead the cascade is reused only while the smoothed control
+/// value stays within this band of the value it was designed for, and redesigned at audio rate
+/// whenever the value has moved at least this far. Fast attacks therefore still redesign every
+/// sample, slow releases and steady-state detector jitter mostly reuse the cached cascade, and
+/// the applied gain is always within 0.01 dB (≈0.1 % amplitude) of the exact envelope value.
+const GAIN_DEADBAND_DB: f64 = 0.01;
+
 /// Real-time filter for the gain-like band types (bell, low/high shelf, tilt) whose gain control
-/// may change every sample (dynamics). The coefficient cascade for a control value is designed
-/// once and cached, so a constant or slowly moving control value (e.g. dynamics enabled but
-/// below threshold, or a slow release) costs only the biquad recurrences; the cache is
-/// invalidated whenever `value` changes. No allocation; fixed state arrays.
+/// may change every sample (dynamics). The coefficient cascade is designed for a control value
+/// and cached until the value moves at least [`GAIN_DEADBAND_DB`] away from it, so a constant or
+/// slowly moving control value (e.g. dynamics enabled but below threshold, a slow release or
+/// detector jitter at rest) costs only the biquad recurrences while fast envelope movement is
+/// still tracked at audio rate. No allocation; fixed state arrays.
 ///
 /// With a constant control value the output is identical to the corresponding static band from
 /// [`design_band`]. `value` is the gain in dB for bell/shelves and the maximum tilt gain in dB
@@ -514,10 +526,12 @@ impl GainBandFilter {
         self.states = [StageState::default(); MAX_BIQUADS];
     }
 
-    /// Design the stage cascade for `value` unless it is already cached.
+    /// Design the stage cascade for `value` unless the cached cascade is still within
+    /// [`GAIN_DEADBAND_DB`] of it (the cached cascade is then kept, so the applied gain stays
+    /// within that band of the requested value).
     #[inline]
     fn design_value(&mut self, value: f64) {
-        if self.last_value == Some(value) {
+        if self.last_value.is_some_and(|v| (value - v).abs() < GAIN_DEADBAND_DB) {
             return;
         }
         self.last_value = Some(value);

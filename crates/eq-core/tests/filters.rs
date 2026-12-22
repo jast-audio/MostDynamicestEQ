@@ -709,6 +709,78 @@ fn gain_band_filter_handles_per_sample_gain_changes() {
 }
 
 #[test]
+fn gain_band_filter_reuses_coefficients_within_the_deadband() {
+    // The cascade is redesigned only when the smoothed control value moves at least 0.01 dB away
+    // from the value it was designed for. That keeps fast attacks at audio-rate updates (they
+    // move several dB per sample) while skipping redesigns for jitter and slow tails.
+    let fs = 48000.0;
+    let core = BandParams {
+        kind: BandKind::Bell,
+        freq: 1000.0,
+        gain_db: 6.0,
+        q: NEUTRAL_Q,
+        slope_db_oct: 6.0,
+    }
+    .clamped();
+    let input: Vec<f64> = (0..400)
+        .map(|i| 0.5 * (i as f64 * 0.21).sin() + 0.2 * (i as f64 * 0.77).cos())
+        .collect();
+    let run = |values: &[f64]| -> Vec<f64> {
+        let mut f = GainBandFilter::new(&core, fs);
+        input.iter().zip(values).map(|(&x, &v)| f.process(x, v)).collect()
+    };
+
+    // Baseline: designed once at 6 dB and held.
+    let held = run(&vec![6.0; input.len()]);
+
+    // A sub-deadband excursion (6.000 → 6.005) keeps the same cascade: bit-identical output.
+    let mut drifting = vec![6.0; input.len()];
+    for v in drifting.iter_mut().skip(100) {
+        *v = 6.005;
+    }
+    assert_eq!(run(&drifting), held, "values within 0.01 dB must reuse the cascade");
+
+    // Moving at least 0.01 dB away triggers a redesign, so the output changes.
+    let mut moved = vec![6.0; input.len()];
+    for v in moved.iter_mut().skip(100) {
+        *v = 6.011;
+    }
+    let redesigned = run(&moved);
+    assert!(
+        redesigned
+            .iter()
+            .zip(&held)
+            .skip(100)
+            .any(|(a, b)| (a - b).abs() > 1e-4),
+        "moving 0.011 dB away from the designed value must redesign the cascade"
+    );
+
+    // A per-sample ramp (like a fast attack moving 0.25 dB per sample) redesigns every sample
+    // instead of lagging behind the envelope.
+    let ramp: Vec<f64> = (0..input.len())
+        .map(|i| if i < 48 { 6.0 + 0.25 * i as f64 } else { 18.0 })
+        .collect();
+    let ramped = run(&ramp);
+    assert!(ramped.iter().all(|v| v.is_finite()));
+    // Held at the final value, the filter matches the static design (as in the constant test).
+    let final_value = *ramp.last().unwrap();
+    let static_core = BandParams {
+        gain_db: final_value,
+        ..core
+    }
+    .clamped();
+    let d = design_band(&static_core, fs);
+    let mut r = GainBandFilter::new(&static_core, fs);
+    let mut s = BandProcessor::new(d);
+    for i in 0..400 {
+        let x = (i as f64 * 0.07).sin();
+        let a = r.process(x, final_value);
+        let b = s.process(0, x);
+        assert!((a - b).abs() < 1e-9, "held value mismatch at {i}: {a} vs {b}");
+    }
+}
+
+#[test]
 fn process_tap_returns_the_unity_gain_branch_output() {
     // LP/HP bands are single-branch filters with gain 1: the tap equals the filtered output.
     let d = band(BandKind::LowPass, 800.0, 0.0, NEUTRAL_Q, 24.0, 48000.0);

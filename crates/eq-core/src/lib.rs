@@ -6,6 +6,8 @@
 //! * [`process`] — real-time sample processing for a designed band.
 //! * [`dynamics`] — gain computer, ballistics, detectors, weightings and sidechain matrix.
 //! * [`linear`] — FFT, zero-phase FIR design, partitioned convolution and linear-phase mixers.
+//! * [`saturate`] — per-band saturation algorithms and local oversampling.
+//! * [`complex`] — minimal complex number type used by the response and FFT code.
 
 pub mod complex;
 pub mod design;

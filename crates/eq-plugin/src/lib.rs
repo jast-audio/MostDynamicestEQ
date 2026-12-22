@@ -1,10 +1,13 @@
-//! MostDynamicestEQ plugin wrapper: a 24-band minimum-phase EQ with per-band gain dynamics.
+//! MostDynamicestEQ plugin wrapper: a 24-band serial parametric EQ with per-band dynamics and
+//! saturation.
 //!
-//! Current scope: 24-band parameter model (filter + one dynamics mode instance), stereo serial
-//! chain of `eq_core::BandProcessor`s, gain dynamics on bell/shelf bands (own-band + fullband
-//! sidechain mix, detectors/weightings/ballistics from `eq_core::dynamics`), click-free
-//! coefficient updates where the filter topology is unchanged, latency reporting hook (currently
-//! always zero), and the graph editor.
+//! Each band is minimum phase (IIR ladder from `eq_core::design_band`) or linear phase
+//! (zero-phase FIR in `LinearEngine`). The minimum-phase chain runs first; linear-phase bands
+//! run after it, and the total latency (saturation oversampling plus linear-phase stages) is
+//! reported to the host from the shared stage plan. Per-band dynamics (own-band + fullband
+//! sidechain, detectors/weightings/ballistics from `eq_core::dynamics`) and pre/post saturation
+//! sit on a dry + effect branch. The editor lives in `ui/`, the lock-free analyzer/listening
+//! state in `analyzer`, and parameter mapping + persisted mode fields in `params`.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;

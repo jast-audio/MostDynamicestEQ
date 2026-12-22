@@ -42,11 +42,6 @@ impl Stage {
         a2: 0.0,
     };
 
-    #[inline]
-    pub fn is_identity(&self) -> bool {
-        *self == Self::IDENTITY
-    }
-
     /// Run one sample through this section. The single implementation of the transposed direct
     /// form II recurrence used by every filter in the core (band processors, gain-variable
     /// dynamics filters and weighting filters).
@@ -64,37 +59,6 @@ impl Stage {
         let num = C::new(self.b0, 0.0) + z1.scale(self.b1) + z2.scale(self.b2);
         let den = C::ONE + z1.scale(self.a1) + z2.scale(self.a2);
         num / den
-    }
-
-    /// Poles of the stage as complex numbers; empty when the section has no finite poles
-    /// (a pure FIR stage would give `a1 = a2 = 0`, which we fold into the b-coefficients).
-    pub fn poles(&self) -> [Option<C>; 2] {
-        // z² + a1 z + a2 = 0
-        if self.a1 == 0.0 && self.a2 == 0.0 {
-            return [None, None];
-        }
-        let disc = self.a1 * self.a1 - 4.0 * self.a2;
-        if disc >= 0.0 {
-            let s = disc.sqrt();
-            [
-                Some(C::new((-self.a1 + s) * 0.5, 0.0)),
-                Some(C::new((-self.a1 - s) * 0.5, 0.0)),
-            ]
-        } else {
-            let s = (-disc).sqrt();
-            [
-                Some(C::new(-self.a1 * 0.5, s * 0.5)),
-                Some(C::new(-self.a1 * 0.5, -s * 0.5)),
-            ]
-        }
-    }
-
-    /// True when every pole is strictly inside the unit circle.
-    pub fn is_stable(&self) -> bool {
-        self.poles()
-            .iter()
-            .flatten()
-            .all(|p| p.norm() < 1.0 - 1e-12)
     }
 
     /// Direct-form stability test for a monic second-order polynomial (Jury criterion).

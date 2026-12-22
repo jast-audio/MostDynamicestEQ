@@ -111,9 +111,6 @@ impl BandProcessor {
         (self.process(0, l), self.process(1, r))
     }
 
-    pub fn latency_samples(&self) -> usize {
-        0
-    }
 }
 
 /// Output of a band's dry + effect branch: the latency-aligned dry signal plus the effect signal

@@ -10,8 +10,8 @@ use nice_plug::context::gui::{GuiContext, ParamSetter};
 
 use super::theme::{band_color, COL_TEXT};
 use super::widgets::{
-    choice_row, choices, headphones_button, label_cell, set_bool, set_enum, set_f32, set_i32, slider_row,
-    slider_row_with_range, step_arrow, step_slope, toggle_button, trash_button, Precision,
+    choice_row, choices, compact_button_spacing, headphones_button, label_cell, set_bool, set_enum, set_f32, set_i32,
+    slider_row, slider_row_with_range, step_arrow, step_slope, toggle_button, trash_button, Precision,
 };
 use super::EqUi;
 use crate::params::{
@@ -127,6 +127,11 @@ impl EqUi {    pub(super) fn draw_toolbar(&mut self, ui: &mut egui::Ui, gui_cont
     }
 
     pub(super) fn draw_side_panel(&mut self, ui: &mut egui::Ui, gui_context: &GuiContext) {
+        // Denser sidebar: buttons and text edit boxes (including the sliders' click-to-type value
+        // fields) use half the normal horizontal inner padding. The slope step arrows set their
+        // own 2 px padding, so they keep their already compact width; vertical padding is
+        // unchanged.
+        ui.spacing_mut().button_padding.x *= 0.5;
         let setter = gui_context.param_setter();
         self.draw_band_editor(ui, &setter);
         ui.add_space(6.0);
@@ -433,6 +438,7 @@ impl EqUi {    pub(super) fn draw_toolbar(&mut self, ui: &mut egui::Ui, gui_cont
         let upward = mode.is_upward();
         ui.horizontal(|ui| {
             label_cell(ui, "Mode");
+            compact_button_spacing(ui);
             if toggle_button(ui, !expand, "Compress")
                 .on_hover_text("Compression: reduce gain above the threshold (or boost below it when Upwards is on)")
                 .clicked()
@@ -566,6 +572,7 @@ impl EqUi {    pub(super) fn draw_toolbar(&mut self, ui: &mut egui::Ui, gui_cont
         let mut new_source = source;
         ui.horizontal(|ui| {
             label_cell(ui, "Source");
+            compact_button_spacing(ui);
             for (idx, label, tip) in [
                 (0, "Band", "Detect from the band's own signal"),
                 (1, "Full", "Detect from the fullband input"),

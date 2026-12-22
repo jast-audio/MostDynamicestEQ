@@ -81,13 +81,22 @@ pub(super) fn choices<T: Copy>(
     values.into_iter().map(|v| (v, short(v), full(v))).collect()
 }
 
+/// Halve the horizontal gap between the buttons that follow in a multi-button row. Call it
+/// right after the row's label cell: egui inserts `item_spacing` after each widget as it is
+/// added, so the label-to-first-button gap keeps its normal width while the button-to-button
+/// gaps are halved.
+pub(super) fn compact_button_spacing(ui: &mut egui::Ui) {
+    ui.spacing_mut().item_spacing.x *= 0.5;
+}
+
 /// Row of side-by-side selectable text buttons for an enum-like control. Returns the newly picked
 /// value when the user selects a different option than `current`; each button's tooltip is the
-/// full label of the replaced dropdown.
+/// full label of the replaced dropdown. Buttons sit at half the normal horizontal spacing.
 pub(super) fn choice_row<T: Copy + PartialEq>(ui: &mut egui::Ui, label: &str, current: T, options: &[Choice<T>]) -> Option<T> {
     let mut picked = None;
     ui.horizontal(|ui| {
         label_cell(ui, label);
+        compact_button_spacing(ui);
         for &(value, short, tip) in options {
             let selected = value == current;
             if toggle_button(ui, selected, short).on_hover_text(tip).clicked() && !selected {
@@ -532,6 +541,30 @@ mod tests {
         assert_eq!(b.sat_post_type(), SaturationKindParam::Off);
         assert_eq!(b.sat_os(), OversampleParam::X2);
         assert!(!b.is_used(), "removing a band clears its used flag");
+    }
+
+    #[test]
+    fn compact_button_spacing_halves_only_the_gaps_between_buttons() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 100.0))),
+            ..Default::default()
+        };
+        let mut rects = [Rect::ZERO; 3];
+        let _ = ctx.run_ui(input, |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.horizontal(|ui| {
+                let (label, _) = ui.allocate_exact_size(Vec2::new(40.0, 18.0), Sense::hover());
+                compact_button_spacing(ui);
+                let (first, _) = ui.allocate_exact_size(Vec2::new(20.0, 18.0), Sense::hover());
+                let (second, _) = ui.allocate_exact_size(Vec2::new(20.0, 18.0), Sense::hover());
+                rects = [label, first, second];
+            });
+        });
+        let label_to_first = rects[1].left() - rects[0].right();
+        let first_to_second = rects[2].left() - rects[1].right();
+        assert!((label_to_first - 8.0).abs() < 1e-3, "label-to-button gap must not change: {label_to_first}");
+        assert!((first_to_second - 4.0).abs() < 1e-3, "button-to-button gap must be halved: {first_to_second}");
     }
 
     #[test]

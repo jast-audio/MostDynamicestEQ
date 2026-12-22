@@ -1305,7 +1305,7 @@ impl EqUi {
         if det == DetectorParam::Rms {
             slider_row(
                 ui,
-                "RMS window",
+                "RMS size",
                 b.dyn_rms_ms.value(),
                 1.0..=100.0,
                 true,

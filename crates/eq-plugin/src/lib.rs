@@ -88,6 +88,35 @@ impl BandSlot {
         }
     }
 
+    /// Clear the dynamics path: detector tap, gain-variable filters and dynamics units.
+    fn clear_dynamics(&mut self) {
+        self.detector.reset();
+        self.detector_core = None;
+        self.dynamics.clear();
+        self.gain_filter = None;
+        self.gain_key = None;
+    }
+
+    /// Reset saturator state and drop the dry-path delay alignment.
+    fn clear_saturation(&mut self) {
+        for s in self.pre_sat.iter_mut().chain(self.post_sat.iter_mut()) {
+            s.reset();
+        }
+        self.dry_delay = None;
+        self.dry_delay_len = 0;
+        self.sat_enabled = false;
+        self.sat_prev = SatBandSnap::default();
+    }
+
+    /// Forget the filter design and clear all dynamics/saturation state (engine `activate` and
+    /// `reset`). The filter state is cleared implicitly: `key = None` makes the next `sync` call
+    /// `set_design`, which starts from a fresh state.
+    fn reset_all(&mut self) {
+        self.key = None;
+        self.clear_dynamics();
+        self.clear_saturation();
+    }
+
     /// Sync the saturation slots and dry-path latency alignment. Returns the band's own latency
     /// (pre + post oversampling latency, zero when no oversampled saturator is active).
     ///
@@ -223,11 +252,7 @@ impl BandSlot {
     fn sync_dynamics(&mut self, active: bool, dyn_on: bool, snap: &DynSnap, core: &CoreBandParams, sample_rate: f64) -> bool {
         let eligible = active && dyn_on && matches!(core.kind, BandKind::Bell | BandKind::LowShelf | BandKind::HighShelf | BandKind::Tilt);
         if !eligible {
-            self.detector.reset();
-            self.detector_core = None;
-            self.dynamics.clear();
-            self.gain_filter = None;
-            self.gain_key = None;
+            self.clear_dynamics();
             return false;
         }
         // Own-band detector reference: a fixed +6 dB version of the band. For a bell/shelf its
@@ -461,19 +486,7 @@ impl Plugin for EqPlugin {
         self.sample_rate_bits.store(buffer_config.sample_rate.to_bits(), Ordering::Relaxed);
         self.linear.set_sample_rate(self.sample_rate);
         for band in &mut self.bands {
-            band.key = None;
-            band.dynamics.clear();
-            band.gain_filter = None;
-            band.gain_key = None;
-            band.detector.reset();
-            band.detector_core = None;
-            for s in band.pre_sat.iter_mut().chain(band.post_sat.iter_mut()) {
-                s.reset();
-            }
-            band.dry_delay = None;
-            band.dry_delay_len = 0;
-            band.sat_enabled = false;
-            band.sat_prev = SatBandSnap::default();
+            band.reset_all();
         }
         self.full_hist = [[0.0; FULL_HIST_LEN]; 2];
         self.full_pos = [0; 2];
@@ -502,20 +515,7 @@ impl Plugin for EqPlugin {
 
     fn reset(&mut self) {
         for band in &mut self.bands {
-            band.key = None;
-            band.processor.reset();
-            band.dynamics.clear();
-            band.gain_filter = None;
-            band.gain_key = None;
-            band.detector.reset();
-            band.detector_core = None;
-            for s in band.pre_sat.iter_mut().chain(band.post_sat.iter_mut()) {
-                s.reset();
-            }
-            band.dry_delay = None;
-            band.dry_delay_len = 0;
-            band.sat_enabled = false;
-            band.sat_prev = SatBandSnap::default();
+            band.reset_all();
         }
         self.linear.reset();
         self.full_hist = [[0.0; FULL_HIST_LEN]; 2];

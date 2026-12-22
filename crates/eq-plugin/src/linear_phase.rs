@@ -237,6 +237,28 @@ impl Default for LinBandState {
     }
 }
 
+impl LinBandState {
+    /// Reset all runtime state but keep the dynamics units and active flags (host reset).
+    fn reset_state(&mut self) {
+        self.dynamics.reset();
+        for s in self.pre_sat.iter_mut().chain(self.post_sat.iter_mut()) {
+            s.reset();
+        }
+    }
+
+    /// Forget everything derived from parameters and sample rate: drops the dynamics units,
+    /// resets the saturators and clears the active flags. Used on sample-rate changes; the next
+    /// `sync` rebuilds everything.
+    fn clear(&mut self) {
+        self.dynamics.clear();
+        self.active_linear = false;
+        self.dyn_active = false;
+        for s in self.pre_sat.iter_mut().chain(self.post_sat.iter_mut()) {
+            s.reset();
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct BandKey {
     band: usize,
@@ -331,10 +353,7 @@ impl LinearEngine {
             stage.reset();
         }
         for state in &mut self.states {
-            state.dynamics.reset();
-            for s in state.pre_sat.iter_mut().chain(state.post_sat.iter_mut()) {
-                s.reset();
-            }
+            state.reset_state();
         }
         self.active_keys.clear();
         self.stages.clear();
@@ -345,11 +364,7 @@ impl LinearEngine {
         self.sample_rate = sample_rate.max(1.0);
         // Forced full rebuild on the next sync (units, kernels and saturators depend on it).
         for state in &mut self.states {
-            state.dynamics.clear();
-            state.active_linear = false;
-            for s in state.pre_sat.iter_mut().chain(state.post_sat.iter_mut()) {
-                s.reset();
-            }
+            state.clear();
         }
         self.active_keys.clear();
         self.stages.clear();

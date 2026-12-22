@@ -48,9 +48,9 @@ impl SatBandSnap {
     }
 }
 
-/// Per-band snapshot passed from the plugin once per block.
+/// Per-band snapshot passed from the plugin once per block (covers both phase modes).
 #[derive(Clone, Copy)]
-pub struct LinBandInput {
+pub struct BandInput {
     pub enabled: bool,
     pub phase: PhaseMode,
     pub kernel: KernelPreset,
@@ -60,7 +60,7 @@ pub struct LinBandInput {
     pub sat: SatBandSnap,
 }
 
-impl Default for LinBandInput {
+impl Default for BandInput {
     fn default() -> Self {
         Self {
             enabled: false,
@@ -74,43 +74,143 @@ impl Default for LinBandInput {
     }
 }
 
-/// Latency the linear-phase section would have for these inputs, following the same stage-plan
-/// rules as [`LinearEngine::sync`]: static bands share one stage, each dynamic band has its own,
-/// and any active saturation forces one stage per band (plus its oversampling latency). Pure:
-/// does not touch the engine. Used to keep the reported latency stable while transient listening
-/// modes (solo / audition) drop stages from the actual processing path.
-pub fn plan_latency(inputs: &[LinBandInput; NUM_BANDS], fs: f64) -> usize {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StageKind {
+    /// Product of static linear-phase bands without saturation (shared).
+    Static,
+    /// One static linear-phase band with saturation (own zero-phase kernel + dry/effect).
+    StaticBand(usize),
+    /// Gain-type dynamic band (bell, shelves, tilt) using the affine unit kernel.
+    Gain(usize),
+    /// Depth-type dynamic band (LP/HP) using the `d`-scaled delta.
+    Depth(usize),
+}
+
+/// One stage of the linear-phase section and the extra latency its band's active saturators add
+/// (base-rate samples, 0 without saturation).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StageDesc {
+    pub kind: StageKind,
+    pub sat_latency: usize,
+}
+
+/// Stage layout of the linear-phase section for one block, derived purely from the band inputs.
+///
+/// This is the single source of the linear-phase stage rules: both the reported reference latency
+/// ([`snapshot_latency`]) and [`LinearEngine::rebuild_plan`] consume the plan, so the latency
+/// reported to the host cannot drift from the stages the engine actually builds. Static
+/// allocation-free (fixed-size array) so it can be recomputed on the audio thread.
+#[derive(Clone, Copy)]
+pub struct StagePlan {
+    pub stages: [StageDesc; NUM_BANDS],
+    pub len: usize,
+    /// Longest kernel half-length among active linear-phase bands (0 when there are none).
+    pub global_half: usize,
+    /// Kernel centre delay plus one partition hop, before per-stage saturation latency.
+    pub base_delay: usize,
+    /// Total latency of the linear-phase section: sum of `base_delay + sat_latency` per stage.
+    pub latency: usize,
+}
+
+impl Default for StagePlan {
+    fn default() -> Self {
+        Self {
+            stages: [StageDesc {
+                kind: StageKind::Static,
+                sat_latency: 0,
+            }; NUM_BANDS],
+            len: 0,
+            global_half: 0,
+            base_delay: 0,
+            latency: 0,
+        }
+    }
+}
+
+/// Pure stage-plan derivation for one block. Rules:
+/// * no active linear-phase band -> empty plan, zero latency;
+/// * all static bands without saturation share one [`StageKind::Static`] stage;
+/// * each dynamic band gets its own stage ([`StageKind::Gain`] or [`StageKind::Depth`]);
+/// * if any active linear-phase band has saturation, every band gets its own stage in band
+///   order (saturators break commutativity) and its oversampling latency is added.
+pub fn plan_stages(inputs: &[BandInput; NUM_BANDS], fs: f64) -> StagePlan {
+    let mut plan = StagePlan::default();
+    let is_linear = |input: &BandInput| input.enabled && input.phase == PhaseMode::Linear;
     let mut count = 0usize;
     let mut any_sat = false;
-    let mut any_static = false;
-    let mut dynamic_count = 0usize;
-    let mut global_half = 0usize;
-    let mut sat_latency_sum = 0usize;
     for input in inputs {
-        if !(input.enabled && input.phase == PhaseMode::Linear) {
-            continue;
-        }
-        count += 1;
-        global_half = global_half.max(input.kernel.half_length_for(fs));
-        if input.sat.is_active() {
-            any_sat = true;
-            sat_latency_sum += input.sat.latency_samples();
-        }
-        if input.dyn_on {
-            dynamic_count += 1;
-        } else {
-            any_static = true;
+        if is_linear(input) {
+            count += 1;
+            plan.global_half = plan.global_half.max(input.kernel.half_length_for(fs));
+            any_sat |= input.sat.is_active();
         }
     }
     if count == 0 {
-        return 0;
+        return plan;
     }
-    let base_delay = global_half + HOP;
+    plan.base_delay = plan.global_half + HOP;
+
+    let mut stages = [StageDesc {
+        kind: StageKind::Static,
+        sat_latency: 0,
+    }; NUM_BANDS];
+    let mut len = 0usize;
     if any_sat {
-        count * base_delay + sat_latency_sum
+        for (band, input) in inputs.iter().enumerate() {
+            if !is_linear(input) {
+                continue;
+            }
+            let kind = match (input.dyn_on, input.core.kind) {
+                (false, _) => StageKind::StaticBand(band),
+                (true, BandKind::LowPass | BandKind::HighPass) => StageKind::Depth(band),
+                (true, _) => StageKind::Gain(band),
+            };
+            stages[len] = StageDesc {
+                kind,
+                sat_latency: input.sat.latency_samples(),
+            };
+            len += 1;
+        }
     } else {
-        ((any_static as usize) + dynamic_count) * base_delay
+        let any_static = inputs.iter().any(|input| is_linear(input) && !input.dyn_on);
+        if any_static {
+            stages[len] = StageDesc {
+                kind: StageKind::Static,
+                sat_latency: 0,
+            };
+            len += 1;
+        }
+        for (band, input) in inputs.iter().enumerate() {
+            if !(is_linear(input) && input.dyn_on) {
+                continue;
+            }
+            let kind = if matches!(input.core.kind, BandKind::LowPass | BandKind::HighPass) {
+                StageKind::Depth(band)
+            } else {
+                StageKind::Gain(band)
+            };
+            stages[len] = StageDesc { kind, sat_latency: 0 };
+            len += 1;
+        }
     }
+    plan.stages = stages;
+    plan.len = len;
+    plan.latency = (0..len).map(|k| plan.base_delay + plan.stages[k].sat_latency).sum();
+    plan
+}
+
+/// Total reported latency for a block snapshot, following [`plan_stages`] and the latency rules
+/// of the plugin: minimum-phase bands add the oversampling latency of their active saturators
+/// (`activate` reports the same value), linear-phase bands add the planned stage latencies.
+/// Pure; used to keep the reported latency stable while transient listening modes (solo /
+/// audition) drop stages from the actual processing path.
+pub fn snapshot_latency(bands: &[BandInput; NUM_BANDS], fs: f64) -> usize {
+    let min_phase_latency: usize = bands
+        .iter()
+        .filter(|b| b.enabled && b.phase == PhaseMode::Minimum)
+        .map(|b| b.sat.latency_samples())
+        .sum();
+    min_phase_latency + plan_stages(bands, fs).latency
 }
 
 struct LinBandState {
@@ -154,18 +254,6 @@ struct BandKey {
     sat_stage: bool,
     /// Added oversampling latency (base samples) of its active saturators.
     sat_latency: usize,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StageKind {
-    /// Product of static linear-phase bands without saturation (shared).
-    Static,
-    /// One static linear-phase band with saturation (own zero-phase kernel + dry/effect).
-    StaticBand(usize),
-    /// Gain-type dynamic band (bell, shelves, tilt) using the affine unit kernel.
-    Gain(usize),
-    /// Depth-type dynamic band (LP/HP) using the `d`-scaled delta.
-    Depth(usize),
 }
 
 struct LinStage {
@@ -287,7 +375,7 @@ impl LinearEngine {
 
     /// Sync per-block parameter snapshot, rebuild kernels if needed and return the current
     /// latency in samples.
-    pub fn sync(&mut self, inputs: &[LinBandInput; NUM_BANDS]) -> usize {
+    pub fn sync(&mut self, inputs: &[BandInput; NUM_BANDS]) -> usize {
         let fs = self.sample_rate;
 
         // Update per-band snapshots, dynamics units and saturator state transitions.
@@ -355,7 +443,8 @@ impl LinearEngine {
         }
 
         if self.scratch_keys != self.active_keys {
-            self.rebuild_plan(fs);
+            let plan = plan_stages(inputs, fs);
+            self.rebuild_plan(fs, &plan);
             self.active_keys.clear();
             self.active_keys.extend_from_slice(&self.scratch_keys);
         }
@@ -363,51 +452,47 @@ impl LinearEngine {
         self.latency_samples
     }
 
-    fn rebuild_plan(&mut self, fs: f64) {
-        if self.scratch_keys.is_empty() {
+    /// Rebuild kernels and stages for `plan` (the stage layout comes from [`plan_stages`], the
+    /// kernels from the band keys in `scratch_keys`).
+    fn rebuild_plan(&mut self, fs: f64, plan: &StagePlan) {
+        if plan.len == 0 {
             self.stages.clear();
             self.latency_samples = 0;
             return;
         }
 
-        let global_half = self
-            .scratch_keys
-            .iter()
-            .map(|k| k.kernel.half_length_for(fs))
-            .max()
-            .unwrap_or(KernelPreset::Balanced.half_length_for(fs));
-        let base_delay = global_half + HOP;
+        let global_half = plan.global_half;
+        let base_delay = plan.base_delay;
         let any_sat = self.scratch_keys.iter().any(|k| k.sat_stage);
 
-        // (kind, kernel, added saturation latency)
-        let mut descs: Vec<(StageKind, Vec<f64>, usize)> = Vec::with_capacity(NUM_BANDS);
-        if any_sat {
-            // Saturators break commutativity: every band runs as its own stage in band order.
-            for key in &self.scratch_keys {
-                if key.dynamic {
-                    if matches!(key.core.kind, BandKind::LowPass | BandKind::HighPass) {
-                        descs.push((StageKind::Depth(key.band), build_band_kernel(key, fs, global_half), key.sat_latency));
-                    } else {
-                        descs.push((StageKind::Gain(key.band), build_gain_kernel(key, fs, global_half), key.sat_latency));
-                    }
-                } else {
-                    descs.push((StageKind::StaticBand(key.band), build_band_kernel(key, fs, global_half), key.sat_latency));
-                }
-            }
+        // Shared kernel of the static bands without saturation, built only when the plan has a
+        // `Static` stage (it is the only stage that uses it).
+        let mut static_kernel = if any_sat {
+            None
         } else {
             let static_keys: Vec<BandKey> = self.scratch_keys.iter().copied().filter(|k| !k.dynamic).collect();
-            let dynamic_keys: Vec<BandKey> = self.scratch_keys.iter().copied().filter(|k| k.dynamic).collect();
-            if !static_keys.is_empty() {
-                descs.push((StageKind::Static, build_static_kernel(&static_keys, fs, global_half), 0));
-            }
-            for key in &dynamic_keys {
-                if matches!(key.core.kind, BandKind::LowPass | BandKind::HighPass) {
-                    descs.push((StageKind::Depth(key.band), build_band_kernel(key, fs, global_half), 0));
-                } else {
-                    descs.push((StageKind::Gain(key.band), build_gain_kernel(key, fs, global_half), 0));
+            (!static_keys.is_empty()).then(|| build_static_kernel(&static_keys, fs, global_half))
+        };
+
+        // One kernel per planned stage, in stage order. Saturators break commutativity, so with
+        // any active saturation every band has its own `StaticBand`/`Gain`/`Depth` stage.
+        let mut kernels: Vec<Vec<f64>> = Vec::with_capacity(plan.len);
+        for desc in &plan.stages[..plan.len] {
+            let kernel = match desc.kind {
+                StageKind::Static => static_kernel.take().expect("static stage implies static bands"),
+                StageKind::StaticBand(band) | StageKind::Depth(band) => {
+                    build_band_kernel(&self.key_of(band), fs, global_half)
                 }
-            }
+                StageKind::Gain(band) => build_gain_kernel(&self.key_of(band), fs, global_half),
+            };
+            kernels.push(kernel);
         }
+
+        let descs: Vec<(StageKind, &Vec<f64>, usize)> = plan.stages[..plan.len]
+            .iter()
+            .zip(kernels.iter())
+            .map(|(desc, kernel)| (desc.kind, kernel, desc.sat_latency))
+            .collect();
 
         let same_layout = self.stages.len() == descs.len()
             && self
@@ -425,7 +510,7 @@ impl LinearEngine {
         } else {
             self.stages = descs
                 .into_iter()
-                .map(|(kind, kernel, extra)| LinStage::new(kind, &kernel, base_delay, extra))
+                .map(|(kind, kernel, extra)| LinStage::new(kind, kernel, base_delay, extra))
                 .collect();
             for state in &mut self.states {
                 for s in state.pre_sat.iter_mut().chain(state.post_sat.iter_mut()) {
@@ -433,7 +518,16 @@ impl LinearEngine {
                 }
             }
         }
-        self.latency_samples = self.stages.iter().map(|s| s.delay_len).sum();
+        self.latency_samples = plan.latency;
+    }
+
+    /// Plan key of `band` in the current block's `scratch_keys`.
+    fn key_of(&self, band: usize) -> BandKey {
+        self.scratch_keys
+            .iter()
+            .find(|k| k.band == band)
+            .copied()
+            .expect("planned stage references an active linear-phase band")
     }
 
     /// Process one sample through the linear-phase section. `x` is the output of the
@@ -602,8 +696,8 @@ mod tests {
         .clamped()
     }
 
-    fn linear_input(core: CoreBandParams, kernel: KernelPreset) -> LinBandInput {
-        LinBandInput {
+    fn linear_input(core: CoreBandParams, kernel: KernelPreset) -> BandInput {
+        BandInput {
             enabled: true,
             phase: PhaseMode::Linear,
             kernel,
@@ -629,7 +723,7 @@ mod tests {
         (xs.iter().map(|x| x * x).sum::<f64>() / xs.len().max(1) as f64).sqrt()
     }
 
-    fn render(mut engine: LinearEngine, inputs: &[LinBandInput; NUM_BANDS], freq: f64, amp: f64, n: usize) -> (Vec<f64>, usize) {
+    fn render(mut engine: LinearEngine, inputs: &[BandInput; NUM_BANDS], freq: f64, amp: f64, n: usize) -> (Vec<f64>, usize) {
         let latency = engine.sync(inputs);
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -653,40 +747,40 @@ mod tests {
             },
             post: SaturatorParams::default(),
         };
-        let mut inputs = [LinBandInput::default(); NUM_BANDS];
-        assert_eq!(plan_latency(&inputs, FS), 0);
+        let mut inputs = [BandInput::default(); NUM_BANDS];
+        assert_eq!(plan_stages(&inputs, FS).latency, 0);
 
         // Two static bands share one kernel.
         inputs[0] = linear_input(core_band(BandKind::Bell, 500.0, 3.0, 1.0, 12.0), KernelPreset::Short);
         inputs[1] = linear_input(core_band(BandKind::HighShelf, 4000.0, -4.0, eq_core::NEUTRAL_Q, 12.0), KernelPreset::Short);
         let mut engine = LinearEngine::new(FS);
-        assert_eq!(plan_latency(&inputs, FS), engine.sync(&inputs));
+        assert_eq!(plan_stages(&inputs, FS).latency, engine.sync(&inputs));
 
         // Mixed kernel presets: the longest kernel sets the shared stage latency.
         inputs[1].kernel = KernelPreset::Long;
-        assert_eq!(plan_latency(&inputs, FS), engine.sync(&inputs));
+        assert_eq!(plan_stages(&inputs, FS).latency, engine.sync(&inputs));
 
         // A dynamic band adds its own stage.
-        inputs[2] = LinBandInput {
+        inputs[2] = BandInput {
             dyn_on: true,
             snap: dyn_snap(true, DynamicsParams::default()),
             ..linear_input(core_band(BandKind::LowPass, 1000.0, 0.0, eq_core::NEUTRAL_Q, 12.0), KernelPreset::Short)
         };
-        assert_eq!(plan_latency(&inputs, FS), engine.sync(&inputs));
+        assert_eq!(plan_stages(&inputs, FS).latency, engine.sync(&inputs));
 
         // Any active saturation gives every band its own stage plus oversampling latency.
         inputs[1].sat = sat;
-        assert_eq!(plan_latency(&inputs, FS), engine.sync(&inputs));
+        assert_eq!(plan_stages(&inputs, FS).latency, engine.sync(&inputs));
 
         // A min-phase band does not contribute to the linear section.
         inputs[2].phase = PhaseMode::Minimum;
-        assert_eq!(plan_latency(&inputs, FS), engine.sync(&inputs));
+        assert_eq!(plan_stages(&inputs, FS).latency, engine.sync(&inputs));
     }
 
     #[test]
     fn static_linear_bell_has_expected_latency_and_gain() {
         let core = core_band(BandKind::Bell, 1000.0, 6.0, 1.5, 12.0);
-        let mut inputs = [LinBandInput::default(); NUM_BANDS];
+        let mut inputs = [BandInput::default(); NUM_BANDS];
         inputs[0] = linear_input(core, KernelPreset::Short);
         let latency = (KernelPreset::Short.half_length() + HOP) as usize;
         let n = 4800;
@@ -701,7 +795,7 @@ mod tests {
 
     #[test]
     fn static_bands_share_one_kernel_and_dynamic_bands_add_one_each() {
-        let mut inputs = [LinBandInput::default(); NUM_BANDS];
+        let mut inputs = [BandInput::default(); NUM_BANDS];
         inputs[0] = linear_input(core_band(BandKind::Bell, 500.0, 3.0, 1.0, 12.0), KernelPreset::Short);
         inputs[1] = linear_input(core_band(BandKind::HighShelf, 4000.0, -4.0, eq_core::NEUTRAL_Q, 12.0), KernelPreset::Short);
         let mut engine = LinearEngine::new(FS);
@@ -709,7 +803,7 @@ mod tests {
         assert_eq!(engine.sync(&inputs), d, "two static linear bands share one kernel");
 
         // Make band 1 a dynamic LP (needs its own depth kernel).
-        inputs[1] = LinBandInput {
+        inputs[1] = BandInput {
             core: core_band(BandKind::LowPass, 1000.0, 0.0, eq_core::NEUTRAL_Q, 12.0),
             dyn_on: true,
             snap: dyn_snap(true, DynamicsParams::default()),
@@ -721,7 +815,7 @@ mod tests {
     #[test]
     fn dynamic_gain_band_matches_static_at_rest() {
         let core = core_band(BandKind::Bell, 1000.0, 6.0, 1.5, 12.0);
-        let mut static_inputs = [LinBandInput::default(); NUM_BANDS];
+        let mut static_inputs = [BandInput::default(); NUM_BANDS];
         static_inputs[0] = linear_input(core, KernelPreset::Short);
 
         let mut dyn_inputs = static_inputs;
@@ -758,8 +852,8 @@ mod tests {
             max_range_db: 12.0,
             ..DynamicsParams::default()
         };
-        let mut inputs = [LinBandInput::default(); NUM_BANDS];
-        inputs[0] = LinBandInput {
+        let mut inputs = [BandInput::default(); NUM_BANDS];
+        inputs[0] = BandInput {
             dyn_on: true,
             snap: dyn_snap(true, params),
             ..linear_input(core, KernelPreset::Short)
@@ -778,12 +872,12 @@ mod tests {
     #[test]
     fn depth_lp_is_flat_at_rest_and_cuts_loud_highs() {
         let core = core_band(BandKind::LowPass, 1000.0, 0.0, eq_core::NEUTRAL_Q, 12.0);
-        let mut quiet_inputs = [LinBandInput::default(); NUM_BANDS];
+        let mut quiet_inputs = [BandInput::default(); NUM_BANDS];
         let quiet_params = DynamicsParams {
             threshold_db: -24.0,
             ..DynamicsParams::default()
         };
-        quiet_inputs[0] = LinBandInput {
+        quiet_inputs[0] = BandInput {
             dyn_on: true,
             snap: dyn_snap(true, quiet_params),
             ..linear_input(core, KernelPreset::Short)
@@ -830,7 +924,7 @@ mod tests {
         use eq_core::saturate::{OversampleFactor, SaturationKind, SaturatorParams};
 
         let core = core_band(BandKind::Bell, 1000.0, 6.0, 1.5, 12.0);
-        let mut inputs = [LinBandInput::default(); NUM_BANDS];
+        let mut inputs = [BandInput::default(); NUM_BANDS];
         inputs[0] = linear_input(core, KernelPreset::Short);
         let base_latency = KernelPreset::Short.half_length() + HOP;
 

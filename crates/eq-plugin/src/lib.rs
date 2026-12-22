@@ -30,7 +30,7 @@ pub use params::{
     OversampleParam, PhaseModeParam, SaturationKindParam, ShapeParam, WeightingParam, NUM_BANDS, NUM_SC_SOURCES,
 };
 
-use linear_phase::{plan_latency, LinBandInput, LinearEngine, SatBandSnap};
+use linear_phase::{snapshot_latency, BandInput, LinearEngine, SatBandSnap};
 
 /// Length of the per-channel input history ring used to align the fullband sidechain tap with
 /// bands delayed by upstream saturation oversampling. Worst case: 24 bands × 2 slots × 54
@@ -393,35 +393,33 @@ impl EqPlugin {
         }
     }
 
-    /// Reported latency of the full enabled chain, ignoring the transient solo/audition/delta
-    /// modes. Matches what `activate` reports, so toggling listening modes never changes the
-    /// latency reported to the host (which would make hosts restart the plugin and stutter).
-    fn reference_latency(&self, fs: f64) -> usize {
-        let mut lin_inputs = [LinBandInput::default(); NUM_BANDS];
-        let mut min_phase_latency = 0usize;
-        for (i, input) in lin_inputs.iter_mut().enumerate() {
+    /// Read every band's parameters once for this block (filter, phase engine, dynamics,
+    /// saturation). The same snapshot feeds the minimum-phase chain, the linear-phase engine
+    /// and the reference latency, so all three see identical inputs.
+    fn snapshot(&self) -> [BandInput; NUM_BANDS] {
+        std::array::from_fn(|i| {
             let b = &self.params.bands[i];
-            let enabled = b.enabled.value();
-            let phase = b.phase().to_core();
-            let sat = SatBandSnap {
-                pre: b.pre_sat(),
-                post: b.post_sat(),
-            };
             let snap = b.dynamics_snapshot();
-            *input = LinBandInput {
-                enabled,
-                phase,
+            BandInput {
+                enabled: b.enabled.value(),
+                phase: b.phase().to_core(),
                 kernel: b.kernel().to_core(),
                 core: b.to_core(),
                 dyn_on: snap.on,
                 snap,
-                sat,
-            };
-            if enabled && phase == PhaseMode::Minimum {
-                min_phase_latency += sat.latency_samples();
+                sat: SatBandSnap {
+                    pre: b.pre_sat(),
+                    post: b.post_sat(),
+                },
             }
-        }
-        min_phase_latency + plan_latency(&lin_inputs, fs)
+        })
+    }
+
+    /// Reported latency of the full enabled chain, ignoring the transient solo/audition/delta
+    /// modes. Matches what `activate` reports, so toggling listening modes never changes the
+    /// latency reported to the host (which would make hosts restart the plugin and stutter).
+    fn reference_latency(&self, fs: f64) -> usize {
+        snapshot_latency(&self.snapshot(), fs)
     }
 }
 
@@ -508,33 +506,12 @@ impl Plugin for EqPlugin {
         self.analyzer.input.clear();
         self.analyzer.output.clear();
 
-        // Report the correct latency immediately on activation instead of starting at 0 and
-        // changing it from the first process call (VST3/CLAP would otherwise have to restart the
-        // component just to pick up the latency of a loaded state).
-        let mut lin_inputs = [LinBandInput::default(); NUM_BANDS];
-        let mut min_phase_latency = 0usize;
-        for (i, input) in lin_inputs.iter_mut().enumerate() {
-            let b = &self.params.bands[i];
-            let sat = SatBandSnap {
-                pre: b.pre_sat(),
-                post: b.post_sat(),
-            };
-            let enabled = b.enabled.value();
-            let phase = b.phase().to_core();
-            *input = LinBandInput {
-                enabled,
-                phase,
-                kernel: b.kernel().to_core(),
-                core: b.to_core(),
-                dyn_on: b.dyn_on.value(),
-                snap: b.dynamics_snapshot(),
-                sat,
-            };
-            if enabled && phase == eq_core::params::PhaseMode::Minimum {
-                min_phase_latency += sat.latency_samples();
-            }
-        }
-        let latency = (min_phase_latency + self.linear.sync(&lin_inputs)) as u32;
+        // Sync the linear-phase engine and report the correct latency immediately on activation
+        // instead of starting at 0 and changing it from the first process call (VST3/CLAP would
+        // otherwise have to restart the component just to pick up the latency of a loaded state).
+        let inputs = self.snapshot();
+        self.linear.sync(&inputs);
+        let latency = snapshot_latency(&inputs, self.sample_rate) as u32;
         self.last_reported_latency = latency;
         self.latency_bits.store(latency, Ordering::Relaxed);
         context.set_latency_samples(latency);
@@ -710,38 +687,24 @@ impl Plugin for EqPlugin {
         };
         let delta_on = self.audition.delta.load(Ordering::Relaxed);
 
-        // One parameter snapshot per band for this block, split into the minimum-phase IIR chain
-        // and the linear-phase FIR section.
+        // One parameter snapshot for the whole block, split into the minimum-phase IIR chain and
+        // the linear-phase FIR section (bands bypassed by Solo are masked out of `inputs`).
         let fs = self.sample_rate;
+        let snapshot = self.snapshot();
         let mut run = [BandRun::Off; NUM_BANDS];
-        let mut lin_inputs = [LinBandInput::default(); NUM_BANDS];
-        let mut sat_snaps = [SatBandSnap::default(); NUM_BANDS];
+        let mut inputs = [BandInput::default(); NUM_BANDS];
         let mut prefix_latency = [0usize; NUM_BANDS];
         let mut min_phase_latency = 0usize;
         for i in 0..NUM_BANDS {
-            let b = &self.params.bands[i];
-            let enabled = b.enabled.value() && solo_band.map_or(true, |s| s == i);
-            let core = b.to_core();
-            let snap = b.dynamics_snapshot();
-            let phase = b.phase().to_core();
-            let kernel = b.kernel().to_core();
-            let sat = SatBandSnap {
-                pre: b.pre_sat(),
-                post: b.post_sat(),
-            };
-            sat_snaps[i] = sat;
+            let input = snapshot[i];
+            let enabled = input.enabled && solo_band.map_or(true, |s| s == i);
+            let core = input.core;
+            let snap = input.snap;
+            let sat = input.sat;
+            inputs[i] = BandInput { enabled, ..input };
             prefix_latency[i] = min_phase_latency;
-            lin_inputs[i] = LinBandInput {
-                enabled,
-                phase,
-                kernel,
-                core,
-                dyn_on: snap.on,
-                snap,
-                sat,
-            };
             let slot = &mut self.bands[i];
-            if enabled && phase == eq_core::params::PhaseMode::Linear {
+            if enabled && input.phase == PhaseMode::Linear {
                 // Linear-phase bands are handled by the FIR engine below, never by the IIR slot.
                 slot.sync(false, &core, fs);
                 slot.sync_dynamics(false, false, &snap, &core, fs);
@@ -767,11 +730,11 @@ impl Plugin for EqPlugin {
             };
         }
 
-        let linear_latency = self.linear.sync(&lin_inputs);
+        let linear_latency = self.linear.sync(&inputs);
         let path_latency = min_phase_latency + linear_latency;
         // Report the full-chain latency even while Solo drops stages from the processing path,
         // and pad the soloed output by the difference (keeps host PDC stable; no restart loop).
-        let reference = self.reference_latency(fs);
+        let reference = snapshot_latency(&snapshot, fs);
         let latency = reference.min(u32::MAX as usize) as u32;
         if latency != self.last_reported_latency {
             context.set_latency_samples(latency);
@@ -833,14 +796,19 @@ impl Plugin for EqPlugin {
                     match run[i] {
                         BandRun::Off => {}
                         BandRun::Static => {
-                            let sat = sat_snaps[i];
-                            x = self.bands[i].process_static_sample(ch & 1, x, &sat);
+                            x = self.bands[i].process_static_sample(ch & 1, x, &inputs[i].sat);
                         }
                         BandRun::Dynamic { kind, static_value } => {
-                            let sat = sat_snaps[i];
                             let d = prefix_latency[i].min(FULL_HIST_LEN - 1);
                             let full_band = self.full_hist[ch][(pos + FULL_HIST_LEN - d) % FULL_HIST_LEN];
-                            x = self.bands[i].process_dynamic_sample(ch & 1, x, full_band, &sat, kind, static_value);
+                            x = self.bands[i].process_dynamic_sample(
+                                ch & 1,
+                                x,
+                                full_band,
+                                &inputs[i].sat,
+                                kind,
+                                static_value,
+                            );
                         }
                     }
                 }

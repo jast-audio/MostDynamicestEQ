@@ -152,12 +152,24 @@ fn display_decimals(precision: Precision, value: f32) -> usize {
 }
 
 fn label_cell(ui: &mut egui::Ui, label: &str) {
-    ui.allocate_ui_with_layout(
+    // Allocate the full column width and paint the label directly: child-UI helpers shrink the
+    // allocated space to the text width, which would shift the slider rail left for short labels.
+    let (rect, _) = ui.allocate_exact_size(
         Vec2::new(LABEL_COL_WIDTH, ui.spacing().interact_size.y),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            ui.label(label);
-        },
+        Sense::hover(),
+    );
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let color = if ui.is_enabled() {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().text_color().gamma_multiply(0.5)
+    };
+    ui.painter().text(
+        Pos2::new(rect.left(), rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        font,
+        color,
     );
 }
 
@@ -2369,24 +2381,30 @@ mod tests {
     }
 
     #[test]
-    fn slider_value_column_is_right_aligned() {
+    fn slider_rows_share_label_rail_and_value_columns() {
         let ctx = egui::Context::default();
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 600.0))),
             ..Default::default()
         };
-        let mut rights = vec![];
+        // (label, slider left, slider right, value field right)
+        let mut rows: Vec<(&str, f32, f32, f32)> = vec![];
         let _ = ctx.run_ui(input, |ui| {
             ui.set_max_width(300.0);
-            for (val, suffix) in [(400.0f32, " Hz"), (10.0, " ms"), (-24.0, " dB")] {
+            for (label, val, suffix) in [
+                ("Gain", 4.0f32, " dB"),
+                ("RMS window", 10.0, " ms"),
+                ("Own band ×", 1.0, ""),
+                ("Fullband in ×", 0.0, ""),
+            ] {
                 let row_width = ui.available_width();
                 let spacing = ui.spacing().item_spacing.x;
                 let rail = (row_width - LABEL_COL_WIDTH - VALUE_COL_WIDTH - 2.0 * spacing).max(40.0);
                 ui.horizontal(|ui| {
-                    label_cell(ui, "X");
+                    label_cell(ui, label);
                     ui.spacing_mut().slider_width = rail;
                     let mut v = val;
-                    ui.add(egui::Slider::new(&mut v, -80.0..=100.0).show_value(false));
+                    let slider = ui.add(egui::Slider::new(&mut v, -80.0..=100.0).show_value(false));
                     let (value_rect, _) = ui.allocate_exact_size(
                         Vec2::new(VALUE_COL_WIDTH, ui.spacing().interact_size.y),
                         Sense::hover(),
@@ -2397,13 +2415,19 @@ mod tests {
                             .layout(egui::Layout::right_to_left(egui::Align::Center)),
                         |ui| ui.add(egui::DragValue::new(&mut v).suffix(suffix).fixed_decimals(1)),
                     );
-                    rights.push(r.inner.rect.right());
+                    rows.push((label, slider.rect.left(), slider.rect.right(), r.inner.rect.right()));
                 });
             }
         });
-        assert_eq!(rights.len(), 3);
-        for r in &rights {
-            assert!((r - rights[0]).abs() < 0.01, "value fields not right-aligned: {rights:?}");
+        assert_eq!(rows.len(), 4);
+        let (_, left0, right0, value0) = rows[0];
+        for (label, left, right, value_right) in &rows {
+            assert!((left - left0).abs() < 0.01, "{label}: rail left {left} != {left0}");
+            assert!((right - right0).abs() < 0.01, "{label}: rail right {right} != {right0}");
+            assert!(
+                (value_right - value0).abs() < 0.01,
+                "{label}: value right {value_right} != {value0}"
+            );
         }
     }
 

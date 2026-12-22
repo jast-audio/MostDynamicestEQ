@@ -1106,7 +1106,7 @@ impl EqUi {
             ui.add_space(8.0);
             ui.separator();
             let os_options = choices(OversampleParam::ALL, OversampleParam::short_label, OversampleParam::label);
-            if let Some(os) = choice_row(ui, "Oversampling", b.sat_os(), &os_options) {
+            if let Some(os) = choice_row(ui, "Oversmpl", b.sat_os(), &os_options) {
                 b.set_sat_os(os);
             }
         }

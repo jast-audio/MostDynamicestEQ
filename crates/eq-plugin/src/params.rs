@@ -108,11 +108,11 @@ impl PhaseModeParam {
         self.to_core().label()
     }
 
-    /// Compact button label for the editor; `label()` is the tooltip / full name.
+    /// Button label for the editor (there is room for the full names); `label()` is the tooltip.
     pub fn short_label(self) -> &'static str {
         match self {
-            PhaseModeParam::Minimum => "Min",
-            PhaseModeParam::Linear => "Lin",
+            PhaseModeParam::Minimum => "Minimum",
+            PhaseModeParam::Linear => "Linear",
         }
     }
 }
@@ -123,15 +123,25 @@ pub enum KernelPresetParam {
     Short,
     Balanced,
     Long,
+    Higher,
+    Highest,
 }
 
 impl KernelPresetParam {
-    pub const ALL: [KernelPresetParam; 3] = [KernelPresetParam::Short, KernelPresetParam::Balanced, KernelPresetParam::Long];
+    pub const ALL: [KernelPresetParam; 5] = [
+        KernelPresetParam::Short,
+        KernelPresetParam::Balanced,
+        KernelPresetParam::Long,
+        KernelPresetParam::Higher,
+        KernelPresetParam::Highest,
+    ];
 
     pub fn from_u32(v: u32) -> Self {
         match v {
             0 => KernelPresetParam::Short,
             2 => KernelPresetParam::Long,
+            3 => KernelPresetParam::Higher,
+            4 => KernelPresetParam::Highest,
             _ => KernelPresetParam::Balanced,
         }
     }
@@ -141,6 +151,8 @@ impl KernelPresetParam {
             KernelPresetParam::Short => KernelPreset::Short,
             KernelPresetParam::Balanced => KernelPreset::Balanced,
             KernelPresetParam::Long => KernelPreset::Long,
+            KernelPresetParam::Higher => KernelPreset::Higher,
+            KernelPresetParam::Highest => KernelPreset::Highest,
         }
     }
 
@@ -148,13 +160,9 @@ impl KernelPresetParam {
         self.to_core().label()
     }
 
-    /// Compact button label for the editor; `label()` is the tooltip / full name.
+    /// Button label for the editor; the quality presets have room for their full names.
     pub fn short_label(self) -> &'static str {
-        match self {
-            KernelPresetParam::Short => "S",
-            KernelPresetParam::Balanced => "Bal",
-            KernelPresetParam::Long => "L",
-        }
+        self.label()
     }
 }
 
@@ -301,6 +309,26 @@ impl DynamicsModeParam {
             DynamicsModeParam::UpwardExpansion => "UpE",
         }
     }
+
+    /// True for the expansion modes (Expand), false for compression (Compress).
+    pub fn is_expansion(self) -> bool {
+        matches!(self, DynamicsModeParam::DownwardExpansion | DynamicsModeParam::UpwardExpansion)
+    }
+
+    /// True for the upward variants (Upwards toggle).
+    pub fn is_upward(self) -> bool {
+        matches!(self, DynamicsModeParam::UpwardCompression | DynamicsModeParam::UpwardExpansion)
+    }
+
+    /// Build a mode from the redesigned Compress/Expand + Upwards controls.
+    pub fn from_parts(expand: bool, upward: bool) -> Self {
+        match (expand, upward) {
+            (false, false) => DynamicsModeParam::DownwardCompression,
+            (false, true) => DynamicsModeParam::UpwardCompression,
+            (true, false) => DynamicsModeParam::DownwardExpansion,
+            (true, true) => DynamicsModeParam::UpwardExpansion,
+        }
+    }
 }
 
 #[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -434,6 +462,10 @@ pub struct BandParamSet {
     /// `OversampleParam` discriminant.
     #[persist = "sat_os"]
     sat_os_factor: AtomicU32,
+    /// 1 between "band added" and "band deleted", 0 for untouched slots. Persisted so a band
+    /// switched off stays visible (greyed out) in the graph and band list.
+    #[persist = "used"]
+    used_state: AtomicU32,
 
     // --- Dynamics (one mode instance) -----------------------------------------------------
     #[id = "dyn_on"]
@@ -517,6 +549,7 @@ impl BandParamSet {
             sat_pre_kind: AtomicU32::new(SaturationKindParam::Off as u32),
             sat_post_kind: AtomicU32::new(SaturationKindParam::Off as u32),
             sat_os_factor: AtomicU32::new(OversampleParam::X2 as u32),
+            used_state: AtomicU32::new(0),
 
             dyn_on: BoolParam::new(name("Dynamics on"), false),
             dyn_mode: EnumParam::new(name("Mode"), DynamicsModeParam::DownwardCompression),
@@ -597,6 +630,13 @@ impl BandParamSet {
     }
     pub fn set_sat_os(&self, v: OversampleParam) {
         self.sat_os_factor.store(v as u32, Ordering::Relaxed);
+    }
+    /// Whether this slot holds a band (set when a band is added, cleared when it is deleted).
+    pub fn is_used(&self) -> bool {
+        self.used_state.load(Ordering::Relaxed) != 0
+    }
+    pub fn set_used(&self, used: bool) {
+        self.used_state.store(used as u32, Ordering::Relaxed);
     }
 
     /// Effective saturation parameters of one slot from its plain values.

@@ -49,16 +49,26 @@ pub enum KernelPreset {
     Short,
     Balanced,
     Long,
+    Higher,
+    Highest,
 }
 
 impl KernelPreset {
-    pub const ALL: [KernelPreset; 3] = [KernelPreset::Short, KernelPreset::Balanced, KernelPreset::Long];
+    pub const ALL: [KernelPreset; 5] = [
+        KernelPreset::Short,
+        KernelPreset::Balanced,
+        KernelPreset::Long,
+        KernelPreset::Higher,
+        KernelPreset::Highest,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
-            KernelPreset::Short => "Short",
+            KernelPreset::Short => "Fast",
             KernelPreset::Balanced => "Balanced",
-            KernelPreset::Long => "Long",
+            KernelPreset::Long => "High",
+            KernelPreset::Higher => "Higher",
+            KernelPreset::Highest => "Highest",
         }
     }
 
@@ -67,6 +77,8 @@ impl KernelPreset {
             KernelPreset::Short => 512,
             KernelPreset::Balanced => 1024,
             KernelPreset::Long => 2048,
+            KernelPreset::Higher => 4096,
+            KernelPreset::Highest => 8192,
         }
     }
 

@@ -93,6 +93,7 @@ fn fresh_instance_has_no_bands_on() {
         assert_eq!(band.sat_pre_type(), eq_plugin::SaturationKindParam::Off);
         assert_eq!(band.sat_post_type(), eq_plugin::SaturationKindParam::Off);
         assert_eq!(band.sat_os(), eq_plugin::OversampleParam::X2);
+        assert!(!band.is_used(), "fresh slots are unused");
     }
     assert_eq!(params.bands[0].freq.value(), 1000.0);
     // Frequencies of the remaining slots are spread over the audio range.
@@ -129,8 +130,9 @@ fn persisted_mode_settings_survive_state_round_trip() {
     b.set_sat_post_type(SaturationKindParam::Tube);
     b.set_sat_os(OversampleParam::X8);
     let fields = source.serialize_fields();
-    // One persisted key per mode setting per band, uniquely suffixed.
-    assert_eq!(fields.len(), NUM_BANDS * 5);
+    // One persisted key per mode setting per band (phase, kernel, sat pre/post type, sat OS,
+    // used flag), uniquely suffixed.
+    assert_eq!(fields.len(), NUM_BANDS * 6);
     assert!(fields.keys().any(|k| k.contains("phase")), "missing phase key: {:?}", fields.keys().take(6).collect::<Vec<_>>());
 
     let restored = EqParams::default();
@@ -171,15 +173,15 @@ fn band_kind_round_trips() {
 fn compact_button_labels_are_short_unique_and_keep_the_full_tooltip() {
     use eq_plugin::{OversampleParam, SaturationKindParam, ShapeParam};
 
-    fn check(control: &str, options: &[(&str, &str)]) {
+    fn check(control: &str, max_len: usize, options: &[(&str, &str)]) {
         let mut seen = std::collections::HashSet::new();
         for &(short, full) in options {
             assert!(!short.is_empty(), "{control}: empty short label");
             assert!(
-                short.chars().count() <= 5,
-                "{control}: short label {short:?} is not compact"
+                short.chars().count() <= max_len,
+                "{control}: button label {short:?} is longer than {max_len} chars"
             );
-            assert!(seen.insert(short), "{control}: duplicate short label {short:?}");
+            assert!(seen.insert(short), "{control}: duplicate button label {short:?}");
             // The tooltip always carries the full label that the dropdown used to show.
             assert!(!full.is_empty(), "{control}: missing tooltip label for {short:?}");
         }
@@ -187,37 +189,61 @@ fn compact_button_labels_are_short_unique_and_keep_the_full_tooltip() {
 
     check(
         "band type",
+        5,
         &BandKindParam::ALL.map(|v| (v.short_label(), v.label())),
     );
+    // Phase mode and kernel quality have room for their full names.
     check(
         "phase",
+        8,
         &PhaseModeParam::ALL.map(|v| (v.short_label(), v.label())),
     );
     check(
-        "kernel",
+        "kernel quality",
+        8,
         &KernelPresetParam::ALL.map(|v| (v.short_label(), v.label())),
     );
     check(
         "saturation",
+        5,
         &SaturationKindParam::ALL.map(|v| (v.short_label(), v.label())),
     );
     check(
         "oversampling",
+        5,
         &OversampleParam::ALL.map(|v| (v.short_label(), v.label())),
     );
     check(
         "dynamics mode",
+        5,
         &DynamicsModeParam::ALL.map(|v| (v.short_label(), v.label())),
     );
     check(
         "detector",
+        5,
         &DetectorParam::ALL.map(|v| (v.short_label(), v.label())),
     );
     check(
         "weighting",
+        5,
         &WeightingParam::ALL.map(|v| (v.short_label(), v.label())),
     );
-    check("ballistics", &ShapeParam::ALL.map(|v| (v.short_label(), v.label())));
+    check("ballistics", 5, &ShapeParam::ALL.map(|v| (v.short_label(), v.label())));
+
+    // Kernel quality presets: Fast / Balanced / High / Higher / Highest, each twice as long.
+    assert_eq!(KernelPresetParam::ALL.len(), 5);
+    let halves: Vec<usize> = KernelPresetParam::ALL
+        .iter()
+        .map(|p| p.to_core().half_length())
+        .collect();
+    assert_eq!(halves, vec![512, 1024, 2048, 4096, 8192]);
+    assert_eq!(KernelPresetParam::from_u32(4), KernelPresetParam::Highest);
+    assert_eq!(KernelPresetParam::from_u32(3), KernelPresetParam::Higher);
+    assert_eq!(KernelPresetParam::Long.label(), "High");
+    assert_eq!(KernelPresetParam::Short.label(), "Fast");
+    // Phase mode buttons use the full names.
+    assert_eq!(PhaseModeParam::Minimum.short_label(), "Minimum");
+    assert_eq!(PhaseModeParam::Linear.short_label(), "Linear");
 
     // Spot-check that tooltips are the original human-readable labels, not the abbreviations.
     assert_eq!(BandKindParam::LowShelf.short_label(), "LS");

@@ -123,9 +123,11 @@ fn post_sat_warning(b: &BandParamSet) -> Option<&'static str> {
 
 /// Fixed-width label column shared by the control rows so the controls line up even for long
 /// labels.
+const LABEL_COL_WIDTH: f32 = 80.0;
+
 fn label_cell(ui: &mut egui::Ui, label: &str) {
     ui.allocate_ui_with_layout(
-        Vec2::new(78.0, ui.spacing().interact_size.y),
+        Vec2::new(LABEL_COL_WIDTH, ui.spacing().interact_size.y),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             ui.label(label);
@@ -155,7 +157,7 @@ fn choice_row<T: Copy + PartialEq>(ui: &mut egui::Ui, label: &str, current: T, o
         label_cell(ui, label);
         for &(value, short, tip) in options {
             let selected = value == current;
-            if ui.selectable_label(selected, short).on_hover_text(tip).clicked() && !selected {
+            if toggle_button(ui, selected, short).on_hover_text(tip).clicked() && !selected {
                 picked = Some(value);
             }
         }
@@ -187,45 +189,73 @@ fn step_arrow(ui: &mut egui::Ui, glyph: &str, tip: &str) -> bool {
         .clicked()
 }
 
-/// Whether a disabled band has any non-default settings worth showing greyed out. Untouched
-/// slots stay hidden; a band that was configured stays visible and draggable while switched off.
-fn band_is_configured(b: &BandParamSet, index: usize) -> bool {
-    let d = BandParamSet::new(index);
-    b.to_core() != d.to_core()
-        || b.phase() != d.phase()
-        || b.kernel() != d.kernel()
-        || b.dyn_on.value() != d.dyn_on.value()
-        || b.dynamics_snapshot() != d.dynamics_snapshot()
-        || b.pre_sat() != d.pre_sat()
-        || b.post_sat() != d.post_sat()
-        || b.sat_os() != d.sat_os()
+/// Lighten a colour towards white by `amount` (0..=1), keeping its alpha.
+fn lighten(c: Color32, amount: f32) -> Color32 {
+    let lift = |v: u8| (v as f32 + (255.0 - v as f32) * amount).clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(lift(c.r()), lift(c.g()), lift(c.b()), c.a())
 }
 
-/// Compact vector headphones icon button (the emoji glyph is too busy at small sizes). Draws a
-/// headband arc and two ear cups with egui shapes and behaves like a selectable label.
-fn headphones_button(ui: &mut egui::Ui, selected: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(24.0, 18.0), Sense::click());
+/// Paint the frame of a selectable button-like widget: selected buttons are blue and get a
+/// slightly lighter background on hover; unselected buttons use the normal hover fill/border.
+/// Returns the foreground colour for the content.
+fn paint_toggle_frame(ui: &egui::Ui, rect: Rect, response: &egui::Response, selected: bool) -> Color32 {
     let enabled = ui.is_enabled();
-    let visuals = ui.style().interact_selectable(&response, selected);
+    let visuals = ui.style().interact_selectable(response, selected);
+    let hovered = response.hovered() && enabled;
     let bg = if selected {
-        ui.visuals().selection.bg_fill
-    } else if response.hovered() && enabled {
-        ui.visuals().widgets.hovered.weak_bg_fill
+        if hovered {
+            lighten(ui.visuals().selection.bg_fill, 0.14)
+        } else {
+            ui.visuals().selection.bg_fill
+        }
     } else {
-        Color32::TRANSPARENT
+        visuals.weak_bg_fill
     };
     let fg = if !enabled {
-        ui.visuals().widgets.noninteractive.fg_stroke.color.gamma_multiply(0.5)
-    } else if selected {
-        ui.visuals().selection.stroke.color
+        visuals.fg_stroke.color.gamma_multiply(0.5)
     } else {
         visuals.fg_stroke.color
     };
     let painter = ui.painter();
-    painter.rect_filled(rect, 2.0, bg);
+    painter.rect_filled(rect, visuals.corner_radius, bg);
+    if visuals.bg_stroke.width > 0.0 {
+        painter.rect_stroke(rect, visuals.corner_radius, visuals.bg_stroke, egui::StrokeKind::Inside);
+    }
+    fg
+}
+
+/// Selectable text button matching egui's selectable label look, with the selected+hover
+/// background lightening that egui's built-in button does not provide.
+fn toggle_button(ui: &mut egui::Ui, selected: bool, text: &str) -> egui::Response {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
+    let padding = ui.spacing().button_padding;
+    let size = Vec2::new(
+        galley.size().x + 2.0 * padding.x,
+        (galley.size().y + 2.0 * padding.y).max(ui.spacing().interact_size.y),
+    );
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let fg = paint_toggle_frame(ui, rect, &response, selected);
+    ui.painter().galley(
+        Pos2::new(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        fg,
+    );
+    response
+}
+
+/// Compact vector headphones icon button (the emoji glyph is too busy at small sizes). Draws a
+/// headband arc and two ear cups with egui shapes and paints the same frame as a selectable
+/// label (including hover/selected border and background).
+fn headphones_button(ui: &mut egui::Ui, selected: bool) -> egui::Response {
+    let height = ui.spacing().interact_size.y;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(26.0, height), Sense::click());
+    let fg = paint_toggle_frame(ui, rect, &response, selected);
+    let painter = ui.painter();
     let c = rect.center();
     let r = 5.2f32;
-    let cy = c.y + 1.2;
+    // Centre the icon's bounding box (headband top to ear-cup bottom) vertically in the button.
+    let cy = c.y - 0.1;
     let mut arc = Vec::with_capacity(13);
     for k in 0..=12 {
         let t = std::f64::consts::PI + std::f64::consts::PI * k as f64 / 12.0;
@@ -256,8 +286,14 @@ fn slider_row(
     setter: &ParamSetter,
     param: &FloatParam,
 ) {
+    // The slider rail expands to fill the remaining row width (same width for every row in the
+    // panel, so label, rail and value columns line up across rows).
+    let row_width = ui.available_width();
     ui.horizontal(|ui| {
         label_cell(ui, label);
+        let reserve_for_value = 62.0;
+        let rail = (row_width - LABEL_COL_WIDTH - ui.spacing().item_spacing.x - reserve_for_value).max(40.0);
+        ui.spacing_mut().slider_width = rail;
         let mut v = value.clamp(*range.start(), *range.end());
         let mut r = ui.add(
             egui::Slider::new(&mut v, range.clone())
@@ -341,9 +377,6 @@ pub struct EqUi {
     /// Audition (headphones) toggle for the focused band: listen only to that band's isolated
     /// contribution. Mutually exclusive with Solo and Delta; unavailable for tilt bands.
     audition_on: bool,
-    /// Bands that have been enabled at least once while this editor was open, so a band switched
-    /// off stays visible (greyed) even if its settings happen to equal the slot defaults.
-    seen_enabled: [bool; NUM_BANDS],
     // Analyzer scratch buffers (allocated once).
     an_raw_in: Vec<f32>,
     an_raw_out: Vec<f32>,
@@ -369,7 +402,6 @@ impl EqUi {
         audition.solo.store(-1, Ordering::Relaxed);
         audition.audition.store(-1, Ordering::Relaxed);
         audition.delta.store(false, Ordering::Relaxed);
-        let seen_enabled = std::array::from_fn(|i| params.bands[i].enabled.value());
         Self {
             params,
             sample_rate_bits,
@@ -390,7 +422,6 @@ impl EqUi {
             delta: false,
             solo_on: false,
             audition_on: false,
-            seen_enabled,
             an_raw_in: vec![0.0; ANALYZER_FFT_SIZE],
             an_raw_out: vec![0.0; ANALYZER_FFT_SIZE],
             an_fft: vec![eq_core::C::ZERO; ANALYZER_FFT_SIZE],
@@ -435,9 +466,11 @@ impl EqUi {
     /// Delta; Solo + Delta remain combinable and mean the focused band's added signal, while
     /// Delta without Solo is the global (all bands) delta. Audition is not available for tilt.
     fn sync_listening_state(&mut self) {
+        // A band enabled from outside the UI (e.g. host automation) still counts as used.
         for i in 0..NUM_BANDS {
-            if self.params.bands[i].enabled.value() {
-                self.seen_enabled[i] = true;
+            let b = &self.params.bands[i];
+            if b.enabled.value() && !b.is_used() {
+                b.set_used(true);
             }
         }
         let focused = self.focused_enabled_band();
@@ -464,10 +497,10 @@ impl EqUi {
     }
 
     /// Whether a switched-off band should still be shown (greyed, draggable) in the graph/list:
-    /// either it was enabled at some point in this editor session or it holds non-default
-    /// settings. Untouched slots stay hidden.
+    /// the persisted "used" flag is 1 between band added and band deleted. Untouched slots stay
+    /// hidden.
     fn disabled_band_visible(&self, i: usize) -> bool {
-        self.seen_enabled[i] || band_is_configured(&self.params.bands[i], i)
+        self.params.bands[i].is_used()
     }
 
     /// Remove band `i`: reset every one of its parameters to the slot default and clear any UI
@@ -475,7 +508,6 @@ impl EqUi {
     /// cleared by `sync_listening_state`.
     fn remove_band(&mut self, setter: &ParamSetter, i: usize) {
         reset_band(setter, &self.params.bands[i], i);
-        self.seen_enabled[i] = false;
         if self.selected == Some(i) {
             self.selected = None;
         }
@@ -565,6 +597,7 @@ fn reset_band(setter: &ParamSetter, b: &BandParamSet, index: usize) {
     set_f32(setter, &b.sat_post_mix, d.sat_post_mix.value());
     set_f32(setter, &b.sat_post_trim, d.sat_post_trim.value());
     b.set_sat_os(d.sat_os());
+    b.set_used(false);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -669,10 +702,18 @@ fn handle_position(core: &CoreBandParams, rect: Rect, range: f32) -> Pos2 {
 impl NiceEguiApp for EqUi {
     fn build(
         &mut self,
-        _egui_ctx: egui::Context,
+        egui_ctx: egui::Context,
         nice_gui_ctx: GuiContext,
         _frame: &mut Frame,
     ) -> Result<(), nice_plug_egui::baseview::HandlerError> {
+        egui_ctx.all_styles_mut(|style| {
+            // Subtler hover border than egui's default gray(150).
+            style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_gray(96));
+            style.visuals.widgets.active.bg_stroke = Stroke::new(1.0, Color32::from_gray(120));
+            // Labels and hints are not selectable text.
+            style.interaction.selectable_labels = false;
+            style.interaction.multi_widget_text_select = false;
+        });
         self.gui_context = Some(nice_gui_ctx);
         Ok(())
     }
@@ -682,11 +723,22 @@ impl NiceEguiApp for EqUi {
             return;
         };
         self.sync_listening_state();
-        self.draw_toolbar(ui, &gui_context);
+        // Header with a small margin from the view border; the sidebar and graph share the same
+        // top margin so their contents start on the same line.
+        egui::Frame::new()
+            .inner_margin(egui::Margin {
+                left: 8,
+                right: 8,
+                top: 8,
+                bottom: 2,
+            })
+            .show(ui, |ui| self.draw_toolbar(ui, &gui_context));
+        let panel_margin = egui::Margin::same(8);
         egui::Panel::right("band_panel")
             .resizable(true)
             .default_size(340.0)
             .size_range(320.0..=520.0)
+            .frame(egui::Frame::new().inner_margin(panel_margin))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -695,7 +747,9 @@ impl NiceEguiApp for EqUi {
                         self.draw_side_panel(ui, &gui_context);
                     });
             });
-        egui::CentralPanel::default().show(ui, |ui| self.draw_graph(ui, &gui_context));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().inner_margin(panel_margin))
+            .show(ui, |ui| self.draw_graph(ui, &gui_context));
         self.draw_phase_popup(ui.ctx());
         let any_dynamics = (0..NUM_BANDS).any(|i| {
             let b = &self.params.bands[i];
@@ -731,8 +785,7 @@ impl EqUi {
             ui.label(egui::RichText::new("MostDynamicestEQ").strong().size(16.0));
             ui.separator();
             let bypass = self.params.bypass.value();
-            if ui
-                .selectable_label(bypass, "Bypass")
+            if toggle_button(ui, bypass, "Bypass")
                 .on_hover_text("Bypass the whole EQ")
                 .clicked()
             {
@@ -746,7 +799,7 @@ impl EqUi {
                 let enabled = focused.is_some() && !self.audition_on;
                 let r = ui
                     .add_enabled_ui(enabled, |ui| {
-                        ui.selectable_label(self.solo_on, "S").on_hover_text(
+                        toggle_button(ui, self.solo_on, "S").on_hover_text(
                             "Solo: bypass all other bands (combine with Δ to hear only this band's added signal)",
                         )
                     })
@@ -776,7 +829,7 @@ impl EqUi {
                     "Δ: processed output minus the dry input (all bands); combine with S for one band's added signal"
                 };
                 let r = ui
-                    .add_enabled_ui(enabled, |ui| ui.selectable_label(self.delta, "Δ").on_hover_text(tip))
+                    .add_enabled_ui(enabled, |ui| toggle_button(ui, self.delta, "Δ").on_hover_text(tip))
                     .inner;
                 if r.clicked() {
                     self.delta = !self.delta;
@@ -787,8 +840,7 @@ impl EqUi {
             let ms = latency as f64 * 1000.0 / self.sample_rate();
             ui.label(egui::RichText::new(format!("Latency: {latency} samples ({ms:.2} ms)")).small().color(COL_TEXT));
             ui.separator();
-            if ui
-                .selectable_label(self.analyzer_on, "Analyzer")
+            if toggle_button(ui, self.analyzer_on, "Analyzer")
                 .on_hover_text("Overlay the input and output FFT spectra on the graph")
                 .clicked()
             {
@@ -851,7 +903,7 @@ impl EqUi {
 
         ui.horizontal(|ui| {
             for (tab, label) in [(Tab::Filter, "Filter"), (Tab::Dynamics, "Dynamics"), (Tab::Saturation, "Saturation")] {
-                if ui.selectable_label(self.tab == tab, label).clicked() {
+                if toggle_button(ui, self.tab == tab, label).clicked() {
                     self.tab = tab;
                 }
             }
@@ -949,11 +1001,6 @@ impl EqUi {
         if let Some(os) = choice_row(ui, "Oversampling", b.sat_os(), &os_options) {
             b.set_sat_os(os);
         }
-        ui.small(format!(
-            "Linear-phase 2×–8× oversampling adds {} samples of latency per active oversampled slot (pre and post add separately). Latency is reported to the host.",
-            eq_core::OS_LATENCY
-        ));
-        ui.small("Drive pushes into the nonlinearity; Mix blends clean and saturated; Trim sets the branch output level.");
     }
 
     /// Filter tab: type, frequency, gain/tilt, Q, slope ladder, phase placeholder.
@@ -1100,30 +1147,38 @@ impl EqUi {
         }
         ui.add_space(4.0);
 
-        // Mode. Depth bands are cut-only; upward modes are not available for LP/HP.
-        let mut mode = b.dyn_mode.value();
+        // Mode: Compress / Expand plus an Upwards toggle. Depth bands are cut-only, so Upwards is
+        // unavailable for LP/HP and an inherited upward mode is coerced to downward.
+        let mode = b.dyn_mode.value();
         if is_depth && !mode.to_core().is_cut_only() {
-            // Coerce a mode inherited from another band type or from the host.
             set_enum(setter, &b.dyn_mode, DynamicsModeParam::DownwardCompression);
-            mode = DynamicsModeParam::DownwardCompression;
         }
-        let mode_options = choices(
-            DynamicsModeParam::ALL
-                .into_iter()
-                .filter(|m| !is_depth || m.to_core().is_cut_only()),
-            DynamicsModeParam::short_label,
-            DynamicsModeParam::label,
-        );
-        if let Some(m) = choice_row(ui, "Mode", mode, &mode_options) {
-            set_enum(setter, &b.dyn_mode, m);
-            mode = m;
-        }
-        ui.small(match (kind, mode.to_core().is_upward()) {
-            (BandKind::Tilt, false) => "Compression tilts towards lows-up: tilt amount = static tilt − R, clamped to ±12 dB.",
-            (BandKind::Tilt, true) => "Upward modes tilt towards highs-up: tilt amount = static tilt + |R|, clamped to ±12 dB.",
-            (BandKind::LowPass | BandKind::HighPass, _) => "R = clamp(reduction, 0, max range); depth d = 1 − 10^(−R/20), so the response never goes above flat.",
-            (_, false) => "Reduction R ≥ 0: effective gain = static gain − R, clamped to ±36 dB.",
-            (_, true) => "Upward modes boost (R < 0): effective gain = static gain + |R|, clamped to ±36 dB.",
+        let mode = b.dyn_mode.value();
+        let expand = mode.is_expansion();
+        let upward = mode.is_upward();
+        ui.horizontal(|ui| {
+            label_cell(ui, "Mode");
+            if toggle_button(ui, !expand, "Compress")
+                .on_hover_text("Compression: reduce gain above the threshold (or boost below it when Upwards is on)")
+                .clicked()
+                && expand
+            {
+                set_enum(setter, &b.dyn_mode, DynamicsModeParam::from_parts(false, upward));
+            }
+            if toggle_button(ui, expand, "Expand")
+                .on_hover_text("Expansion: reduce gain below the threshold (or boost above it when Upwards is on)")
+                .clicked()
+                && !expand
+            {
+                set_enum(setter, &b.dyn_mode, DynamicsModeParam::from_parts(true, upward));
+            }
+            if !is_depth
+                && toggle_button(ui, upward, "Upwards")
+                    .on_hover_text("Upwards: boost quiet signals (upward compression) or loud signals (upward expansion)")
+                    .clicked()
+            {
+                set_enum(setter, &b.dyn_mode, DynamicsModeParam::from_parts(expand, !upward));
+            }
         });
 
         // Detector and RMS window.
@@ -1213,33 +1268,76 @@ impl EqUi {
             set_enum(setter, &b.dyn_shape, shape);
         }
 
-        // Sidechain (level-path weights).
+        // Sidechain source: simplified presets over the two level weights; the manual weights
+        // only show up in Custom mode.
         ui.add_space(6.0);
-        ui.label(egui::RichText::new("Sidechain (dB-level mix)").strong());
-        slider_row(
-            ui,
-            "Own band ×",
-            b.dyn_src_own.value(),
-            -2.0..=2.0,
-            false,
-            "",
-            2,
-            "dB-level weight of the band's own signal in the sidechain sum.",
-            setter,
-            &b.dyn_src_own,
-        );
-        slider_row(
-            ui,
-            "Fullband in ×",
-            b.dyn_src_full.value(),
-            -2.0..=2.0,
-            false,
-            "",
-            2,
-            "dB-level weight of the fullband input in the sidechain sum.",
-            setter,
-            &b.dyn_src_full,
-        );
+        ui.label(egui::RichText::new("Sidechain").strong());
+        let own = b.dyn_src_own.value();
+        let full = b.dyn_src_full.value();
+        let near = |a: f32, b: f32| (a - b).abs() < 0.005;
+        let source = if near(own, 1.0) && near(full, 0.0) {
+            0
+        } else if near(own, 0.0) && near(full, 1.0) {
+            1
+        } else if near(own, -1.0) && near(full, 1.0) {
+            2
+        } else {
+            3
+        };
+        ui.horizontal(|ui| {
+            label_cell(ui, "Source");
+            for (idx, label, tip) in [
+                (0, "Band", "Detect from the band's own signal"),
+                (1, "Full", "Detect from the fullband input"),
+                (2, "Rel", "Level-relative: fullband minus band"),
+                (3, "Custom", "Set the own-band and fullband weights manually"),
+            ] {
+                if toggle_button(ui, source == idx, label).on_hover_text(tip).clicked() && source != idx {
+                    match idx {
+                        0 => {
+                            set_f32(setter, &b.dyn_src_own, 1.0);
+                            set_f32(setter, &b.dyn_src_full, 0.0);
+                        }
+                        1 => {
+                            set_f32(setter, &b.dyn_src_own, 0.0);
+                            set_f32(setter, &b.dyn_src_full, 1.0);
+                        }
+                        2 => {
+                            set_f32(setter, &b.dyn_src_own, -1.0);
+                            set_f32(setter, &b.dyn_src_full, 1.0);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+        if source == 3 {
+            slider_row(
+                ui,
+                "Own band ×",
+                own,
+                -2.0..=2.0,
+                false,
+                "",
+                2,
+                "dB-level weight of the band's own signal in the sidechain sum.",
+                setter,
+                &b.dyn_src_own,
+            );
+            slider_row(
+                ui,
+                "Fullband in ×",
+                full,
+                -2.0..=2.0,
+                false,
+                "",
+                2,
+                "dB-level weight of the fullband input in the sidechain sum.",
+                setter,
+                &b.dyn_src_full,
+            );
+            ui.small("Sidechain level = own·L(own) + full·L(full) + offset.");
+        }
         slider_row(
             ui,
             "Offset",
@@ -1252,7 +1350,6 @@ impl EqUi {
             setter,
             &b.dyn_offset,
         );
-        ui.small("Sidechain level = own·L(own) + full·L(full) + offset. Try full = +1 and a negative own weight for level-relative detection.");
     }
 
     fn draw_phase_popup(&mut self, ctx: &egui::Context) {
@@ -1290,11 +1387,11 @@ impl EqUi {
 
                 let kernel_options = choices(KernelPresetParam::ALL, KernelPresetParam::short_label, KernelPresetParam::label);
                 ui.add_enabled_ui(phase == PhaseModeParam::Linear, |ui| {
-                    if let Some(k) = choice_row(ui, "Kernel", b.kernel(), &kernel_options) {
+                    if let Some(k) = choice_row(ui, "Quality", b.kernel(), &kernel_options) {
                         b.set_kernel(k);
                     }
                 });
-                ui.small("Short / Balanced / Long trade latency for a more accurate, sharper zero-phase FIR. The active linear-phase bands share the longest kernel length.");
+                ui.small("Fast / Balanced / High / Higher / Highest trade latency for a more accurate, sharper zero-phase FIR. The active linear-phase bands share the longest kernel length.");
 
                 ui.add_space(6.0);
                 ui.separator();
@@ -1333,6 +1430,8 @@ impl EqUi {
         // Switched-off and Solo-bypassed bands are greyed out (they stay selectable so they
         // become the focus).
         let solo_target = if self.solo_on { self.focused_enabled_band() } else { None };
+        let row_h = ui.spacing().interact_size.y;
+        let font = FontId::proportional(13.0);
         for i in listed {
             let b = &self.params.bands[i];
             let core = b.to_core();
@@ -1341,14 +1440,28 @@ impl EqUi {
                 BandKind::Tilt => format!("{:+.1} dB", core.gain_db),
                 _ => format!("{:+.1} dB", core.gain_db),
             };
-            let text = format!("{}  {}  {}  {}", i + 1, core.kind.label(), fmt_freq(core.freq), value);
             let selected = self.selected == Some(i);
             let enabled = b.enabled.value();
             let silenced = enabled && solo_target.is_some_and(|s| s != i);
             let color = if !enabled || silenced { COL_TEXT } else { band_color(i) };
-            let resp = ui
-                .selectable_label(selected, egui::RichText::new(text).color(color))
-                .on_hover_text("Click to edit · right-click to remove");
+            // Full-width row with tabular columns: number | type | frequency (right) | value (right).
+            let width = ui.available_width();
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::click());
+            let hovered = resp.hovered();
+            let visuals = ui.visuals().clone();
+            let painter = ui.painter().clone();
+            if selected {
+                painter.rect_filled(rect, 2.0, visuals.selection.bg_fill);
+            } else if hovered {
+                painter.rect_filled(rect, 2.0, visuals.widgets.hovered.weak_bg_fill);
+            }
+            let text_color = if selected { visuals.selection.stroke.color } else { color };
+            let y = rect.center().y;
+            painter.text(Pos2::new(rect.left() + 4.0, y), Align2::LEFT_CENTER, format!("{}", i + 1), font.clone(), text_color);
+            painter.text(Pos2::new(rect.left() + 26.0, y), Align2::LEFT_CENTER, core.kind.label(), font.clone(), text_color);
+            painter.text(Pos2::new(rect.right() - 66.0, y), Align2::RIGHT_CENTER, fmt_freq(core.freq), font.clone(), text_color);
+            painter.text(Pos2::new(rect.right() - 6.0, y), Align2::RIGHT_CENTER, value, font.clone(), text_color);
+            let resp = resp.on_hover_text("Click to edit · right-click to remove");
             if resp.clicked() {
                 self.selected = Some(i);
             }
@@ -1702,7 +1815,8 @@ impl EqUi {
                 let fill = if selected {
                     v.color
                 } else {
-                    Color32::from_rgba_unmultiplied(v.color.r(), v.color.g(), v.color.b(), 178)
+                    // 50 % transparent fill for handles that are not currently focused.
+                    Color32::from_rgba_unmultiplied(v.color.r(), v.color.g(), v.color.b(), 128)
                 };
                 painter.circle_filled(v.handle, r, fill);
                 painter.circle_stroke(v.handle, r, Stroke::new(1.4, if selected { COL_OVERALL } else { Color32::from_black_alpha(160) }));
@@ -1867,6 +1981,7 @@ impl EqUi {
         let b = &self.params.bands[idx];
         apply_core(setter, b, core);
         set_bool(setter, &b.enabled, true);
+        b.set_used(true);
         self.selected = Some(idx);
         true
     }
@@ -2026,6 +2141,7 @@ mod tests {
         b.sat_pre_drive = FloatParam::new("Pre drive", 12.0, defaults.sat_pre_drive.range());
         b.set_sat_post_type(SaturationKindParam::Tube);
         b.set_sat_os(OversampleParam::X8);
+        b.set_used(true);
 
         let ctx = MockCtx {
             writes: Mutex::new(HashMap::new()),
@@ -2060,6 +2176,7 @@ mod tests {
         assert_eq!(b.sat_pre_type(), SaturationKindParam::Off);
         assert_eq!(b.sat_post_type(), SaturationKindParam::Off);
         assert_eq!(b.sat_os(), OversampleParam::X2);
+        assert!(!b.is_used(), "removing a band clears its used flag");
     }
 
     #[test]
@@ -2105,21 +2222,16 @@ mod tests {
     }
 
     #[test]
-    fn untouched_disabled_bands_are_hidden_but_configured_ones_stay_visible() {
-        let untouched = BandParamSet::new(0);
-        assert!(!band_is_configured(&untouched, 0));
-        let mut with_gain = BandParamSet::new(0);
-        with_gain.gain = FloatParam::new("Gain", 3.0, with_gain.gain.range());
-        assert!(band_is_configured(&with_gain, 0));
-        let with_phase = BandParamSet::new(0);
-        with_phase.set_phase(PhaseModeParam::Linear);
-        assert!(band_is_configured(&with_phase, 0));
-        let mut with_dyn = BandParamSet::new(0);
-        with_dyn.dyn_on = BoolParam::new("Dynamics on", true);
-        assert!(band_is_configured(&with_dyn, 0));
-        let with_sat = BandParamSet::new(0);
-        with_sat.set_sat_post_type(SaturationKindParam::Tape);
-        assert!(band_is_configured(&with_sat, 0));
+    fn used_flag_tracks_band_added_to_band_deleted() {
+        let b = BandParamSet::new(0);
+        assert!(!b.is_used(), "fresh slots are unused");
+        b.set_used(true);
+        assert!(b.is_used());
+        // Persisted state round-trips the flag.
+        let fields = b.serialize_fields();
+        let restored = BandParamSet::new(0);
+        restored.deserialize_fields(&fields);
+        assert!(restored.is_used());
     }
 
     #[test]

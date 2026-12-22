@@ -628,8 +628,8 @@ impl Plugin for EqPlugin {
             match phase {
                 PhaseMode::Minimum => {
                     if let Some((_, proc_)) = self.audition_iir.as_mut() {
-                        for ch in 0..num_channels {
-                            let data: &mut [f32] = &mut channels[ch][..samples];
+                        for (ch, channel) in channels[..num_channels].iter_mut().enumerate() {
+                            let data: &mut [f32] = &mut channel[..samples];
                             for s in data.iter_mut() {
                                 let y = proc_.process(ch & 1, *s as f64);
                                 *s = self.audition_delay.process(ch, y) as f32;
@@ -639,8 +639,8 @@ impl Plugin for EqPlugin {
                 }
                 PhaseMode::Linear => {
                     if let Some((_, _, conv)) = self.audition_fir.as_mut() {
-                        for ch in 0..num_channels {
-                            let data: &mut [f32] = &mut channels[ch][..samples];
+                        for (ch, channel) in channels[..num_channels].iter_mut().enumerate() {
+                            let data: &mut [f32] = &mut channel[..samples];
                             for s in data.iter_mut() {
                                 let y = conv.process(ch & 1, *s as f64);
                                 *s = self.audition_delay.process(ch, y) as f32;
@@ -675,7 +675,7 @@ impl Plugin for EqPlugin {
         let mut min_phase_latency = 0usize;
         for i in 0..NUM_BANDS {
             let input = snapshot[i];
-            let enabled = input.enabled && solo_band.map_or(true, |s| s == i);
+            let enabled = input.enabled && solo_band.is_none_or(|s| s == i);
             let core = input.core;
             let snap = input.snap;
             let sat = input.sat;
@@ -817,12 +817,12 @@ impl Plugin for EqPlugin {
 /// Average the input/output channels to mono and append to an analyzer capture ring.
 fn capture_mono(channels: &[&mut [f32]], num_channels: usize, samples: usize, ring: &CaptureRing) {
     if num_channels >= 2 {
-        for s in 0..samples {
-            ring.push(0.5 * (channels[0][s] + channels[1][s]));
+        for (&l, &r) in channels[0][..samples].iter().zip(&channels[1][..samples]) {
+            ring.push(0.5 * (l + r));
         }
     } else {
-        for s in 0..samples {
-            ring.push(channels[0][s]);
+        for &x in &channels[0][..samples] {
+            ring.push(x);
         }
     }
 }

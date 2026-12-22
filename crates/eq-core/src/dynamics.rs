@@ -418,7 +418,7 @@ impl WeightingFilter {
 /// ITU-R BS.1770 K-weighting: high shelf (+4 dB) and RLB high-pass, standard coefficients.
 fn k_weighting_stages(fs: f64) -> Vec<Stage> {
     // Stage 1: high shelf.
-    let f0 = 1681.974_450_955_533;
+    let f0 = 1_681.974_450_955_533;
     let g = 3.999_843_853_973_347;
     let q = 0.707_175_236_955_419_6;
     let k = (PI * f0 / fs).tan();

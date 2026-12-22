@@ -157,8 +157,7 @@ impl EqUi {
     /// Delta without Solo is the global (all bands) delta. Audition is not available for tilt.
     fn sync_listening_state(&mut self) {
         // A band enabled from outside the UI (e.g. host automation) still counts as used.
-        for i in 0..NUM_BANDS {
-            let b = &self.params.bands[i];
+        for b in &self.params.bands {
             if b.enabled.value() && !b.is_used() {
                 b.set_used(true);
             }

@@ -135,7 +135,7 @@ fn q_sets_cutoff_gain_for_all_orders() {
     let fs = 48000.0;
     for order in ORDERS_ALL {
         for kind in [BandKind::LowPass, BandKind::HighPass] {
-            for &q in &[Q_MIN, 0.3, 0.70710678, 1.0, 2.0, 6.0, Q_MAX] {
+            for &q in &[Q_MIN, 0.3, NEUTRAL_Q, 1.0, 2.0, 6.0, Q_MAX] {
                 for &freq in &[50.0, 1000.0, 8000.0, 18000.0] {
                     let d = band(kind, freq, 0.0, q, order as f64 * 6.0, fs);
                     let db = d.response_db(freq, fs);
@@ -199,7 +199,7 @@ fn butterworth_qs_are_consistent() {
     let q4 = butterworth_qs(4);
     assert!((q4[0] - 1.3065629648763766).abs() < 1e-12);
     assert!((q4[1] - 0.541196100146197).abs() < 1e-12);
-    assert!((butterworth_qs(2)[0] - 0.7071067811865476).abs() < 1e-12);
+    assert!((butterworth_qs(2)[0] - NEUTRAL_Q).abs() < 1e-12);
     assert!((butterworth_qs(3)[0] - 1.0).abs() < 1e-12);
 }
 
@@ -445,7 +445,7 @@ fn bell_peak_half_gain_edges_and_steepness() {
     let fc_lo = 1000.0;
     let g_lo = warp(fc_lo, fs);
     let r = 2f64.sqrt();
-    for &q in &[0.7071, 1.0, 4.0] {
+    for &q in &[NEUTRAL_Q, 1.0, 4.0] {
         for &gain in &[-12.0, 6.0] {
             let d = band(BandKind::Bell, fc_lo, gain, q, 6.0, fs);
             assert_eq!(d.stage_count(), 1, "order-1 bell must be one biquad");
@@ -562,7 +562,7 @@ fn preview_band_defaults_match_hover_hints() {
 #[test]
 fn edge_factor_matches_classic_bell_half_power_edges() {
     // For the classic analog biquad bell, the −3 dB edges are fc*(sqrt(1+1/(4Q²)) ± 1/(2Q)).
-    for &q in &[0.3, 0.70710678, 1.0, 3.0, 10.0] {
+    for &q in &[0.3, NEUTRAL_Q, 1.0, 3.0, 10.0] {
         let k = bell_edge_factor(q);
         let hi = (1.0 + 1.0 / (4.0 * q * q)).sqrt() + 1.0 / (2.0 * q);
         assert!((k - hi).abs() < 1e-12);

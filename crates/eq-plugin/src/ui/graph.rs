@@ -56,7 +56,7 @@ impl Zone {
             kind,
             freq,
             gain_db: match kind {
-                BandKind::Bell | BandKind::LowShelf | BandKind::HighShelf => gain_db.clamp(-(GAIN_MAX_DB as f64), GAIN_MAX_DB as f64),
+                BandKind::Bell | BandKind::LowShelf | BandKind::HighShelf => gain_db.clamp(-GAIN_MAX_DB, GAIN_MAX_DB),
                 _ => 0.0,
             },
             q: NEUTRAL_Q,

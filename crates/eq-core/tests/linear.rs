@@ -265,7 +265,7 @@ fn convolver_output_matches_direct_fir_and_resets() {
     // causal result delayed by one hop.
     let hop_delay = HOP;
     let mut worst = 0.0f64;
-    for n in 2000..(total - half) {
+    for (n, &out_n) in output.iter().enumerate().take(total - half).skip(2000) {
         let conv_n = n - hop_delay;
         let mut exact = 0.0;
         for (m, &h) in kernel.iter().enumerate() {
@@ -273,7 +273,7 @@ fn convolver_output_matches_direct_fir_and_resets() {
                 exact += h * input[conv_n - m];
             }
         }
-        worst = worst.max((output[n] - exact).abs());
+        worst = worst.max((out_n - exact).abs());
     }
     assert!(worst < 1e-6, "engine vs direct causal FIR worst error {worst}");
 

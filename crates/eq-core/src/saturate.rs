@@ -186,7 +186,7 @@ fn bessel_i0(x: f64) -> f64 {
 fn design_half_band(h: &mut [f64], beta: f64) {
     let len = h.len();
     let d = (len - 1) / 2;
-    debug_assert!(len % 4 == 1 && d % 2 == 0);
+    debug_assert!(len % 4 == 1 && d.is_multiple_of(2));
     h.fill(0.0);
     h[d] = 1.0;
     let i0_beta = bessel_i0(beta);
@@ -496,7 +496,7 @@ impl Saturator {
         let mut len = factor;
         for stage in (0..stages).rev() {
             let mut next = [0.0f64; MAX_FACTOR];
-            for (i, pair) in buf[..len].chunks_exact(2).enumerate() {
+            for (i, pair) in buf[..len].as_chunks::<2>().0.iter().enumerate() {
                 next[i] = self.inner.os.down_pair(stage, pair[0], pair[1]);
             }
             buf = next;

@@ -727,7 +727,7 @@ mod tests {
         let core = core_band(BandKind::Bell, 1000.0, 6.0, 1.5, 12.0);
         let mut inputs = [BandInput::default(); NUM_BANDS];
         inputs[0] = linear_input(core, KernelPreset::Short);
-        let latency = (KernelPreset::Short.half_length() + HOP) as usize;
+        let latency = KernelPreset::Short.half_length() + HOP;
         let n = 4800;
         let (out, got_latency) = render(LinearEngine::new(FS), &inputs, 1000.0, 0.5, n);
         assert_eq!(got_latency, latency, "one static linear-phase kernel");
@@ -827,15 +827,15 @@ mod tests {
             snap: dyn_snap(true, quiet_params),
             ..linear_input(core, KernelPreset::Short)
         };
-        let latency = (KernelPreset::Short.half_length() + HOP) as usize;
+        let latency = KernelPreset::Short.half_length() + HOP;
         let n = 4800;
         // Very quiet 8 kHz tone: detector stays below threshold -> depth 0 -> delayed dry.
         let (out, got_lat) = render(LinearEngine::new(FS), &quiet_inputs, 8000.0, 1e-4, n);
         assert_eq!(got_lat, latency);
         let mut worst = 0.0f64;
-        for i in (latency + 100)..n {
+        for (i, &out_i) in out.iter().enumerate().skip(latency + 100) {
             let x_del = 1e-4 * (2.0 * PI * 8000.0 * (i - latency) as f64 / FS).sin();
-            worst = worst.max((out[i] - x_del).abs());
+            worst = worst.max((out_i - x_del).abs());
         }
         assert!(worst < 1e-7, "depth 0 should be bit-transparently dry, worst {worst}");
 

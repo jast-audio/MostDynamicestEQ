@@ -202,7 +202,7 @@ fn peak_and_rms_detectors() {
     // RMS of a unit sine is 1/√2 → −3.01 dB.
     let mut rms = Detector::new(DetectorMode::Rms { window_ms: 10.0 }, FS);
     let mut last = 0.0;
-    for i in 0..(FS as usize * 1) {
+    for i in 0..(FS as usize) {
         last = rms.process((2.0 * PI * 1000.0 * i as f64 / FS).sin());
     }
     approx(last, -3.0103, 0.02, "RMS of unit sine");

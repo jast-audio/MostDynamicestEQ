@@ -12,6 +12,14 @@ use core::f64::consts::PI;
 
 use crate::complex::C;
 
+/// Transposed direct form II state of one [`Stage`] (two delay elements, or only `s1` for a
+/// first-order section whose `b2`/`a2` are zero).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StageState {
+    s1: f64,
+    s2: f64,
+}
+
 /// One biquad (or first-order section when the `b2`/`a2` terms are zero).
 ///
 /// Transposed direct form II:
@@ -37,6 +45,17 @@ impl Stage {
     #[inline]
     pub fn is_identity(&self) -> bool {
         *self == Self::IDENTITY
+    }
+
+    /// Run one sample through this section. The single implementation of the transposed direct
+    /// form II recurrence used by every filter in the core (band processors, gain-variable
+    /// dynamics filters and weighting filters).
+    #[inline(always)]
+    pub fn process(&self, state: &mut StageState, x: f64) -> f64 {
+        let y = self.b0 * x + state.s1;
+        state.s1 = self.b1 * x - self.a1 * y + state.s2;
+        state.s2 = self.b2 * x - self.a2 * y;
+        y
     }
 
     /// Complex response of the stage at `z⁻¹ = z1`.
@@ -113,10 +132,7 @@ impl Branch {
         h
     }
 
-    /// The same branch with every stage highpass-transformed in the analog prototype domain
-    /// (`s → 1/s`, i.e. numerator and denominator coefficients reversed before the bilinear
-    /// transform). Only valid for analog prototypes whose digital coefficients were produced by
-    /// [`bilinear_stage`] from `[num, den]`; `process.rs` never calls this, it is a design helper.
+    /// True when every stage satisfies the direct-form stability criterion (Jury test).
     pub fn is_stable(&self) -> bool {
         self.stages.iter().all(|s| s.is_strictly_stable())
     }

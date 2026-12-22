@@ -21,7 +21,7 @@ pub use dynamics::{
     depth_from_reduction, effective_tilt_db_oct, effective_value_db, BallisticsShape, DetectorMode, DynamicsMode, DynamicsParams,
     DynamicsUnit, SidechainMatrix, Weighting,
 };
-pub use design::{bilinear_stage, AnalogStage, BandDesign, Branch, Stage};
+pub use design::{bilinear_stage, AnalogStage, BandDesign, Branch, Stage, StageState};
 pub use linear::{
     depth_delta_mix, design_zero_phase_fir, fft, gain_control_unit, gain_delta_mix, zero_phase_response, zero_phase_response_db,
     DelayLine, FirConvolver, StereoConvolver, HOP,

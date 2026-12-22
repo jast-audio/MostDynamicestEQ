@@ -14,7 +14,7 @@
 use core::f64::consts::PI;
 
 use crate::complex::C;
-use crate::design::{bilinear_stage, AnalogStage, Stage};
+use crate::design::{bilinear_stage, AnalogStage, Stage, StageState};
 use crate::params::TILT_MAX_DB_OCT;
 
 /// Levels are floored at this value so the gain computer never sees −∞.
@@ -317,15 +317,7 @@ pub enum Weighting {
 pub struct WeightingFilter {
     stages: Vec<Stage>,
     gain: f64,
-    state: Vec<(f64, f64)>,
-}
-
-#[inline]
-fn run_stage(st: &Stage, s: &mut (f64, f64), x: f64) -> f64 {
-    let y = st.b0 * x + s.0;
-    s.0 = st.b1 * x - st.a1 * y + s.1;
-    s.1 = st.b2 * x - st.a2 * y;
-    y
+    state: Vec<StageState>,
 }
 
 fn cascade_response_db(stages: &[Stage], freq: f64, fs: f64) -> f64 {
@@ -350,14 +342,12 @@ impl WeightingFilter {
         };
         // Normalize to 0 dB at 1 kHz so thresholds mean the same thing for every weighting.
         let gain = if stages.is_empty() { 1.0 } else { 10f64.powf(-cascade_response_db(&stages, 1000.0, fs) / 20.0) };
-        let state = vec![(0.0, 0.0); stages.len()];
+        let state = vec![StageState::default(); stages.len()];
         Self { stages, gain, state }
     }
 
     pub fn reset(&mut self) {
-        for s in &mut self.state {
-            *s = (0.0, 0.0);
-        }
+        self.state.fill(StageState::default());
     }
 
     /// The weighting's magnitude in dB at `freq` (including the 1 kHz normalization).
@@ -369,7 +359,7 @@ impl WeightingFilter {
     pub fn process(&mut self, x: f64) -> f64 {
         let mut v = x;
         for (st, s) in self.stages.iter().zip(self.state.iter_mut()) {
-            v = run_stage(st, s, v);
+            v = st.process(s, v);
         }
         v * self.gain
     }

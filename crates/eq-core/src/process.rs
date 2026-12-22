@@ -1,13 +1,7 @@
 //! Real-time processing for a designed band (parallel branches of transposed direct form II
 //! sections). Allocation-free after construction.
 
-use crate::design::{BandDesign, Stage};
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct StageState {
-    s1: f64,
-    s2: f64,
-}
+use crate::design::{BandDesign, StageState};
 
 /// Stereo processor for one band. Processing channel `ch` only touches that channel's state, so
 /// independent L/R processing is just `process(0, l)` / `process(1, r)`.
@@ -82,7 +76,7 @@ impl BandProcessor {
         for (branch, states) in self.design.branches.iter().zip(self.state.iter_mut()) {
             let mut v = x;
             for (stage, st) in branch.stages.iter().zip(states.iter_mut()) {
-                v = process_stage(stage, &mut st[ch], v);
+                v = stage.process(&mut st[ch], v);
             }
             y += branch.gain * v;
         }
@@ -100,7 +94,7 @@ impl BandProcessor {
         for (bi, (branch, states)) in self.design.branches.iter().zip(self.state.iter_mut()).enumerate() {
             let mut v = x;
             for (stage, st) in branch.stages.iter().zip(states.iter_mut()) {
-                v = process_stage(stage, &mut st[ch], v);
+                v = stage.process(&mut st[ch], v);
             }
             if bi == 0 {
                 tap = v;
@@ -119,12 +113,4 @@ impl BandProcessor {
     pub fn latency_samples(&self) -> usize {
         0
     }
-}
-
-#[inline(always)]
-fn process_stage(st: &Stage, s: &mut StageState, x: f64) -> f64 {
-    let y = st.b0 * x + s.s1;
-    s.s1 = st.b1 * x - st.a1 * y + s.s2;
-    s.s2 = st.b2 * x - st.a2 * y;
-    y
 }

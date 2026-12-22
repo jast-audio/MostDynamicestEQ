@@ -25,7 +25,7 @@
 use core::f64::consts::{PI, SQRT_2};
 
 use crate::complex::C;
-use crate::design::{bilinear_stage, AnalogStage, BandDesign, Branch, Stage};
+use crate::design::{bilinear_cascade, bilinear_stage, AnalogStage, BandDesign, Branch, Stage, StageState};
 use crate::params::{order_for_slope, BandKind, BandParams, ORDER_MAX};
 
 /// Digital prewarping: the prototype frequency `|p| = 1` maps to `freq` at `sample_rate`.
@@ -59,61 +59,92 @@ fn section_q_scale(q_user: f64, biquad_count: usize) -> f64 {
 // LP / HP
 // ---------------------------------------------------------------------------------------------
 
-/// `LP_N` (`highpass = false`) or `HP_N` (`highpass = true`) at digital prewarping `gamma`.
-fn lp_hp_stages(order: usize, q_user: f64, gamma: f64, highpass: bool) -> Vec<Stage> {
+/// Low-pass / high-pass analog prototype sections (`highpass = false`: `1/P_N(s; Q)`,
+/// `true`: `s^N/P_N(s; Q)`): `order` poles with the resonance scaled so the composite gain at
+/// the cutoff equals `q_user` (1.0 at neutral Q).
+fn lp_hp_prototype(order: usize, q_user: f64, highpass: bool) -> Vec<AnalogStage> {
     let bw = butterworth_qs(order);
     let f = section_q_scale(q_user, bw.len());
-    let mut stages = Vec::with_capacity(bw.len() + 1);
+    let mut proto = Vec::with_capacity(bw.len() + 1);
     for qb in &bw {
         let q = qb * f;
-        let st = if highpass {
+        proto.push(if highpass {
             AnalogStage::new([0.0, 0.0, 1.0], [1.0, 1.0 / q, 1.0])
         } else {
             AnalogStage::new([1.0, 0.0, 0.0], [1.0, 1.0 / q, 1.0])
-        };
-        stages.push(bilinear_stage(st, gamma));
+        });
     }
     if order % 2 == 1 {
         // Real pole at −1 (not affected by the resonance scaling).
-        let st = if highpass {
+        proto.push(if highpass {
             AnalogStage::new([0.0, 1.0, 0.0], [1.0, 1.0, 0.0])
         } else {
             AnalogStage::new([1.0, 0.0, 0.0], [1.0, 1.0, 0.0])
-        };
-        stages.push(bilinear_stage(st, gamma));
+        });
     }
-    stages
+    proto
+}
+
+/// `LP_N` (`highpass = false`) or `HP_N` (`highpass = true`) at digital prewarping `gamma`.
+fn lp_hp_stages(order: usize, q_user: f64, gamma: f64, highpass: bool) -> Vec<Stage> {
+    bilinear_cascade(&lp_hp_prototype(order, q_user, highpass), gamma)
 }
 
 // ---------------------------------------------------------------------------------------------
 // Shelves
 // ---------------------------------------------------------------------------------------------
 
+/// One second-order section of the generalized shelf prototype at bandwidth ratio `r = G^(1/(2N))`
+/// and section quality `q`. Low shelf: `[1 + s/(r·q) + s²/r²] / [1 + r·s/q + r²·s²]`; high
+/// shelf: the reciprocal. The only place this coefficient pair is written.
+#[inline]
+fn shelf_section(q: f64, r: f64, high: bool) -> AnalogStage {
+    let low = AnalogStage::new(
+        [1.0, 1.0 / (r * q), 1.0 / (r * r)],
+        [1.0, r / q, r * r],
+    );
+    if high {
+        AnalogStage::new(low.den, low.num)
+    } else {
+        low
+    }
+}
+
+/// Odd-order real-pole section of the generalized shelf prototype (`[1 + s/r] / [1 + r·s]` for
+/// the low shelf, reciprocal for the high shelf).
+#[inline]
+fn shelf_first_order(r: f64, high: bool) -> AnalogStage {
+    let low = AnalogStage::new([1.0, 1.0 / r, 0.0], [1.0, r, 0.0]);
+    if high {
+        AnalogStage::new(low.den, low.num)
+    } else {
+        low
+    }
+}
+
+/// Generalized shelf analog prototype sections (`high = false` low shelf, `high = true` high
+/// shelf) in the `fc`-normalized prototype variable: `G · P_N(s/r)/P_N(s·r)` for the low shelf,
+/// `P_N(s·r)/P_N(s/r)` for the high shelf, `r = G^(1/(2N))`.
+fn shelf_prototype(order: usize, q_user: f64, g_lin: f64, high: bool) -> Vec<AnalogStage> {
+    let r = g_lin.powf(1.0 / (2.0 * order as f64));
+    let bw = butterworth_qs(order);
+    let f = section_q_scale(q_user, bw.len());
+    let mut proto = Vec::with_capacity(bw.len() + 1);
+    for qb in &bw {
+        proto.push(shelf_section(qb * f, r, high));
+    }
+    if order % 2 == 1 {
+        proto.push(shelf_first_order(r, high));
+    }
+    proto
+}
+
 /// Generalized shelf (`high = false` low shelf, `high = true` high shelf) in the `fc`-normalized
 /// prototype variable at prewarping `gamma`. Returns `(stages, gain)`.
 ///
 /// Low shelf: `G · P_N(s/r)/P_N(s·r)`; high shelf: `P_N(s·r)/P_N(s/r)`; `r = G^(1/(2N))`.
 fn shelf_stages(order: usize, q_user: f64, g_lin: f64, gamma: f64, high: bool) -> (Vec<Stage>, f64) {
-    let r = g_lin.powf(1.0 / (2.0 * order as f64));
-    let bw = butterworth_qs(order);
-    let f = section_q_scale(q_user, bw.len());
-    let mut stages = Vec::with_capacity(bw.len() + 1);
-
-    for qb in &bw {
-        let q = qb * f;
-        let low = AnalogStage::new(
-            [1.0, 1.0 / (r * q), 1.0 / (r * r)],
-            [1.0, r / q, r * r],
-        );
-        let st = if high { AnalogStage::new(low.den, low.num) } else { low };
-        stages.push(bilinear_stage(st, gamma));
-    }
-    if order % 2 == 1 {
-        let low = AnalogStage::new([1.0, 1.0 / r, 0.0], [1.0, r, 0.0]);
-        let st = if high { AnalogStage::new(low.den, low.num) } else { low };
-        stages.push(bilinear_stage(st, gamma));
-    }
-
+    let stages = bilinear_cascade(&shelf_prototype(order, q_user, g_lin, high), gamma);
     let gain = if high { 1.0 } else { g_lin };
     (stages, gain)
 }
@@ -274,15 +305,22 @@ fn tilt_sections(gain_db: f64) -> (usize, f64) {
     (n, a)
 }
 
+/// First-order tilt analog prototype `T(p) = (1 + a·p) / (a + p)` with the section count and
+/// per-section gain `a` from [`tilt_sections`]. The only place the tilt coefficient pair is
+/// written (linear-phase/dynamic paths share it through [`GainBandFilter`]).
+fn tilt_prototype(tilt_gain_db: f64) -> (usize, AnalogStage) {
+    let (n, a) = tilt_sections(tilt_gain_db);
+    (n, AnalogStage::new([1.0, a, 0.0], [a, 1.0, 0.0]))
+}
+
 /// Tilt: first-order tilt sections `T(p) = (1 + a·p) / (a + p)` at the pivot.
 ///
 /// `T` passes through exactly 0 dB at the pivot, has low-frequency gain `1/a` and high-frequency
 /// gain `a`. `n = ceil(|gain_db| / 6)` identical sections are cascaded with `a = 10^(gain_db/(20n))`,
 /// so the cascaded asymptotes are exactly `±gain_db` dB.
 fn design_tilt(pivot: f64, tilt_gain_db: f64, sample_rate: f64) -> BandDesign {
-    let (n, a) = tilt_sections(tilt_gain_db);
-    let gamma = warp(pivot, sample_rate);
-    let stage = bilinear_stage(AnalogStage::new([1.0, a, 0.0], [a, 1.0, 0.0]), gamma);
+    let (n, proto) = tilt_prototype(tilt_gain_db);
+    let stage = bilinear_stage(proto, warp(pivot, sample_rate));
     BandDesign {
         branches: vec![Branch::new(1.0, vec![stage; n])],
     }
@@ -397,21 +435,6 @@ pub fn butterworth_db(order: usize, omega: f64) -> f64 {
 
 const MAX_BIQUADS: usize = MAX_BELL_ORDER;
 
-#[inline]
-fn tdf2(st: &Stage, s: &mut (f64, f64), x: f64) -> f64 {
-    let y = st.b0 * x + s.0;
-    s.0 = st.b1 * x - st.a1 * y + s.1;
-    s.1 = st.b2 * x - st.a2 * y;
-    y
-}
-
-#[inline]
-fn tdf1(st: &Stage, s: &mut (f64, f64), x: f64) -> f64 {
-    let y = st.b0 * x + s.0;
-    s.0 = st.b1 * x - st.a1 * y;
-    y
-}
-
 /// Real-time filter for the gain-like band types (bell, low/high shelf, tilt) whose gain control
 /// may change every sample (dynamics). The filter coefficients are recomputed from the control
 /// value on each call (a few dozen flops; no allocation, fixed state arrays).
@@ -431,9 +454,9 @@ pub struct GainBandFilter {
     odd: bool,
     /// Scaled Butterworth section Qs for shelves.
     qs: [f64; MAX_BIQUADS],
-    bi: [(f64, f64); MAX_BIQUADS],
-    one: (f64, f64),
-    tilt: [(f64, f64); 2],
+    bi: [StageState; MAX_BIQUADS],
+    one: StageState,
+    tilt: [StageState; 2],
     /// Cached stage for the last Tilt control value; avoids recomputing coefficients when
     /// the control is constant (e.g. dynamics enabled but below threshold).
     cache: Option<(f64, Stage)>,
@@ -465,9 +488,9 @@ impl GainBandFilter {
             sections: sections.min(MAX_BIQUADS),
             odd: order % 2 == 1 && matches!(p.kind, BandKind::LowShelf | BandKind::HighShelf),
             qs,
-            bi: [(0.0, 0.0); MAX_BIQUADS],
-            one: (0.0, 0.0),
-            tilt: [(0.0, 0.0); 2],
+            bi: [StageState::default(); MAX_BIQUADS],
+            one: StageState::default(),
+            tilt: [StageState::default(); 2],
             cache: None,
             bell_cache: None,
             bell_stages: [Stage::IDENTITY; MAX_BIQUADS],
@@ -495,9 +518,9 @@ impl GainBandFilter {
     }
 
     pub fn reset(&mut self) {
-        self.bi = [(0.0, 0.0); MAX_BIQUADS];
-        self.one = (0.0, 0.0);
-        self.tilt = [(0.0, 0.0); 2];
+        self.bi = [StageState::default(); MAX_BIQUADS];
+        self.one = StageState::default();
+        self.tilt = [StageState::default(); 2];
     }
 
     /// Process one sample with the current control value (gain in dB, or tilt in dB/oct).
@@ -513,8 +536,7 @@ impl GainBandFilter {
                 }
                 let mut v = x;
                 for k in 0..self.bell_count {
-                    let st = self.bell_stages[k];
-                    v = tdf2(&st, &mut self.bi[k], v);
+                    v = self.bell_stages[k].process(&mut self.bi[k], v);
                 }
                 v
             }
@@ -525,15 +547,12 @@ impl GainBandFilter {
                 let r = g.powf(1.0 / (2.0 * order));
                 let mut v = x;
                 for k in 0..self.sections {
-                    let q = self.qs[k];
-                    let low = AnalogStage::new([1.0, 1.0 / (r * q), 1.0 / (r * r)], [1.0, r / q, r * r]);
-                    let st = bilinear_stage(if high { AnalogStage::new(low.den, low.num) } else { low }, gamma);
-                    v = tdf2(&st, &mut self.bi[k], v);
+                    let st = bilinear_stage(shelf_section(self.qs[k], r, high), gamma);
+                    v = st.process(&mut self.bi[k], v);
                 }
                 if self.odd {
-                    let low = AnalogStage::new([1.0, 1.0 / r, 0.0], [1.0, r, 0.0]);
-                    let st = bilinear_stage(if high { AnalogStage::new(low.den, low.num) } else { low }, gamma);
-                    v = tdf1(&st, &mut self.one, v);
+                    let st = bilinear_stage(shelf_first_order(r, high), gamma);
+                    v = st.process(&mut self.one, v);
                 }
                 if high {
                     v
@@ -543,16 +562,14 @@ impl GainBandFilter {
             }
             BandKind::Tilt => {
                 if self.cache.map(|(v, _)| v) != Some(value) {
-                    let (n, a) = tilt_sections(value);
-                    let st = bilinear_stage(AnalogStage::new([1.0, a, 0.0], [a, 1.0, 0.0]), gamma);
-                    let _ = n;
-                    self.cache = Some((value, st));
+                    let (_, proto) = tilt_prototype(value);
+                    self.cache = Some((value, bilinear_stage(proto, gamma)));
                 }
                 let st = self.cache.unwrap().1;
                 let (n, _) = tilt_sections(value);
                 let mut v = x;
-                for k in 0..n {
-                    v = tdf1(&st, &mut self.tilt[k], v);
+                for state in &mut self.tilt[..n] {
+                    v = st.process(state, v);
                 }
                 v
             }

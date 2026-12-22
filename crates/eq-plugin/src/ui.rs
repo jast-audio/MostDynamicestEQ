@@ -327,22 +327,64 @@ fn headphones_button(ui: &mut egui::Ui, selected: bool) -> egui::Response {
     response
 }
 
+/// Plain min/max bounds of a parameter range (reversed ranges become an ordinary min..=max).
+fn range_bounds(range: FloatRange) -> (f32, f32) {
+    match range {
+        FloatRange::Linear { min, max }
+        | FloatRange::Skewed { min, max, .. }
+        | FloatRange::SymmetricalSkewed { min, max, .. } => (min, max),
+        FloatRange::Reversed(inner) => {
+            let (min, max) = range_bounds(*inner);
+            (max, min)
+        }
+    }
+}
+
+/// Whether a parameter's range is skewed (slider drags logarithmically, as before).
+fn range_is_logarithmic(range: FloatRange) -> bool {
+    match range {
+        FloatRange::Linear { .. } => false,
+        FloatRange::Skewed { .. } | FloatRange::SymmetricalSkewed { .. } => true,
+        FloatRange::Reversed(inner) => range_is_logarithmic(*inner),
+    }
+}
+
 /// One "label + slider" row bound to a float parameter; writes the parameter when changed.
 /// Double-clicking the slider resets it to the parameter's default value; `tip` is an optional
 /// hover explanation (empty = none).
-#[allow(clippy::too_many_arguments)]
+///
+/// The slider bounds and logarithmic dragging are derived from the parameter's own range
+/// (`FloatParam::range`), so the editor can never drift from what the host parameter accepts.
 fn slider_row(
     ui: &mut egui::Ui,
     label: &str,
-    value: f32,
-    range: std::ops::RangeInclusive<f32>,
-    logarithmic: bool,
     suffix: &str,
     precision: Precision,
     tip: &str,
     setter: &ParamSetter,
     param: &FloatParam,
 ) {
+    let (min, max) = range_bounds(param.range());
+    slider_row_with_range(ui, label, suffix, precision, tip, setter, param, min, max);
+}
+
+/// `slider_row` with an explicit, narrower display range (tilt shares the ±36 dB gain parameter
+/// but only ±`TILT_MAX_DB_OCT` is meaningful for it).
+#[allow(clippy::too_many_arguments)]
+fn slider_row_with_range(
+    ui: &mut egui::Ui,
+    label: &str,
+    suffix: &str,
+    precision: Precision,
+    tip: &str,
+    setter: &ParamSetter,
+    param: &FloatParam,
+    min: f32,
+    max: f32,
+) {
+    let range = min..=max;
+    let logarithmic = range_is_logarithmic(param.range());
+    let value = param.value();
     // Three fixed columns: label | expanding slider rail | right-aligned value field. The rail
     // width is derived from the available row width minus the two fixed columns, so the row
     // always fits exactly (no panel-widening feedback loop) and values line up on the right.
@@ -352,7 +394,7 @@ fn slider_row(
     ui.horizontal(|ui| {
         label_cell(ui, label);
         ui.spacing_mut().slider_width = rail;
-        let mut v = value.clamp(*range.start(), *range.end());
+        let mut v = value.clamp(min, max);
         // `smart_aim(false)`: no snapping to coarse "nice" steps; the value follows the pointer
         // at pixel resolution (float precision).
         let mut r = ui.add(
@@ -391,7 +433,7 @@ fn slider_row(
                 .max_rect(value_rect)
                 .layout(egui::Layout::right_to_left(egui::Align::Center)),
             |ui| {
-                let span = (*range.end() - *range.start()).abs().max(1e-6);
+                let span = (max - min).abs().max(1e-6);
                 let speed = (span / 300.0).max(0.001);
                 let mut dv = v;
                 let dr = ui.add(
@@ -655,43 +697,44 @@ fn apply_core(setter: &ParamSetter, b: &BandParamSet, core: &CoreBandParams) {
     set_i32(setter, &b.order, (p.slope_db_oct / 6.0).round() as i32);
 }
 
+/// Write every host parameter in one field list (grouped by setter kind) from `$d` into `$b`.
+/// Keeping the list in one macro invocation means `reset_band` cannot silently skip a parameter
+/// added to `BandParamSet`; the "every host parameter must be written" test guards the count.
+macro_rules! reset_host_params {
+    ($setter:expr, $b:expr, $d:expr;
+        bool [$($b_field:ident),* $(,)?];
+        f32 [$($f_field:ident),* $(,)?];
+        i32 [$($i_field:ident),* $(,)?];
+        enum [$($e_field:ident),* $(,)?]
+    ) => {{
+        $( set_bool($setter, &$b.$b_field, $d.$b_field.value()); )*
+        $( set_f32($setter, &$b.$f_field, $d.$f_field.value()); )*
+        $( set_i32($setter, &$b.$i_field, $d.$i_field.value()); )*
+        $( set_enum($setter, &$b.$e_field, $d.$e_field.value()); )*
+    }};
+}
+
 /// Reset every parameter of band `index` to its slot default (including turning it off), so a
 /// later band created in this slot never inherits stale filter/dynamics/saturation settings.
 fn reset_band(setter: &ParamSetter, b: &BandParamSet, index: usize) {
     let d = BandParamSet::new(index);
-    set_bool(setter, &b.enabled, d.enabled.value());
-    set_enum(setter, &b.kind, d.kind.value());
-    set_f32(setter, &b.freq, d.freq.value());
-    set_f32(setter, &b.gain, d.gain.value());
-    set_f32(setter, &b.q, d.q.value());
-    set_i32(setter, &b.order, d.order.value());
+    reset_host_params!(
+        setter, b, d;
+        bool [enabled, dyn_on];
+        f32 [
+            freq, gain, q,
+            dyn_rms_ms, dyn_threshold, dyn_ratio, dyn_knee, dyn_attack, dyn_release, dyn_range,
+            dyn_src_own, dyn_src_full, dyn_offset,
+            sat_pre_drive, sat_pre_mix, sat_pre_trim, sat_post_drive, sat_post_mix, sat_post_trim,
+        ];
+        i32 [order];
+        enum [kind, dyn_mode, dyn_detector, dyn_weighting, dyn_shape]
+    );
+    // Persisted (non-parameter) mode settings live outside the host parameter list.
     b.set_phase(d.phase());
     b.set_kernel(d.kernel());
-
-    set_bool(setter, &b.dyn_on, d.dyn_on.value());
-    set_enum(setter, &b.dyn_mode, d.dyn_mode.value());
-    set_enum(setter, &b.dyn_detector, d.dyn_detector.value());
-    set_f32(setter, &b.dyn_rms_ms, d.dyn_rms_ms.value());
-    set_enum(setter, &b.dyn_weighting, d.dyn_weighting.value());
-    set_f32(setter, &b.dyn_threshold, d.dyn_threshold.value());
-    set_f32(setter, &b.dyn_ratio, d.dyn_ratio.value());
-    set_f32(setter, &b.dyn_knee, d.dyn_knee.value());
-    set_f32(setter, &b.dyn_attack, d.dyn_attack.value());
-    set_f32(setter, &b.dyn_release, d.dyn_release.value());
-    set_enum(setter, &b.dyn_shape, d.dyn_shape.value());
-    set_f32(setter, &b.dyn_range, d.dyn_range.value());
-    set_f32(setter, &b.dyn_src_own, d.dyn_src_own.value());
-    set_f32(setter, &b.dyn_src_full, d.dyn_src_full.value());
-    set_f32(setter, &b.dyn_offset, d.dyn_offset.value());
-
     b.set_sat_pre_type(d.sat_pre_type());
-    set_f32(setter, &b.sat_pre_drive, d.sat_pre_drive.value());
-    set_f32(setter, &b.sat_pre_mix, d.sat_pre_mix.value());
-    set_f32(setter, &b.sat_pre_trim, d.sat_pre_trim.value());
     b.set_sat_post_type(d.sat_post_type());
-    set_f32(setter, &b.sat_post_drive, d.sat_post_drive.value());
-    set_f32(setter, &b.sat_post_mix, d.sat_post_mix.value());
-    set_f32(setter, &b.sat_post_trim, d.sat_post_trim.value());
     b.set_sat_os(d.sat_os());
     b.set_used(false);
 }
@@ -1040,9 +1083,6 @@ impl EqUi {
         slider_row(
             ui,
             "Drive",
-            drive_p.value(),
-            -24.0..=36.0,
-            false,
             " dB",
             Precision::General,
             "Input drive into the nonlinearity, in dB.",
@@ -1052,9 +1092,6 @@ impl EqUi {
         slider_row(
             ui,
             "Mix",
-            mix_p.value(),
-            0.0..=1.0,
-            false,
             "",
             Precision::General,
             "Blend between clean (0) and saturated (1).",
@@ -1064,9 +1101,6 @@ impl EqUi {
         slider_row(
             ui,
             "Trim",
-            trim_p.value(),
-            -24.0..=24.0,
-            false,
             " dB",
             Precision::General,
             "Output trim of the saturation branch, in dB.",
@@ -1135,9 +1169,6 @@ impl EqUi {
         slider_row(
             ui,
             "Frequency",
-            b.freq.value(),
-            F_MIN as f32..=F_MAX as f32,
-            true,
             " Hz",
             Precision::General,
             "Centre frequency (bell / tilt pivot) or cutoff frequency.",
@@ -1147,25 +1178,21 @@ impl EqUi {
 
         // --- Gain / Tilt (hidden entirely for LP/HP) ----------------------------------------
         if core_kind.uses_tilt() {
-            slider_row(
+            slider_row_with_range(
                 ui,
                 "Tilt",
-                b.gain.value(),
-                -(TILT_MAX_DB_OCT as f32)..=(TILT_MAX_DB_OCT as f32),
-                false,
                 " dB",
                 Precision::General,
                 "Tilt gain in dB: asymptotes ±gain around the pivot.",
                 setter,
                 &b.gain,
+                -(TILT_MAX_DB_OCT as f32),
+                TILT_MAX_DB_OCT as f32,
             );
         } else if core_kind.uses_gain() {
             slider_row(
                 ui,
                 "Gain",
-                b.gain.value(),
-                -(GAIN_MAX_DB as f32)..=(GAIN_MAX_DB as f32),
-                false,
                 " dB",
                 Precision::General,
                 "Static gain in dB (positive boosts, negative cuts).",
@@ -1179,9 +1206,6 @@ impl EqUi {
             slider_row(
                 ui,
                 "Q",
-                b.q.value(),
-                Q_MIN as f32..=Q_MAX as f32,
-                true,
                 "",
                 Precision::Q,
                 "Q / resonance. 0.707 is neutral for LP/HP and shelves; sets the bell's half-gain width.",
@@ -1306,9 +1330,6 @@ impl EqUi {
             slider_row(
                 ui,
                 "RMS size",
-                b.dyn_rms_ms.value(),
-                1.0..=100.0,
-                true,
                 " ms",
                 Precision::General,
                 "Averaging window of the RMS detector.",
@@ -1327,9 +1348,6 @@ impl EqUi {
         slider_row(
             ui,
             "Threshold",
-            b.dyn_threshold.value(),
-            -80.0..=0.0,
-            false,
             " dB",
             Precision::General,
             "Sidechain level (dB) where dynamics start.",
@@ -1339,9 +1357,6 @@ impl EqUi {
         slider_row(
             ui,
             "Ratio",
-            b.dyn_ratio.value(),
-            1.0..=20.0,
-            true,
             ":1",
             Precision::General,
             "Gain-change ratio.",
@@ -1351,9 +1366,6 @@ impl EqUi {
         slider_row(
             ui,
             "Knee",
-            b.dyn_knee.value(),
-            0.0..=24.0,
-            false,
             " dB",
             Precision::General,
             "Soft-knee width in dB.",
@@ -1363,9 +1375,6 @@ impl EqUi {
         slider_row(
             ui,
             "Max range",
-            b.dyn_range.value(),
-            0.0..=36.0,
-            false,
             " dB",
             Precision::General,
             "Maximum gain reduction (or depth) in dB.",
@@ -1377,9 +1386,6 @@ impl EqUi {
         slider_row(
             ui,
             "Attack",
-            b.dyn_attack.value(),
-            0.05..=500.0,
-            true,
             " ms",
             Precision::General,
             "Attack time (10–90 %) in ms.",
@@ -1389,9 +1395,6 @@ impl EqUi {
         slider_row(
             ui,
             "Release",
-            b.dyn_release.value(),
-            1.0..=5000.0,
-            true,
             " ms",
             Precision::General,
             "Release time (10–90 %) in ms.",
@@ -1460,9 +1463,6 @@ impl EqUi {
             slider_row(
                 ui,
                 "Own band ×",
-                own,
-                -2.0..=2.0,
-                false,
                 "",
                 Precision::General,
                 "dB-level weight of the band's own signal in the sidechain sum.",
@@ -1472,9 +1472,6 @@ impl EqUi {
             slider_row(
                 ui,
                 "Fullband in ×",
-                full,
-                -2.0..=2.0,
-                false,
                 "",
                 Precision::General,
                 "dB-level weight of the fullband input in the sidechain sum.",
@@ -1486,9 +1483,6 @@ impl EqUi {
         slider_row(
             ui,
             "Offset",
-            b.dyn_offset.value(),
-            -60.0..=60.0,
-            false,
             " dB",
             Precision::General,
             "Offset added to the sidechain level sum, in dB.",

@@ -170,6 +170,27 @@ fn band_kind_round_trips() {
 }
 
 #[test]
+fn persisted_enum_discriminants_match_all_indices_and_round_trip() {
+    use eq_plugin::{OversampleParam, SaturationKindParam};
+
+    macro_rules! check {
+        ($ty:ty, $default:expr) => {
+            for (i, &v) in <$ty>::ALL.iter().enumerate() {
+                assert_eq!(v as u32, i as u32, "{}: discriminant must equal ALL index", stringify!($ty));
+                assert_eq!(<$ty>::from_u32(i as u32), v, "{}: from_u32 round trip", stringify!($ty));
+            }
+            // Out-of-range persisted values fall back to the documented default.
+            assert_eq!(<$ty>::from_u32(u32::MAX), $default, "{}: fallback", stringify!($ty));
+        };
+    }
+
+    check!(PhaseModeParam, PhaseModeParam::Minimum);
+    check!(KernelPresetParam, KernelPresetParam::Balanced);
+    check!(SaturationKindParam, SaturationKindParam::Off);
+    check!(OversampleParam, OversampleParam::X2);
+}
+
+#[test]
 fn compact_button_labels_are_short_unique_and_keep_the_full_tooltip() {
     use eq_plugin::{OversampleParam, SaturationKindParam, ShapeParam};
 

@@ -1,0 +1,676 @@
+//! Per-band dynamics primitives: gain computer, ballistics, detectors, detector weightings and
+//! the sidechain matrix.
+//!
+//! One [`DynamicsUnit`] is one "mode instance" (e.g. downward compression). A band's dynamics
+//! section is a list of such units; their signed reductions `R` (dB) are summed before being
+//! mapped to the band's control value:
+//!
+//! * gain-like bands (bell, shelves, tilt): `value_eff = value_static − R`
+//! * cut-only bands (LP/HP now, notch later): `depth = 1 − 10^(−R/20)` with `R` clamped to ≥ 0.
+//!
+//! Sign convention: `R > 0` reduces level (cut), `R < 0` boosts. Upward modes produce negative
+//! reductions and are therefore only allowed on gain-like bands.
+
+use core::f64::consts::PI;
+
+use crate::complex::C;
+use crate::design::{bilinear_stage, AnalogStage, Stage};
+use crate::params::TILT_MAX_DB_OCT;
+
+/// Levels are floored at this value so the gain computer never sees −∞.
+pub const LEVEL_FLOOR_DB: f64 = -160.0;
+
+// ---------------------------------------------------------------------------------------------
+// Modes and gain computer
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DynamicsMode {
+    /// Above threshold: reduce level.
+    DownwardCompression,
+    /// Below threshold: boost level (negative reduction).
+    UpwardCompression,
+    /// Below threshold: reduce level further.
+    DownwardExpansion,
+    /// Above threshold: boost level further (negative reduction).
+    UpwardExpansion,
+}
+
+impl DynamicsMode {
+    pub const ALL: [DynamicsMode; 4] = [
+        DynamicsMode::DownwardCompression,
+        DynamicsMode::UpwardCompression,
+        DynamicsMode::DownwardExpansion,
+        DynamicsMode::UpwardExpansion,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DynamicsMode::DownwardCompression => "Downward compression",
+            DynamicsMode::UpwardCompression => "Upward compression",
+            DynamicsMode::DownwardExpansion => "Downward expansion",
+            DynamicsMode::UpwardExpansion => "Upward expansion",
+        }
+    }
+
+    /// True for modes that only ever reduce level (R ≥ 0). Only these can drive cut-only bands
+    /// (LP/HP, later notch), whose depth is clamped to [0, 1).
+    pub fn is_cut_only(self) -> bool {
+        matches!(self, DynamicsMode::DownwardCompression | DynamicsMode::DownwardExpansion)
+    }
+
+    /// True for modes that boost (produce negative reductions).
+    pub fn is_upward(self) -> bool {
+        matches!(self, DynamicsMode::UpwardCompression | DynamicsMode::UpwardExpansion)
+    }
+}
+
+/// Soft-knee positive part of `x`.
+#[inline]
+fn soft_knee(x: f64, knee: f64) -> f64 {
+    if knee <= 1e-9 {
+        x.max(0.0)
+    } else if x >= 0.5 * knee {
+        x
+    } else if x <= -0.5 * knee {
+        0.0
+    } else {
+        (x + 0.5 * knee).powi(2) / (2.0 * knee)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GainComputer {
+    pub mode: DynamicsMode,
+    /// Threshold in dB (level as returned by the detectors).
+    pub threshold_db: f64,
+    /// Ratio, ≥ 1. Compression uses `1 − 1/ratio`, expansion uses `ratio − 1`.
+    pub ratio: f64,
+    /// Soft-knee width in dB (0 = hard knee).
+    pub knee_db: f64,
+}
+
+impl GainComputer {
+    /// Signed reduction in dB for a detector level in dB: positive reduces, negative boosts.
+    pub fn compute(&self, level_db: f64) -> f64 {
+        let ratio = self.ratio.max(1.0);
+        let x = level_db - self.threshold_db;
+        match self.mode {
+            DynamicsMode::DownwardCompression => (1.0 - 1.0 / ratio) * soft_knee(x, self.knee_db),
+            DynamicsMode::UpwardExpansion => -(ratio - 1.0) * soft_knee(x, self.knee_db),
+            DynamicsMode::UpwardCompression => -(1.0 - 1.0 / ratio) * soft_knee(-x, self.knee_db),
+            DynamicsMode::DownwardExpansion => (ratio - 1.0) * soft_knee(-x, self.knee_db),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ballistics
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BallisticsShape {
+    /// Classic single-pole exponential attack/release.
+    Exponential,
+    /// Slow-start, two-stage envelope (opto-style): no overshoot, softer onset.
+    Opto,
+    /// Under-damped second-order tracker (VCA/FET-style): quick onset with a slight overshoot.
+    Vca,
+}
+
+impl BallisticsShape {
+    pub const ALL: [BallisticsShape; 3] = [BallisticsShape::Exponential, BallisticsShape::Opto, BallisticsShape::Vca];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BallisticsShape::Exponential => "Exponential",
+            BallisticsShape::Opto => "Opto",
+            BallisticsShape::Vca => "VCA/FET",
+        }
+    }
+}
+
+const LN9: f64 = 2.197_224_577_361_893;
+
+/// Gain-reduction smoothing. Attack applies while the target reduction is rising (more cut, or
+/// less boost); release applies while it falls (recovering from a cut, or boosting more).
+///
+/// Times are 10 %–90 % step-response times in milliseconds. `Exponential` uses one pole;
+/// `Opto` cascades two poles with 0.4/0.6 of the time each; `Vca` is an under-damped second-order
+/// tracker (ζ = 0.55) with its natural frequency chosen for a similar 10–90 % time.
+#[derive(Clone, Debug)]
+pub struct Ballistics {
+    sample_rate: f64,
+    attack_ms: f64,
+    release_ms: f64,
+    shape: BallisticsShape,
+    /// Output (dB).
+    y: f64,
+    /// Second stage of the Opto cascade.
+    aux: f64,
+    /// Velocity of the Vca tracker (dB/s).
+    vel: f64,
+    /// Vca mode memory: +1 attack, −1 release, 0 unset.
+    dir: i8,
+}
+
+impl Ballistics {
+    pub fn new(attack_ms: f64, release_ms: f64, shape: BallisticsShape, sample_rate: f64) -> Self {
+        let mut b = Self {
+            sample_rate: sample_rate.max(1.0),
+            attack_ms: attack_ms.max(0.01),
+            release_ms: release_ms.max(0.01),
+            shape,
+            y: 0.0,
+            aux: 0.0,
+            vel: 0.0,
+            dir: 0,
+        };
+        b.reset();
+        b
+    }
+
+    pub fn reset(&mut self) {
+        self.y = 0.0;
+        self.aux = 0.0;
+        self.vel = 0.0;
+        self.dir = 0;
+    }
+
+    pub fn set(&mut self, attack_ms: f64, release_ms: f64, shape: BallisticsShape) {
+        self.attack_ms = attack_ms.max(0.01);
+        self.release_ms = release_ms.max(0.01);
+        self.shape = shape;
+    }
+
+    /// Current smoothed reduction in dB.
+    pub fn value(&self) -> f64 {
+        self.y
+    }
+
+    /// Advance by one sample towards `target` and return the smoothed reduction.
+    #[inline]
+    pub fn process(&mut self, target: f64) -> f64 {
+        // "Attack" is the side that moves towards more processing: a larger cut (R > 0) or a
+        // larger boost (R < 0), i.e. increasing |R|. Release moves back towards 0 dB.
+        //
+        // The under-damped VCA tracker keeps its attack setting through the overshoot (while it is
+        // still moving away from zero in the direction of the overshoot) and switches to release
+        // only once it turns back. Without this hysteresis the velocity accumulated during a fast
+        // attack would carry into a slow release and the envelope would run away.
+        let attacking = match self.shape {
+            BallisticsShape::Vca => {
+                let want_attack = target.abs() > self.y.abs();
+                let keep_attacking = self.dir > 0 && self.vel * self.y.signum() > 0.0;
+                let now = want_attack || keep_attacking;
+                self.dir = if now { 1 } else { -1 };
+                now
+            }
+            _ => target.abs() > self.y.abs(),
+        };
+        let t = if attacking { self.attack_ms } else { self.release_ms } * 1e-3;
+        let fs = self.sample_rate;
+        match self.shape {
+            BallisticsShape::Exponential => {
+                let c = 1.0 - (-LN9 / (t * fs)).exp();
+                self.y += (target - self.y) * c;
+            }
+            BallisticsShape::Opto => {
+                let ca = 1.0 - (-LN9 / (0.4 * t * fs)).exp();
+                let cb = 1.0 - (-LN9 / (0.6 * t * fs)).exp();
+                self.aux += (target - self.aux) * ca;
+                self.y += (self.aux - self.y) * cb;
+            }
+            BallisticsShape::Vca => {
+                // Semi-implicit Euler on y'' + 2ζω y' + ω²(y − target) = 0.
+                const ZETA: f64 = 0.55;
+                const OMEGA_FACTOR: f64 = 1.9;
+                let w = OMEGA_FACTOR / t;
+                let dt = 1.0 / fs;
+                self.vel += dt * w * (w * (target - self.y) - 2.0 * ZETA * self.vel);
+                self.y += dt * self.vel;
+            }
+        }
+        self.y
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Detectors
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DetectorMode {
+    /// Instantaneous peak (|x| in dB).
+    Peak,
+    /// Exponential RMS with the given time constant in milliseconds.
+    Rms { window_ms: f64 },
+}
+
+impl Default for DetectorMode {
+    fn default() -> Self {
+        DetectorMode::Rms { window_ms: 10.0 }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Detector {
+    pub mode: DetectorMode,
+    sample_rate: f64,
+    /// Mean-square state for RMS mode.
+    state: f64,
+}
+
+impl Detector {
+    pub fn new(mode: DetectorMode, sample_rate: f64) -> Self {
+        Self {
+            mode,
+            sample_rate: sample_rate.max(1.0),
+            state: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.state = 0.0;
+    }
+
+    /// Detected level in dB (0 dB = full-scale sine RMS / peak 1.0), floored at
+    /// [`LEVEL_FLOOR_DB`].
+    #[inline]
+    pub fn process(&mut self, x: f64) -> f64 {
+        let level = match self.mode {
+            DetectorMode::Peak => x.abs(),
+            DetectorMode::Rms { window_ms } => {
+                let tau = (window_ms.max(0.05)) * 1e-3;
+                let c = (-1.0 / (tau * self.sample_rate)).exp();
+                self.state = c * self.state + (1.0 - c) * x * x;
+                self.state.max(0.0).sqrt()
+            }
+        };
+        (20.0 * level.max(1e-30).log10()).max(LEVEL_FLOOR_DB)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Detector weightings
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Weighting {
+    None,
+    /// ITU-R BS.1770 K-weighting (high shelf + RLB high-pass).
+    K,
+    /// IEC 61672 A-weighting.
+    A,
+    /// IEC 61672 C-weighting.
+    C,
+}
+
+/// Filter implementing a [`Weighting`], normalized to 0 dB at 1 kHz.
+#[derive(Clone, Debug)]
+pub struct WeightingFilter {
+    stages: Vec<Stage>,
+    gain: f64,
+    state: Vec<(f64, f64)>,
+}
+
+#[inline]
+fn run_stage(st: &Stage, s: &mut (f64, f64), x: f64) -> f64 {
+    let y = st.b0 * x + s.0;
+    s.0 = st.b1 * x - st.a1 * y + s.1;
+    s.1 = st.b2 * x - st.a2 * y;
+    y
+}
+
+fn cascade_response_db(stages: &[Stage], freq: f64, fs: f64) -> f64 {
+    let w = 2.0 * PI * freq / fs;
+    let z1 = C::new(w.cos(), -w.sin());
+    let z2 = z1 * z1;
+    let mut h = C::ONE;
+    for st in stages {
+        h = h * st.response(z1, z2);
+    }
+    h.db()
+}
+
+impl WeightingFilter {
+    pub fn new(weighting: Weighting, sample_rate: f64) -> Self {
+        let fs = sample_rate.max(1.0);
+        let stages: Vec<Stage> = match weighting {
+            Weighting::None => Vec::new(),
+            Weighting::K => k_weighting_stages(fs),
+            Weighting::A => a_weighting_stages(fs),
+            Weighting::C => c_weighting_stages(fs),
+        };
+        // Normalize to 0 dB at 1 kHz so thresholds mean the same thing for every weighting.
+        let gain = if stages.is_empty() { 1.0 } else { 10f64.powf(-cascade_response_db(&stages, 1000.0, fs) / 20.0) };
+        let state = vec![(0.0, 0.0); stages.len()];
+        Self { stages, gain, state }
+    }
+
+    pub fn reset(&mut self) {
+        for s in &mut self.state {
+            *s = (0.0, 0.0);
+        }
+    }
+
+    /// The weighting's magnitude in dB at `freq` (including the 1 kHz normalization).
+    pub fn response_db(&self, freq: f64, sample_rate: f64) -> f64 {
+        20.0 * self.gain.log10() + cascade_response_db(&self.stages, freq, sample_rate.max(1.0))
+    }
+
+    #[inline]
+    pub fn process(&mut self, x: f64) -> f64 {
+        let mut v = x;
+        for (st, s) in self.stages.iter().zip(self.state.iter_mut()) {
+            v = run_stage(st, s, v);
+        }
+        v * self.gain
+    }
+}
+
+/// ITU-R BS.1770 K-weighting: high shelf (+4 dB) and RLB high-pass, standard coefficients.
+fn k_weighting_stages(fs: f64) -> Vec<Stage> {
+    // Stage 1: high shelf.
+    let f0 = 1681.974_450_955_533;
+    let g = 3.999_843_853_973_347;
+    let q = 0.707_175_236_955_419_6;
+    let k = (PI * f0 / fs).tan();
+    let vh = 10f64.powf(g / 20.0);
+    let vb = vh.powf(0.499_666_774_154_541_6);
+    let a0 = 1.0 + k / q + k * k;
+    let shelf = Stage {
+        b0: (vh + vb * k / q + k * k) / a0,
+        b1: 2.0 * (k * k - vh) / a0,
+        b2: (vh - vb * k / q + k * k) / a0,
+        a1: 2.0 * (k * k - 1.0) / a0,
+        a2: (1.0 - k / q + k * k) / a0,
+    };
+    // Stage 2: RLB high-pass.
+    let f0 = 38.135_470_876_024_44;
+    let q = 0.500_327_037_323_877_3;
+    let k = (PI * f0 / fs).tan();
+    let a0 = 1.0 + k / q + k * k;
+    let hp = Stage {
+        b0: 1.0 / a0,
+        b1: -2.0 / a0,
+        b2: 1.0 / a0,
+        a1: 2.0 * (k * k - 1.0) / a0,
+        a2: (1.0 - k / q + k * k) / a0,
+    };
+    vec![shelf, hp]
+}
+
+fn biquad_from_proto(num: [f64; 3], den: [f64; 3], fs: f64) -> Stage {
+    bilinear_stage(AnalogStage::new(num, den), 1.0 / (2.0 * fs))
+}
+
+/// IEC 61672 A-weighting: 4 zeros at DC, double poles at 20.6 Hz and 12.2 kHz, single poles at
+/// 107.7 and 737.9 Hz:
+/// `s⁴ / [(s+p1)² (s+p2)(s+p3) (s+p4)²]`.
+fn a_weighting_stages(fs: f64) -> Vec<Stage> {
+    let p = |f: f64| 2.0 * PI * f;
+    let (p1, p2, p3, p4) = (p(20.598_997), p(107.652_65), p(737.862_23), p(12194.217));
+    vec![
+        biquad_from_proto([0.0, 0.0, 1.0], [p1 * p1, 2.0 * p1, 1.0], fs),
+        biquad_from_proto([0.0, 0.0, 1.0], [p2 * p3, p2 + p3, 1.0], fs),
+        biquad_from_proto([1.0, 0.0, 0.0], [p4 * p4, 2.0 * p4, 1.0], fs),
+    ]
+}
+
+/// IEC 61672 C-weighting: 2 zeros at DC, double poles at 20.6 Hz and 12.2 kHz.
+fn c_weighting_stages(fs: f64) -> Vec<Stage> {
+    let p = |f: f64| 2.0 * PI * f;
+    let (p1, p4) = (p(20.598_997), p(12194.217));
+    vec![
+        biquad_from_proto([0.0, 0.0, 1.0], [p1 * p1, 2.0 * p1, 1.0], fs),
+        biquad_from_proto([1.0, 0.0, 0.0], [p4 * p4, 2.0 * p4, 1.0], fs),
+    ]
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sidechain matrix and dynamics unit
+// ---------------------------------------------------------------------------------------------
+
+/// Sidechain mixing matrix over `N` sources (own band, other bands, fullband, external, …).
+///
+/// * **Level path (primary):** every source is weighted, detected and combined in dB:
+///   `Σ level_weights[i] · level_i(dB) + level_offset_db`. Signed weights allow differences such
+///   as wideband RMS minus band peak.
+/// * **Audio path (secondary):** weighted source signals are summed as audio
+///   (`Σ audio_gains[i] · weighted_i`), then weighted and detected as one signal. Signed gains
+///   allow waveform cancellation (e.g. external minus band).
+///
+/// If both paths are configured, the detected level is the sum of the level-path dB value and
+/// the audio-path detected level. Every source has its own detector mode (e.g. wideband RMS
+/// minus band peak), so level-relative sidechains with mixed detectors work out of the box.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SidechainMatrix {
+    pub audio_gains: Vec<f64>,
+    pub audio_detector: DetectorMode,
+    pub level_weights: Vec<f64>,
+    /// Detector mode per source on the level path (same length as `level_weights`).
+    pub level_detectors: Vec<DetectorMode>,
+    pub level_offset_db: f64,
+}
+
+impl SidechainMatrix {
+    /// `n` sources with both paths silent.
+    pub fn empty(n: usize) -> Self {
+        Self {
+            audio_gains: vec![0.0; n],
+            audio_detector: DetectorMode::default(),
+            level_weights: vec![0.0; n],
+            level_detectors: vec![DetectorMode::default(); n],
+            level_offset_db: 0.0,
+        }
+    }
+
+    /// Only source 0 at 0 dB on the level path (the usual "detect the band itself").
+    pub fn own(n: usize) -> Self {
+        let mut m = Self::empty(n);
+        m.level_weights[0] = 1.0;
+        m
+    }
+
+    pub fn num_sources(&self) -> usize {
+        self.audio_gains.len().max(self.level_weights.len())
+    }
+
+    pub fn has_level_path(&self) -> bool {
+        self.level_weights.iter().any(|&w| w != 0.0)
+    }
+
+    pub fn has_audio_path(&self) -> bool {
+        self.audio_gains.iter().any(|&g| g != 0.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DynamicsParams {
+    pub mode: DynamicsMode,
+    pub weighting: Weighting,
+    pub threshold_db: f64,
+    /// Ratio ≥ 1.
+    pub ratio: f64,
+    pub knee_db: f64,
+    pub attack_ms: f64,
+    pub release_ms: f64,
+    pub shape: BallisticsShape,
+    /// Maximum magnitude of the reduction in dB.
+    pub max_range_db: f64,
+}
+
+impl Default for DynamicsParams {
+    fn default() -> Self {
+        Self {
+            mode: DynamicsMode::DownwardCompression,
+            weighting: Weighting::None,
+            threshold_db: -24.0,
+            ratio: 4.0,
+            knee_db: 6.0,
+            attack_ms: 10.0,
+            release_ms: 100.0,
+            shape: BallisticsShape::Exponential,
+            max_range_db: 12.0,
+        }
+    }
+}
+
+/// One configured dynamics mode instance.
+#[derive(Clone, Debug)]
+pub struct DynamicsUnit {
+    params: DynamicsParams,
+    sample_rate: f64,
+    level_weights: Vec<f64>,
+    audio_gains: Vec<f64>,
+    level_offset_db: f64,
+    level_filters: Vec<WeightingFilter>,
+    level_detectors: Vec<Detector>,
+    audio_filter: WeightingFilter,
+    audio_detector: Detector,
+    ballistics: Ballistics,
+    has_level: bool,
+    has_audio: bool,
+}
+
+impl DynamicsUnit {
+    pub fn new(params: DynamicsParams, matrix: &SidechainMatrix, sample_rate: f64) -> Self {
+        let fs = sample_rate.max(1.0);
+        let n = matrix.num_sources();
+        let level_weights: Vec<f64> = (0..n).map(|i| matrix.level_weights.get(i).copied().unwrap_or(0.0)).collect();
+        let audio_gains: Vec<f64> = (0..n).map(|i| matrix.audio_gains.get(i).copied().unwrap_or(0.0)).collect();
+        let has_level = level_weights.iter().any(|&w| w != 0.0);
+        let has_audio = audio_gains.iter().any(|&g| g != 0.0);
+        let level_detectors: Vec<Detector> = (0..n)
+            .map(|i| Detector::new(matrix.level_detectors.get(i).copied().unwrap_or_default(), fs))
+            .collect();
+        Self {
+            params,
+            sample_rate: fs,
+            level_weights,
+            audio_gains,
+            level_offset_db: matrix.level_offset_db,
+            level_filters: (0..n).map(|_| WeightingFilter::new(params.weighting, fs)).collect(),
+            level_detectors,
+            audio_filter: WeightingFilter::new(params.weighting, fs),
+            audio_detector: Detector::new(matrix.audio_detector, fs),
+            ballistics: Ballistics::new(params.attack_ms, params.release_ms, params.shape, fs),
+            has_level,
+            has_audio,
+        }
+    }
+
+    pub fn num_sources(&self) -> usize {
+        self.level_weights.len()
+    }
+
+    pub fn params(&self) -> &DynamicsParams {
+        &self.params
+    }
+
+    pub fn reset(&mut self) {
+        for f in &mut self.level_filters {
+            f.reset();
+        }
+        for d in &mut self.level_detectors {
+            d.reset();
+        }
+        self.audio_filter.reset();
+        self.audio_detector.reset();
+        self.ballistics.reset();
+    }
+
+    /// Update the parameters. Changing the weighting rebuilds the filter bank; everything else is
+    /// applied in place. (The matrix, including per-source detector modes, is fixed at
+    /// construction: build a new unit when the sidechain topology changes.)
+    pub fn set_params(&mut self, params: DynamicsParams) {
+        let structure_changed = self.params.weighting != params.weighting;
+        self.params = params;
+        if structure_changed {
+            let fs = self.sample_rate;
+            for f in &mut self.level_filters {
+                *f = WeightingFilter::new(params.weighting, fs);
+            }
+            self.audio_filter = WeightingFilter::new(params.weighting, fs);
+        }
+        self.ballistics.set(params.attack_ms, params.release_ms, params.shape);
+    }
+
+    /// Current smoothed reduction `R` in dB (positive = cut, negative = boost). Used for the
+    /// live dynamics readout in the editor.
+    pub fn reduction_db(&self) -> f64 {
+        self.ballistics.value()
+    }
+
+    /// Gain computer in use (for tests / UI readouts).
+    pub fn gain_computer(&self) -> GainComputer {
+        GainComputer {
+            mode: self.params.mode,
+            threshold_db: self.params.threshold_db,
+            ratio: self.params.ratio,
+            knee_db: self.params.knee_db,
+        }
+    }
+
+    /// Feed one sample per sidechain source and get the signed reduction `R` in dB
+    /// (positive = reduce, negative = boost), clamped to ±`max_range_db`.
+    #[inline]
+    pub fn process(&mut self, sources: &[f64]) -> f64 {
+        let n = self.level_weights.len();
+        debug_assert!(sources.len() >= n);
+        let mut sc_db = 0.0;
+        let mut audio_sum = 0.0;
+        for i in 0..n {
+            let x = sources.get(i).copied().unwrap_or(0.0);
+            let w = self.level_filters[i].process(x);
+            audio_sum += self.audio_gains[i] * w;
+            if self.has_level {
+                let level = self.level_detectors[i].process(w);
+                sc_db += self.level_weights[i] * level;
+            }
+        }
+        if self.has_level {
+            sc_db += self.level_offset_db;
+        }
+        if self.has_audio {
+            sc_db += self.audio_detector.process(audio_sum);
+        }
+        let target = self.gain_computer().compute(sc_db);
+        let range = self.params.max_range_db.abs();
+        let target = target.clamp(-range, range);
+        self.ballistics.process(target)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mapping reductions to band controls
+// ---------------------------------------------------------------------------------------------
+
+/// Signed reduction after applying the max range: `R ∈ [−range, +range]`.
+#[inline]
+pub fn clamp_reduction(r_db: f64, max_range_db: f64) -> f64 {
+    let range = max_range_db.abs();
+    r_db.clamp(-range, range)
+}
+
+/// Effective control value for gain-like bands (bell, shelves, tilt): `value = static − R`,
+/// clamped to ±`limit`.
+#[inline]
+pub fn effective_value_db(static_db: f64, r_db: f64, limit_db: f64) -> f64 {
+    (static_db - r_db).clamp(-limit_db.abs(), limit_db.abs())
+}
+
+/// Depth factor for cut-only bands (LP/HP, later notch): `d = 1 − 10^(−R/20)` with `R` clamped
+/// to `[0, max_range]`. Never negative, so the response never rises above flat.
+#[inline]
+pub fn depth_from_reduction(r_db: f64, max_range_db: f64) -> f64 {
+    let r = r_db.clamp(0.0, max_range_db.abs());
+    1.0 - 10f64.powf(-r / 20.0)
+}
+
+/// Effective tilt slope (dB/oct) after dynamics: `S = static − R`, clamped to the tilt range.
+#[inline]
+pub fn effective_tilt_db_oct(static_db_oct: f64, r_db: f64) -> f64 {
+    effective_value_db(static_db_oct, r_db, TILT_MAX_DB_OCT)
+}

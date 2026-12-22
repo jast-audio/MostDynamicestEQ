@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = ["crates/eq-core", "crates/eq-plugin"]
+
+# Local patch: on Windows baseview's keyboard hook blindly removed every key message addressed
+# to the plugin window, so keys the editor ignores (e.g. Space for REAPER's play toggle) never
+# reached the host's own keyboard hooks. The patched copy only removes keys the handler captured
+# and leaves ignored ones in the queue. Drop this once baseview (or its successor used by
+# nice-plug-egui) ships that behaviour upstream.
+[patch.crates-io]
+baseview = { path = "vendor/baseview" }
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

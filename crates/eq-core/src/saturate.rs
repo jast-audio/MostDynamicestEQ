@@ -1,0 +1,559 @@
+//! Per-band saturation algorithms and linear-phase oversampling.
+//!
+//! Four nonlinearities (smooth clip, asymmetric tube-style with DC blocker, diode/fold, tape
+//! hysteresis) with drive, wet/dry mix, output trim and optional 2×/4×/8× linear-phase
+//! oversampling. Oversampling is a cascade of Kaiser-windowed half-band stages (the first stage
+//! is the sharp anti-image/anti-alias filter, the later stages have much wider transitions and
+//! use a short filter). The total latency is constant (`OS_LATENCY = 54` base-rate samples) for
+//! every oversampled factor (shorter cascades are padded with a base-rate delay), and dry/wet
+//! mixing is delayed by the same amount so the saturator itself stays phase-aligned.
+
+use core::f64::consts::PI;
+
+/// Base-rate latency in samples of an enabled oversampled saturator (2×/4×/8×).
+///
+/// Natural cascade latencies are 48 (2×), 52 (4×) and 54 (8×) base-rate samples; the shorter
+/// cascades are padded to this constant so switching the factor never moves the dry path.
+pub const OS_LATENCY: usize = 54;
+const MAX_FACTOR: usize = 8;
+const MAX_STAGES: usize = 3;
+const MAX_PAD: usize = 6;
+
+/// First half-band stage (between base rate and 2×): 97 taps, Kaiser β = 7. At 44.1 kHz this
+/// gives about −0.002 dB droop at 20 kHz and better than 70 dB image/alias rejection.
+const HB_LONG_LEN: usize = 97;
+const HB_LONG_D: usize = (HB_LONG_LEN - 1) / 2;
+const HB_LONG_BETA: f64 = 7.0;
+/// Later half-band stages (2×→4× and 4×→8×): 17 taps, Kaiser β = 6. Their transition bands are
+/// much wider (about 0.25 cycles/sample), so the short filter is enough (−0.004 dB droop, >60 dB).
+const HB_SHORT_LEN: usize = 17;
+const HB_SHORT_D: usize = (HB_SHORT_LEN - 1) / 2;
+const HB_SHORT_BETA: f64 = 6.0;
+
+const UP_RING: usize = HB_LONG_D;
+const DOWN_RING: usize = 2 * HB_LONG_D;
+
+/// Half-band delay `D` of each stage (stage 0 = base↔2×, stage 1 = 2×↔4×, stage 2 = 4×↔8×).
+/// `D` is even for every stage and divisible by 4 for the last stage, so the total base-rate
+/// latency of every cascade is an integer.
+const STAGE_D: [usize; MAX_STAGES] = [HB_LONG_D, HB_SHORT_D, HB_SHORT_D];
+
+fn stages_for(factor: usize) -> usize {
+    match factor {
+        2 => 1,
+        4 => 2,
+        8 => 3,
+        _ => 0,
+    }
+}
+
+/// Natural base-rate latency of the cascade for `factor` (before padding to `OS_LATENCY`).
+fn natural_latency(factor: usize) -> usize {
+    let stages = stages_for(factor);
+    let mut latency = 0.0;
+    for (j, &d) in STAGE_D.iter().take(stages).enumerate() {
+        latency += d as f64 / (1u32 << j) as f64;
+    }
+    latency.round() as usize
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OversampleFactor {
+    X1,
+    X2,
+    X4,
+    X8,
+}
+
+impl OversampleFactor {
+    pub const ALL: [OversampleFactor; 4] = [
+        OversampleFactor::X1,
+        OversampleFactor::X2,
+        OversampleFactor::X4,
+        OversampleFactor::X8,
+    ];
+
+    pub fn factor(self) -> usize {
+        match self {
+            OversampleFactor::X1 => 1,
+            OversampleFactor::X2 => 2,
+            OversampleFactor::X4 => 4,
+            OversampleFactor::X8 => 8,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            OversampleFactor::X1 => "Off (1×)",
+            OversampleFactor::X2 => "2×",
+            OversampleFactor::X4 => "4×",
+            OversampleFactor::X8 => "8×",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaturationKind {
+    Off,
+    SoftClip,
+    Tube,
+    DiodeFold,
+    Tape,
+}
+
+impl SaturationKind {
+    pub const ALL: [SaturationKind; 5] = [
+        SaturationKind::Off,
+        SaturationKind::SoftClip,
+        SaturationKind::Tube,
+        SaturationKind::DiodeFold,
+        SaturationKind::Tape,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SaturationKind::Off => "Off",
+            SaturationKind::SoftClip => "Soft clip",
+            SaturationKind::Tube => "Tube (asymmetric)",
+            SaturationKind::DiodeFold => "Diode / fold",
+            SaturationKind::Tape => "Tape",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SaturatorParams {
+    pub kind: SaturationKind,
+    /// Input drive in dB.
+    pub drive_db: f64,
+    /// Wet/dry mix, 0 = clean, 1 = fully saturated.
+    pub mix: f64,
+    /// Output trim in dB (applied after the mix).
+    pub output_db: f64,
+    pub oversample: OversampleFactor,
+}
+
+impl Default for SaturatorParams {
+    fn default() -> Self {
+        Self {
+            kind: SaturationKind::Off,
+            drive_db: 0.0,
+            mix: 1.0,
+            output_db: 0.0,
+            oversample: OversampleFactor::X2,
+        }
+    }
+}
+
+impl SaturatorParams {
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.kind != SaturationKind::Off && self.mix > 0.0
+    }
+
+    /// Latency in base-rate samples introduced by this saturator.
+    #[inline]
+    pub fn latency_samples(&self) -> usize {
+        if self.is_active() && self.oversample.factor() > 1 {
+            OS_LATENCY
+        } else {
+            0
+        }
+    }
+}
+
+/// Modified Bessel function of the first kind, order zero (power series, ample for |x| ≤ 10).
+fn bessel_i0(x: f64) -> f64 {
+    let mut sum = 1.0;
+    let mut term = 1.0;
+    let mut k = 1;
+    loop {
+        let r = x / (2.0 * k as f64);
+        term *= r * r;
+        sum += term;
+        if term < 1e-17 * sum || k > 64 {
+            break;
+        }
+        k += 1;
+    }
+    sum
+}
+
+/// Fill a symmetric half-band low-pass FIR of odd length `2D+1` (D even), normalized as an
+/// interpolation (zero-stuffing) filter: centre tap 1.0 and the odd-offset taps sum to 1.0
+/// (total DC gain 2, compensating the zero-stuffed input), so the high-rate stream has unity
+/// gain. Every other tap is zero. Decimation uses 0.5·h (DC gain 1).
+fn design_half_band(h: &mut [f64], beta: f64) {
+    let len = h.len();
+    let d = (len - 1) / 2;
+    debug_assert!(len % 4 == 1 && d % 2 == 0);
+    h.fill(0.0);
+    h[d] = 1.0;
+    let i0_beta = bessel_i0(beta);
+    let mut odd_sum = 0.0;
+    // Non-zero taps sit at odd offsets `±j` from the centre (`j = 1, 3, …, D − 1`).
+    for k in 0..d / 2 {
+        let j = 2 * k + 1;
+        let x = j as f64;
+        let ideal = (PI * x / 2.0).sin() / (PI * x);
+        let r = x / d as f64;
+        let w = bessel_i0(beta * (1.0 - r * r).max(0.0).sqrt()) / i0_beta;
+        h[d + j] = ideal * w;
+        h[d - j] = ideal * w;
+        odd_sum += 2.0 * ideal * w;
+    }
+    let scale = 1.0 / odd_sum;
+    for (i, tap) in h.iter_mut().enumerate() {
+        if i != d {
+            *tap *= scale;
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct OsState {
+    factor: usize,
+    ready: bool,
+    taps_long: [f64; HB_LONG_LEN],
+    taps_short: [f64; HB_SHORT_LEN],
+    /// Per-stage interpolation history (low-rate samples; newest at `up_pos`).
+    up_hist: [[f64; UP_RING]; MAX_STAGES],
+    up_pos: [usize; MAX_STAGES],
+    /// Per-stage decimation history (high-rate samples; newest at `down_pos`).
+    down_hist: [[f64; DOWN_RING]; MAX_STAGES],
+    down_pos: [usize; MAX_STAGES],
+    dry_hist: [f64; OS_LATENCY],
+    dry_pos: usize,
+    pad_hist: [f64; MAX_PAD],
+    pad_len: usize,
+    pad_pos: usize,
+}
+
+impl OsState {
+    fn new() -> Self {
+        Self {
+            factor: 1,
+            ready: false,
+            taps_long: [0.0; HB_LONG_LEN],
+            taps_short: [0.0; HB_SHORT_LEN],
+            up_hist: [[0.0; UP_RING]; MAX_STAGES],
+            up_pos: [0; MAX_STAGES],
+            down_hist: [[0.0; DOWN_RING]; MAX_STAGES],
+            down_pos: [0; MAX_STAGES],
+            dry_hist: [0.0; OS_LATENCY],
+            dry_pos: 0,
+            pad_hist: [0.0; MAX_PAD],
+            pad_len: 0,
+            pad_pos: 0,
+        }
+    }
+
+    fn reset(&mut self, factor: usize) {
+        self.factor = factor;
+        self.ready = factor > 1 && factor.is_power_of_two() && factor <= MAX_FACTOR;
+        if self.ready {
+            design_half_band(&mut self.taps_long, HB_LONG_BETA);
+            design_half_band(&mut self.taps_short, HB_SHORT_BETA);
+        }
+        self.up_hist = [[0.0; UP_RING]; MAX_STAGES];
+        self.up_pos = [0; MAX_STAGES];
+        self.down_hist = [[0.0; DOWN_RING]; MAX_STAGES];
+        self.down_pos = [0; MAX_STAGES];
+        self.dry_hist = [0.0; OS_LATENCY];
+        self.dry_pos = 0;
+        self.pad_hist = [0.0; MAX_PAD];
+        self.pad_len = if self.ready { OS_LATENCY - natural_latency(factor) } else { 0 };
+        self.pad_pos = 0;
+    }
+
+    #[inline]
+    fn taps(&self, stage: usize) -> &[f64] {
+        if stage == 0 {
+            &self.taps_long
+        } else {
+            &self.taps_short
+        }
+    }
+
+    /// Interpolate one low-rate sample by 2 at `stage`: push `x`, return the two new high-rate
+    /// samples in chronological order. Linear phase with delay `D` high-rate samples.
+    #[inline]
+    fn up_sample(&mut self, stage: usize, x: f64) -> (f64, f64) {
+        let d = STAGE_D[stage];
+        let pos = &mut self.up_pos[stage];
+        *pos = (*pos + 1) % d;
+        let p = *pos;
+        self.up_hist[stage][p] = x;
+        // Zero-phase grid: even outputs are the centre tap only (x[n − D/2]); odd outputs are
+        // the odd-offset taps over the last D input samples.
+        let even = self.up_hist[stage][(p + d - d / 2) % d];
+        let taps = self.taps(stage);
+        let mut odd = 0.0;
+        for k in 0..d {
+            odd += taps[2 * k + 1] * self.up_hist[stage][(p + d - k) % d];
+        }
+        (even, odd)
+    }
+
+    /// Feed one high-rate pair `(a, b)` into the decimator of `stage` and return the filtered,
+    /// downsampled low-rate sample. Linear phase with delay `D` high-rate samples.
+    #[inline]
+    fn down_pair(&mut self, stage: usize, a: f64, b: f64) -> f64 {
+        let d = STAGE_D[stage];
+        let ring = 2 * d;
+        // Feed the first sample of the pair, then evaluate the even-indexed output z[2n]:
+        // half-band centre tap (0.5·w[2n−D]) plus the odd-offset taps (each 0.5·h[2k+1]).
+        let mut p = (self.down_pos[stage] + 1) % ring;
+        self.down_pos[stage] = p;
+        self.down_hist[stage][p] = a;
+        let taps: &[f64] = if stage == 0 { &self.taps_long } else { &self.taps_short };
+        let hist = &self.down_hist[stage];
+        let mut acc = hist[(p + ring - d) % ring];
+        for k in 0..d {
+            acc += taps[2 * k + 1] * hist[(p + ring - (2 * k + 1)) % ring];
+        }
+        let out = 0.5 * acc;
+        // Feed the second sample of the pair for the next evaluation.
+        p = (p + 1) % ring;
+        self.down_pos[stage] = p;
+        self.down_hist[stage][p] = b;
+        out
+    }
+
+    #[inline]
+    fn dry_delayed(&mut self, x: f64) -> f64 {
+        let y = self.dry_hist[self.dry_pos];
+        self.dry_hist[self.dry_pos] = x;
+        self.dry_pos += 1;
+        if self.dry_pos == OS_LATENCY {
+            self.dry_pos = 0;
+        }
+        y
+    }
+
+    /// Pad a wet sample from the natural cascade latency to `OS_LATENCY` base-rate samples.
+    #[inline]
+    fn pad(&mut self, x: f64) -> f64 {
+        if self.pad_len == 0 {
+            return x;
+        }
+        let y = self.pad_hist[self.pad_pos];
+        self.pad_hist[self.pad_pos] = x;
+        self.pad_pos += 1;
+        if self.pad_pos == self.pad_len {
+            self.pad_pos = 0;
+        }
+        y
+    }
+}
+
+/// Per-channel saturator state. Coefficients are derived from `SaturatorParams` on each call
+/// (only cheap scalars); all buffers are preallocated.
+#[derive(Clone, Debug)]
+pub struct Saturator {
+    // Boxed: the half-band filters and delay rings are ~5 KB, and Saturator is embedded by value
+    // in linear-phase engine states and per-band slots. Keeping it small avoids huge plugin
+    // structs (stack overflow when hosts build the plugin wrapper on a small thread stack).
+    os: Box<OsState>,
+    dc_x1: f64,
+    dc_y1: f64,
+    tape_mem: f64,
+}
+
+impl Default for Saturator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Saturator {
+    pub fn new() -> Self {
+        Self {
+            os: Box::new(OsState::new()),
+            dc_x1: 0.0,
+            dc_y1: 0.0,
+            tape_mem: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        let factor = self.os.factor;
+        self.os.reset(factor.max(1));
+        self.dc_x1 = 0.0;
+        self.dc_y1 = 0.0;
+        self.tape_mem = 0.0;
+    }
+
+    #[inline]
+    fn nonlinear(kind: SaturationKind, v: f64, dc_x1: &mut f64, dc_y1: &mut f64, tape_mem: &mut f64) -> f64 {
+        match kind {
+            SaturationKind::Off => v,
+            SaturationKind::SoftClip => v.tanh(),
+            SaturationKind::Tube => {
+                // Asymmetric softness + DC blocker (keeps the asymmetric offset out of the mix).
+                const BIAS: f64 = 0.28;
+                let y = (v * 1.15 + BIAS).tanh() - BIAS.tanh();
+                let out = y - *dc_x1 + 0.999 * *dc_y1;
+                *dc_x1 = y;
+                *dc_y1 = out;
+                out
+            }
+            SaturationKind::DiodeFold => {
+                // Smooth diode-like conduction that folds over smoothly past full scale.
+                let folded = (v * 0.85).sin();
+                // Slight asymmetry biases toward the positive half like a diode.
+                0.5 * (folded + (folded + 0.12).tanh() - 0.12f64.tanh())
+            }
+            SaturationKind::Tape => {
+                // Hysteresis-ish magnetic memory before the soft clip.
+                let driven = v * 1.15;
+                let y = (*tape_mem + 0.45 * driven).tanh();
+                *tape_mem += 0.35 * (driven - *tape_mem);
+                y
+            }
+        }
+    }
+
+    /// Process one base-rate sample. Applies drive, saturation, optional oversampling, wet/dry
+    /// mix and output trim. Returns the delayed sample when oversampling is active (latency
+    /// [`SaturatorParams::latency_samples`]).
+    #[inline]
+    pub fn process(&mut self, x: f64, p: &SaturatorParams) -> f64 {
+        if !p.is_active() {
+            return x;
+        }
+        let drive = 10f64.powf(p.drive_db / 20.0);
+        let out_gain = 10f64.powf(p.output_db / 20.0);
+        let mix = p.mix.clamp(0.0, 1.0);
+        let factor = p.oversample.factor().clamp(1, MAX_FACTOR);
+
+        if factor <= 1 {
+            let wet = Self::nonlinear(p.kind, x * drive, &mut self.dc_x1, &mut self.dc_y1, &mut self.tape_mem);
+            let y = x * (1.0 - mix) + wet * mix;
+            return y * out_gain;
+        }
+
+        if self.os.factor != factor || !self.os.ready {
+            self.os.reset(factor);
+        }
+        let stages = stages_for(factor);
+
+        // Interpolation cascade: one base-rate sample becomes `factor` top-rate samples.
+        let mut buf = [0.0f64; MAX_FACTOR];
+        buf[0] = x;
+        let mut len = 1usize;
+        for stage in 0..stages {
+            let mut next = [0.0f64; MAX_FACTOR];
+            for (i, &v) in buf[..len].iter().enumerate() {
+                let (a, b) = self.os.up_sample(stage, v);
+                next[2 * i] = a;
+                next[2 * i + 1] = b;
+            }
+            buf = next;
+            len *= 2;
+        }
+        debug_assert_eq!(len, factor);
+
+        // Nonlinearity at the oversampled rate.
+        for v in buf[..factor].iter_mut() {
+            *v = Self::nonlinear(p.kind, *v * drive, &mut self.dc_x1, &mut self.dc_y1, &mut self.tape_mem);
+        }
+
+        // Decimation cascade back to the base rate.
+        let mut len = factor;
+        for stage in (0..stages).rev() {
+            let mut next = [0.0f64; MAX_FACTOR];
+            for (i, pair) in buf[..len].chunks_exact(2).enumerate() {
+                next[i] = self.os.down_pair(stage, pair[0], pair[1]);
+            }
+            buf = next;
+            len /= 2;
+        }
+        let wet_base = self.os.pad(buf[0]);
+
+        let dry = self.os.dry_delayed(x);
+        let y = dry * (1.0 - mix) + wet_base * mix;
+        y * out_gain
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// dB magnitude of a symmetric FIR at normalized frequency `f` (cycles/sample).
+    fn response_db(h: &[f64], f: f64) -> f64 {
+        let d = (h.len() - 1) / 2;
+        let mut v = h[d];
+        for k in 1..=d {
+            v += 2.0 * h[d + k] * (2.0 * PI * f * k as f64).cos();
+        }
+        // `h` is stored in interpolation form (DC gain 2); the equivalent low-pass is h/2.
+        let v = 0.5 * v;
+        20.0 * v.abs().max(1e-15).log10()
+    }
+
+    #[test]
+    fn half_band_filters_meet_passband_and_stopband_targets() {
+        let mut h_long = [0.0; HB_LONG_LEN];
+        design_half_band(&mut h_long, HB_LONG_BETA);
+        let mut h_short = [0.0; HB_SHORT_LEN];
+        design_half_band(&mut h_short, HB_SHORT_BETA);
+        for h in [&h_long[..], &h_short[..]] {
+            // Centre 1.0 plus odd taps summing to 1.0: total DC gain 2.0, which compensates the
+            // half-zero zero-stuffed input so the interpolated stream has unity gain.
+            let sum: f64 = h.iter().sum();
+            assert!((sum - 2.0).abs() < 1e-12, "interpolation DC gain must be 2: {sum}");
+            // Half-band symmetry: centre 1.0, every even-offset tap zero, odd taps symmetric.
+            let d = (h.len() - 1) / 2;
+            assert_eq!(h[d], 1.0);
+            for k in 1..=d {
+                assert!((h[d + k] - h[d - k]).abs() < 1e-15, "asymmetric tap");
+                if k % 2 == 0 {
+                    assert_eq!(h[d + k], 0.0, "even-offset half-band tap must be zero");
+                }
+            }
+        }
+
+        // Stage 1 at 44.1 kHz: 20 kHz passband edge, images/aliases start at 24.1 kHz.
+        let f20 = 20_000.0 / 88_200.0;
+        let droop = response_db(&h_long, f20);
+        assert!(droop > -0.02 && droop < 0.02, "stage-1 droop at 20 kHz @ 44.1 kHz: {droop:.4} dB");
+        let mut worst = f64::NEG_INFINITY;
+        for i in 0..=2000 {
+            let f = (0.5 - f20) + f20 * i as f64 / 2000.0;
+            worst = worst.max(response_db(&h_long, f));
+        }
+        assert!(worst < -65.0, "stage-1 stopband only {worst:.1} dB");
+    }
+
+    #[test]
+    fn later_half_band_stages_cover_their_wider_transition_bands() {
+        let mut h_short = [0.0; HB_SHORT_LEN];
+        design_half_band(&mut h_short, HB_SHORT_BETA);
+        // Stage 2: content up to 22.05 kHz at 176.4 kHz (0.125), images from 66.15 kHz (0.375).
+        let droop = response_db(&h_short, 0.125);
+        assert!(droop > -0.05, "stage-2 droop at 0.125: {droop:.4} dB");
+        let mut worst2 = f64::NEG_INFINITY;
+        let mut worst3 = f64::NEG_INFINITY;
+        for i in 0..=2000 {
+            let t = i as f64 / 2000.0;
+            worst2 = worst2.max(response_db(&h_short, 0.375 + 0.125 * t));
+            worst3 = worst3.max(response_db(&h_short, 0.4375 + 0.0625 * t));
+        }
+        assert!(worst2 < -55.0, "stage-2 stopband only {worst2:.1} dB");
+        assert!(worst3 < -55.0, "stage-3 stopband only {worst3:.1} dB");
+    }
+
+    #[test]
+    fn cascade_latencies_pad_to_the_constant_os_latency() {
+        assert_eq!(natural_latency(2), 48);
+        assert_eq!(natural_latency(4), 52);
+        assert_eq!(natural_latency(8), 54);
+        for factor in [2, 4, 8] {
+            let mut os = OsState::new();
+            os.reset(factor);
+            assert_eq!(os.pad_len, OS_LATENCY - natural_latency(factor));
+        }
+    }
+}

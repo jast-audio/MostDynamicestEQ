@@ -1,0 +1,628 @@
+use core::f64::consts::PI;
+
+use eq_core::dynamics::*;
+
+const FS: f64 = 48_000.0;
+
+fn gc(mode: DynamicsMode, threshold_db: f64, ratio: f64, knee_db: f64) -> GainComputer {
+    GainComputer {
+        mode,
+        threshold_db,
+        ratio,
+        knee_db,
+    }
+}
+
+fn approx(a: f64, b: f64, tol: f64, what: &str) {
+    assert!((a - b).abs() <= tol, "{what}: got {a:.4}, want {b:.4} ± {tol}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Gain computer
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn hard_knee_static_curves_for_all_modes() {
+    // Downward compression: above threshold reduces by (L − T)(1 − 1/r).
+    let c = gc(DynamicsMode::DownwardCompression, -20.0, 4.0, 0.0);
+    approx(c.compute(-40.0), 0.0, 1e-12, "DC below");
+    approx(c.compute(-20.0), 0.0, 1e-12, "DC at threshold");
+    approx(c.compute(-10.0), 7.5, 1e-12, "DC 10 dB over");
+    approx(c.compute(10.0), 22.5, 1e-12, "DC 30 dB over");
+
+    // Upward compression: below threshold boosts by (T − L)(1 − 1/r) → negative reduction.
+    let c = gc(DynamicsMode::UpwardCompression, -20.0, 4.0, 0.0);
+    approx(c.compute(-40.0), -15.0, 1e-12, "UC 20 dB under");
+    approx(c.compute(-30.0), -7.5, 1e-12, "UC 10 dB under");
+    approx(c.compute(-10.0), 0.0, 1e-12, "UC above");
+
+    // Downward expansion: below threshold cuts further by (T − L)(r − 1).
+    let c = gc(DynamicsMode::DownwardExpansion, -20.0, 2.0, 0.0);
+    approx(c.compute(-30.0), 10.0, 1e-12, "DE 10 dB under");
+    approx(c.compute(-10.0), 0.0, 1e-12, "DE above");
+
+    // Upward expansion: above threshold boosts by (L − T)(r − 1) → negative reduction.
+    let c = gc(DynamicsMode::UpwardExpansion, -20.0, 2.0, 0.0);
+    approx(c.compute(-10.0), -10.0, 1e-12, "UE 10 dB over");
+    approx(c.compute(-30.0), 0.0, 1e-12, "UE below");
+}
+
+#[test]
+fn mode_directions_and_cut_only_flags() {
+    for mode in DynamicsMode::ALL {
+        // Ratio 1 is always transparent.
+        let c = gc(mode, -12.0, 1.0, 6.0);
+        for level in [-80.0, -30.0, -12.0, 0.0, 20.0] {
+            approx(c.compute(level), 0.0, 1e-12, "ratio 1");
+        }
+        // Cut-only modes never boost; upward modes can boost somewhere.
+        let c = gc(mode, -20.0, 4.0, 0.0);
+        let mut min = f64::INFINITY;
+        let mut max = f64::NEG_INFINITY;
+        for i in 0..=300 {
+            let level = -80.0 + i as f64 * 0.4;
+            let r = c.compute(level);
+            min = min.min(r);
+            max = max.max(r);
+        }
+        if mode.is_cut_only() {
+            assert!(min >= -1e-12, "{mode:?} should never boost: min {min}");
+            assert!(max > 1.0, "{mode:?} should reduce somewhere");
+        } else {
+            assert!(min < -1.0, "{mode:?} should boost somewhere: min {min}");
+            assert!(max <= 1e-12, "{mode:?} should never cut: max {max}");
+        }
+        assert_eq!(mode.is_upward(), !mode.is_cut_only());
+    }
+    assert!(!DynamicsMode::DownwardCompression.label().is_empty());
+}
+
+#[test]
+fn soft_knee_is_continuous_and_monotonic() {
+    for mode in DynamicsMode::ALL {
+        for ratio in [2.0, 4.0, 10.0] {
+            let knee = 8.0;
+            for knee_db in [0.0, knee] {
+                let c = gc(mode, -20.0, ratio, knee_db);
+                let mut prev = c.compute(-40.0);
+                for i in 1..=4000 {
+                    let level = -40.0 + i as f64 * 0.02;
+                    let v = c.compute(level);
+                    let rising = (mode == DynamicsMode::DownwardCompression && v >= prev - 1e-12)
+                        || (mode == DynamicsMode::UpwardExpansion && v <= prev + 1e-12)
+                        || (mode == DynamicsMode::UpwardCompression && v >= prev - 1e-12)
+                        || (mode == DynamicsMode::DownwardExpansion && v <= prev + 1e-12);
+                    assert!(rising, "{mode:?} knee={knee_db} not monotonic at {level}: {v} after {prev}");
+                    assert!((v - prev).abs() < 2.0, "{mode:?} jump at {level}: {v} after {prev}");
+                    prev = v;
+                }
+                if knee_db > 0.0 {
+                    // At the threshold the soft knee gives (T... ) slope · knee / 8.
+                    let dc = gc(DynamicsMode::DownwardCompression, -20.0, ratio, knee_db);
+                    let slope = 1.0 - 1.0 / ratio;
+                    approx(dc.compute(-20.0), slope * knee_db / 8.0, 1e-12, "dc knee midpoint");
+                    // At the knee edges the soft curve meets the hard-knee lines.
+                    approx(dc.compute(-20.0 + knee_db / 2.0), slope * knee_db / 2.0, 1e-12, "dc upper knee edge");
+                    approx(dc.compute(-20.0 - knee_db / 2.0), 0.0, 1e-12, "dc lower knee edge");
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ballistics
+// ---------------------------------------------------------------------------------------------
+
+/// Simulate a step from 0 towards `target` and return (t10 in ms, t90 in ms, max overshoot in %).
+fn step_metrics(shape: BallisticsShape, time_ms: f64, target: f64) -> (f64, f64, f64) {
+    let mut b = Ballistics::new(time_ms, time_ms, shape, FS);
+    let (mut t10, mut t90) = (None, None);
+    let mut max_over = 0.0f64;
+    let n = (FS * 0.5) as usize;
+    for i in 1..=n {
+        let y = b.process(target);
+        let frac = y / target;
+        if t10.is_none() && frac >= 0.1 {
+            t10 = Some(i as f64 / FS * 1000.0);
+        }
+        if t90.is_none() && frac >= 0.9 {
+            t90 = Some(i as f64 / FS * 1000.0);
+        }
+        max_over = max_over.max((y - target) / target.abs());
+    }
+    assert!(t90.is_some(), "{shape:?} never reached 90% of the target");
+    (t10.unwrap(), t90.unwrap(), 100.0 * max_over)
+}
+
+#[test]
+fn ballistics_step_response_times() {
+    for shape in BallisticsShape::ALL {
+        for time_ms in [5.0, 20.0, 100.0] {
+            let (t10, t90, over) = step_metrics(shape, time_ms, 12.0);
+            let t = t90 - t10;
+            // All shapes are tuned for a 10–90 % time of roughly the requested time.
+            assert!((t - time_ms).abs() < 0.35 * time_ms + 1.0, "{shape:?} {time_ms} ms: 10–90 % took {t:.2} ms");
+            match shape {
+                BallisticsShape::Exponential => assert!(over.abs() < 0.01, "exponential overshoot {over}%"),
+                BallisticsShape::Opto => assert!(over < 0.01, "opto should not overshoot: {over}%"),
+                BallisticsShape::Vca => assert!(over > 1.0 && over < 25.0, "VCA should overshoot slightly: {over}%"),
+            }
+        }
+    }
+    // Opto is a slow-start curve: at 25 % of the time it has moved less than the exponential.
+    let mut e = Ballistics::new(20.0, 20.0, BallisticsShape::Exponential, FS);
+    let mut o = Ballistics::new(20.0, 20.0, BallisticsShape::Opto, FS);
+    for _ in 0..(FS * 0.005) as usize {
+        e.process(12.0);
+        o.process(12.0);
+    }
+    assert!(o.value() < e.value() - 0.2, "opto should lag at the start: {} vs {}", o.value(), e.value());
+    let _ = PI;
+}
+
+#[test]
+fn ballistics_attack_release_direction_and_reset() {
+    // Attack while the target rises, release while it falls.
+    let mut b = Ballistics::new(5.0, 200.0, BallisticsShape::Exponential, FS);
+    for _ in 0..(FS * 0.05) as usize {
+        b.process(10.0);
+    }
+    approx(b.value(), 10.0, 0.05, "attack settled");
+    // The time is the 10–90 % time: after one such time a one-pole decay is at exp(−ln 9) = 1/9
+    // of its starting value.
+    for _ in 0..(FS * 0.2) as usize {
+        b.process(0.0);
+    }
+    approx(b.value(), 10.0 / 9.0, 0.06, "release after one 10–90 % time");
+
+    // Negative targets (boosts) behave symmetrically: moving more negative is the "attack" side.
+    let mut b = Ballistics::new(5.0, 200.0, BallisticsShape::Exponential, FS);
+    for _ in 0..(FS * 0.05) as usize {
+        b.process(-10.0);
+    }
+    approx(b.value(), -10.0, 0.05, "negative attack settled");
+    b.reset();
+    assert_eq!(b.value(), 0.0);
+    let y = b.process(0.0);
+    assert_eq!(y, 0.0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Detectors and weightings
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn peak_and_rms_detectors() {
+    let mut peak = Detector::new(DetectorMode::Peak, FS);
+    approx(peak.process(0.5), 20.0 * 0.5f64.log10(), 1e-9, "peak 0.5");
+    approx(peak.process(-1.0), 0.0, 1e-9, "peak full scale");
+    approx(peak.process(0.0), LEVEL_FLOOR_DB, 1e-9, "peak silence floor");
+
+    // RMS of a unit sine is 1/√2 → −3.01 dB.
+    let mut rms = Detector::new(DetectorMode::Rms { window_ms: 10.0 }, FS);
+    let mut last = 0.0;
+    for i in 0..(FS as usize * 1) {
+        last = rms.process((2.0 * PI * 1000.0 * i as f64 / FS).sin());
+    }
+    approx(last, -3.0103, 0.02, "RMS of unit sine");
+    rms.reset();
+    approx(rms.process(0.0), LEVEL_FLOOR_DB, 1e-9, "RMS silence floor after reset");
+
+    // A longer RMS window reacts more slowly to a step in level.
+    let mut fast = Detector::new(DetectorMode::Rms { window_ms: 5.0 }, FS);
+    let mut slow = Detector::new(DetectorMode::Rms { window_ms: 50.0 }, FS);
+    for _ in 0..(FS * 0.01) as usize {
+        fast.process(1.0);
+        slow.process(1.0);
+    }
+    assert!(fast.process(1.0) > slow.process(1.0) + 3.0, "shorter window must react faster");
+}
+
+#[test]
+fn weighting_curves_match_the_standards() {
+    // A- and C-weighting against the IEC 61672 closed-form curves. Checked at 384 kHz so
+    // bilinear warping is negligible up to 10 kHz. Known reference points: A(100 Hz) = −19.1 dB,
+    // A(1 kHz) = 0 dB, A(10 kHz) = −2.5 dB.
+    let fs_hi = 384_000.0;
+    let a = WeightingFilter::new(Weighting::A, fs_hi);
+    approx(a.response_db(1000.0, fs_hi), 0.0, 1e-9, "A @ 1 kHz");
+    approx(a.response_db(100.0, fs_hi), -19.1, 0.2, "A @ 100 Hz");
+    approx(a.response_db(10_000.0, fs_hi), -2.5, 0.2, "A @ 10 kHz");
+    for f in [20.0, 50.0, 100.0, 500.0, 1000.0, 2000.0, 5000.0, 10_000.0] {
+        approx(a.response_db(f, fs_hi), a_weight_db(f), 0.05, &format!("A @ {f} Hz vs closed form"));
+    }
+    for f in [20.0, 100.0, 1000.0, 10_000.0] {
+        approx(a.response_db(f, fs_hi), a_weight_db(f), 0.15, &format!("A @ {f} Hz"));
+    }
+    // At 48 kHz the digital A-weighting still has the right shape at low/mid frequencies.
+    let a48 = WeightingFilter::new(Weighting::A, FS);
+    approx(a48.response_db(100.0, FS), -19.1, 0.3, "A @ 100 Hz, 48 kHz");
+
+    // C-weighting: 0 dB at 1 kHz, −0.3 dB at 100 Hz, and matching the closed form everywhere.
+    let c = WeightingFilter::new(Weighting::C, fs_hi);
+    approx(c.response_db(1000.0, fs_hi), 0.0, 1e-9, "C @ 1 kHz");
+    approx(c.response_db(100.0, fs_hi), -0.3, 0.05, "C @ 100 Hz");
+    for f in [20.0, 50.0, 100.0, 500.0, 1000.0, 2000.0, 5000.0, 10_000.0] {
+        approx(c.response_db(f, fs_hi), c_weight_db(f), 0.05, &format!("C @ {f} Hz vs closed form"));
+    }
+
+    // K-weighting: normalized at 1 kHz, boosts the high end relative to 1 kHz, tapers the lows.
+    let k = WeightingFilter::new(Weighting::K, FS);
+    approx(k.response_db(1000.0, FS), 0.0, 1e-9, "K @ 1 kHz");
+    assert!(k.response_db(10_000.0, FS) > 2.0, "K @ 10 kHz: {}", k.response_db(10_000.0, FS));
+    assert!(k.response_db(100.0, FS) < -0.3, "K @ 100 Hz: {}", k.response_db(100.0, FS));
+
+    // None is flat.
+    let n = WeightingFilter::new(Weighting::None, FS);
+    for f in [20.0, 100.0, 1000.0, 10_000.0, 20_000.0] {
+        approx(n.response_db(f, FS), 0.0, 1e-12, "None");
+    }
+
+    // Rendering a sine through each weighting filter matches its analytic response.
+    for w in [Weighting::K, Weighting::A, Weighting::C] {
+        let probe = 2_500.0;
+        let mut filter = WeightingFilter::new(w, FS);
+        let n_settle = (FS * 0.5) as usize;
+        let total = (FS * 1.5) as usize;
+        let mut acc = 0.0;
+        let mut count = 0usize;
+        for i in 0..total {
+            let x = (2.0 * PI * probe * i as f64 / FS).sin();
+            let y = filter.process(x);
+            if i >= n_settle {
+                acc += y * y;
+                count += 1;
+            }
+        }
+        let measured = 20.0 * ((acc / count as f64).sqrt() / core::f64::consts::FRAC_1_SQRT_2).log10();
+        let analytic = WeightingFilter::new(w, FS).response_db(probe, FS);
+        approx(measured, analytic, 0.05, &format!("{w:?} rendered vs analytic @ {probe} Hz"));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// DynamicsUnit and sidechain matrix
+// ---------------------------------------------------------------------------------------------
+
+fn fast_params(mode: DynamicsMode) -> DynamicsParams {
+    DynamicsParams {
+        mode,
+        weighting: Weighting::None,
+        threshold_db: -20.0,
+        ratio: 4.0,
+        knee_db: 0.0,
+        attack_ms: 2.0,
+        release_ms: 20.0,
+        shape: BallisticsShape::Exponential,
+        max_range_db: 48.0,
+    }
+}
+
+fn run_constant(unit: &mut DynamicsUnit, sources: &[f64], samples: usize) -> f64 {
+    let mut r = 0.0;
+    for _ in 0..samples {
+        r = unit.process(sources);
+    }
+    r
+}
+
+/// Peak penalty for peak-detector tests on sines: a peak detector followed by ballistics ripples
+/// between half-cycles, so the tests use very fast attack/release times and read the largest
+/// reduction over the last cycle. `freq` is rounded to a whole number of samples per cycle.
+fn sine_peak<F: FnMut(f64) -> Vec<f64>>(unit: &mut DynamicsUnit, freq: f64, fs: f64, settle_cycles: usize, mut make: F) -> f64 {
+    let period = (fs / freq).round().max(8.0) as usize;
+    let total = period * (settle_cycles + 1);
+    let mut best = f64::NEG_INFINITY;
+    for i in 0..total {
+        let x = (2.0 * PI * (i % period) as f64 / period as f64).sin();
+        let r = unit.process(&make(x));
+        if i >= period * settle_cycles {
+            best = best.max(r);
+        }
+    }
+    best
+}
+
+/// Frequency actually produced by [`sine_peak`] for a requested `freq`.
+fn snapped_freq(freq: f64, fs: f64) -> f64 {
+    fs / (fs / freq).round()
+}
+
+#[test]
+fn own_band_compression_cuts_and_recovers() {
+    let matrix = SidechainMatrix::own(1);
+    let mut unit = DynamicsUnit::new(fast_params(DynamicsMode::DownwardCompression), &matrix, FS);
+    // Peak level −10 dB → target reduction (−10 − (−20))·(1 − 1/4) = 7.5 dB.
+    let r = run_constant(&mut unit, &[0.316_227_766], (FS * 0.2) as usize);
+    approx(r, 7.5, 0.05, "downward compression settled");
+    // Quiet signal (−40 dB) is below the threshold → back to 0 dB.
+    let r = run_constant(&mut unit, &[0.01], (FS * 0.5) as usize);
+    approx(r, 0.0, 0.05, "below threshold");
+    // Preview of "no reduction → flat/depth 0".
+    assert_eq!(depth_from_reduction(0.0, 24.0), 0.0);
+    assert_eq!(unit.num_sources(), 1);
+}
+
+#[test]
+fn max_range_clamps_the_reduction() {
+    let matrix = SidechainMatrix::own(1);
+    let mut p = fast_params(DynamicsMode::DownwardCompression);
+    p.threshold_db = -60.0;
+    p.ratio = 20.0;
+    p.max_range_db = 6.0;
+    let mut unit = DynamicsUnit::new(p, &matrix, FS);
+    let r = run_constant(&mut unit, &[1.0], (FS * 0.5) as usize);
+    approx(r, 6.0, 0.02, "reduction clamped to max range");
+    // Upward mode with the same range clamps to −6 dB.
+    p.mode = DynamicsMode::UpwardCompression;
+    p.max_range_db = 6.0;
+    let mut unit = DynamicsUnit::new(p, &matrix, FS);
+    let r = run_constant(&mut unit, &[0.000_1], (FS * 0.5) as usize);
+    approx(r, -6.0, 0.02, "boost clamped to −max range");
+}
+
+#[test]
+fn upward_modes_boost_and_map_to_gain_like_bands_only() {
+    let matrix = SidechainMatrix::own(1);
+    let mut p = fast_params(DynamicsMode::UpwardCompression);
+    p.ratio = 4.0;
+    p.max_range_db = 24.0;
+    let mut unit = DynamicsUnit::new(p, &matrix, FS);
+    // Level −40 dB, threshold −20, hard knee: boost = (20)(1 − 1/4) = 15 dB → R = −15.
+    let r = run_constant(&mut unit, &[0.01], (FS * 0.5) as usize);
+    approx(r, -15.0, 0.05, "upward compression boost");
+
+    // Gain-like band: effective gain rises by 15 dB (static 0 dB bell → +15 dB), clamped to ±36.
+    approx(effective_value_db(0.0, r, 36.0), 15.0, 1e-9, "bell boost from upward compression");
+    approx(effective_value_db(-6.0, 9.0, 36.0), -15.0, 1e-9, "downward compression deepens a cut");
+    approx(effective_value_db(6.0, 9.0, 36.0), -3.0, 1e-9, "downward compression tames a boost");
+    approx(effective_value_db(34.0, -10.0, 36.0), 36.0, 1e-9, "clamped at the gain limit");
+
+    // Tilt: S_eff = S_static − R, clamped to ±12 dB/oct. Compression rotates negative.
+    approx(effective_tilt_db_oct(6.0, 9.0), -3.0, 1e-9, "tilt tamed through flat");
+    approx(effective_tilt_db_oct(-4.0, 3.0), -7.0, 1e-9, "negative tilt steepens");
+    approx(effective_tilt_db_oct(6.0, 30.0), -12.0, 1e-9, "tilt clamped");
+
+    // Cut-only bands ignore boosts: depth stays 0 for negative R.
+    assert_eq!(depth_from_reduction(-15.0, 24.0), 0.0);
+    assert!(depth_from_reduction(15.0, 24.0) > 0.0);
+}
+
+#[test]
+fn depth_mapping_is_cut_only_and_correct() {
+    assert_eq!(depth_from_reduction(0.0, 48.0), 0.0);
+    approx(depth_from_reduction(6.0, 48.0), 1.0 - 10f64.powf(-6.0 / 20.0), 1e-12, "depth 6 dB");
+    approx(depth_from_reduction(24.0, 48.0), 1.0 - 10f64.powf(-24.0 / 20.0), 1e-12, "depth 24 dB");
+    assert!(depth_from_reduction(24.0, 48.0) > 0.9);
+    // Clamped to the max range and never negative.
+    approx(depth_from_reduction(100.0, 12.0), 1.0 - 10f64.powf(-12.0 / 20.0), 1e-12, "depth clamped to range");
+    assert_eq!(depth_from_reduction(-5.0, 12.0), 0.0);
+    for r in [-30.0, -1.0, 0.0, 0.5, 3.0, 12.0, 48.0, 200.0] {
+        let d = depth_from_reduction(r, 48.0);
+        assert!((0.0..1.0).contains(&d), "depth {d} out of [0, 1) for R={r}");
+    }
+}
+
+#[test]
+fn level_relative_sidechain_fullband_rms_minus_band_peak() {
+    // Sources: [0] fullband (RMS), [1] band (peak). Weights [+1, −1].
+    let mut m = SidechainMatrix::empty(2);
+    m.level_weights = vec![1.0, -1.0];
+    m.level_detectors = vec![DetectorMode::Rms { window_ms: 20.0 }, DetectorMode::Peak];
+
+    let mut p = fast_params(DynamicsMode::DownwardCompression);
+    p.threshold_db = 0.0;
+    p.ratio = 2.0;
+    p.attack_ms = 5.0;
+    p.release_ms = 100.0;
+    let mut unit = DynamicsUnit::new(p, &m, FS);
+
+    // Fullband: 0.5-amplitude sine → RMS −9.03 dB. Band: constant 0.1 → peak −20 dB.
+    // Sidechain level = −9.03 − (−20) = 10.97 dB → R = 10.97·(1 − 1/2) = 5.485 dB.
+    let mut last = 0.0;
+    for i in 0..(FS * 2.0) as usize {
+        let fullband = 0.5 * (2.0 * PI * 100.0 * i as f64 / FS).sin();
+        last = unit.process(&[fullband, 0.1]);
+    }
+    let expected_sc = 20.0 * (0.5 * core::f64::consts::FRAC_1_SQRT_2).log10() - 20.0 * 0.1f64.log10();
+    approx(expected_sc, 10.97, 0.01, "reference sidechain level");
+    approx(last, expected_sc * 0.5, 0.12, "level-relative reduction");
+
+    // A louder band peak with the same fullband lowers the sidechain level below threshold.
+    let mut unit = DynamicsUnit::new(p, &m, FS);
+    let mut last = 0.0;
+    for i in 0..(FS * 2.0) as usize {
+        let fullband = 0.5 * (2.0 * PI * 100.0 * i as f64 / FS).sin();
+        last = unit.process(&[fullband, 0.5]); // peak −6.02 dB → SC = −9.03 + 6.02 = −3.01 < 0
+    }
+    approx(last, 0.0, 0.02, "below threshold → no reduction");
+
+    // level_offset_db shifts the sidechain level.
+    m.level_offset_db = 12.0;
+    let mut unit = DynamicsUnit::new(p, &m, FS);
+    let mut last = 0.0;
+    for i in 0..(FS * 2.0) as usize {
+        let fullband = 0.5 * (2.0 * PI * 100.0 * i as f64 / FS).sin();
+        last = unit.process(&[fullband, 0.5]);
+    }
+    approx(last, (-3.01 + 12.0) * 0.5, 0.12, "offset shifts the sidechain");
+}
+
+#[test]
+fn audio_domain_sidechain_mixes_waveforms_before_detection() {
+    // External (source 0) minus band (source 1) as audio: identical signals cancel.
+    let mut m = SidechainMatrix::empty(2);
+    m.audio_gains = vec![1.0, -1.0];
+    m.audio_detector = DetectorMode::Peak;
+    let mut p = fast_params(DynamicsMode::DownwardCompression);
+    p.threshold_db = -20.0;
+    p.ratio = 4.0;
+    p.attack_ms = 0.02;
+    p.release_ms = 0.02;
+    let mut unit = DynamicsUnit::new(p, &m, FS);
+    let r = sine_peak(&mut unit, 1000.0, FS, 3, |x| vec![0.5 * x, 0.5 * x]);
+    approx(r, 0.0, 1e-6, "cancelling audio mix → silence → no reduction");
+
+    // Different signals do not cancel: residual is source 0 alone (0.5 → −6.02 dB).
+    let mut unit = DynamicsUnit::new(p, &m, FS);
+    let r = sine_peak(&mut unit, 1000.0, FS, 6, |x| vec![0.5 * x, 0.0]);
+    approx(r, (-6.0206 + 20.0) * 0.75, 0.05, "audio mix detected as one signal");
+
+    // Both paths configured add up: level path (+1 on source 0 peak: −6.02 dB) and audio path
+    // (gain 1 on source 0, peak −6.02 dB) → SC = −12.04 dB. With the −20 dB threshold:
+    // R = (−12.04 + 20)·0.75 = 5.97 dB.
+    let mut both = SidechainMatrix::empty(2);
+    both.level_weights[0] = 1.0;
+    both.level_detectors[0] = DetectorMode::Peak;
+    both.audio_gains[0] = 1.0;
+    both.audio_detector = DetectorMode::Peak;
+    let mut unit = DynamicsUnit::new(p, &both, FS);
+    let r = sine_peak(&mut unit, 1000.0, FS, 6, |x| vec![0.5 * x, 0.0]);
+    approx(r, (-12.0412 + 20.0) * 0.75, 0.06, "combined level path + audio path");
+    // A single path gives the same 5.97 dB: the combination is the two detected levels added.
+    let mut level_only = SidechainMatrix::empty(2);
+    level_only.level_weights[0] = 1.0;
+    level_only.level_detectors[0] = DetectorMode::Peak;
+    let mut unit = DynamicsUnit::new(p, &level_only, FS);
+    let one_path = sine_peak(&mut unit, 1000.0, FS, 6, |x| vec![0.5 * x, 0.0]);
+    approx(one_path, 10.4846, 0.06, "level path alone");
+    // With a 0 dB threshold the combined level (−12.04 dB) is below threshold → no reduction.
+    let mut p0 = p;
+    p0.threshold_db = 0.0;
+    let mut unit = DynamicsUnit::new(p0, &both, FS);
+    let r = sine_peak(&mut unit, 1000.0, FS, 6, |x| vec![0.5 * x, 0.0]);
+    approx(r, 0.0, 0.01, "combined paths below a 0 dB threshold");
+}
+
+/// IEC 61672 A-weighting magnitude in dB from the standard closed-form expression, normalized
+/// to 0 dB at 1 kHz.
+fn a_weight_db(f: f64) -> f64 {
+    let (f1, f2, f3, f4) = (20.598_997, 107.652_65, 737.862_23, 12194.217);
+    let r = |f: f64| {
+        let q = f * f;
+        f4 * f4 * q * q / ((q + f1 * f1) * ((q + f2 * f2) * (q + f3 * f3)).sqrt() * (q + f4 * f4))
+    };
+    20.0 * (r(f) / r(1000.0)).log10()
+}
+
+/// IEC 61672 C-weighting magnitude in dB from the standard closed-form expression, normalized
+/// to 0 dB at 1 kHz.
+fn c_weight_db(f: f64) -> f64 {
+    let (f1, f4) = (20.598_997, 12194.217);
+    let r = |f: f64| {
+        let q = f * f;
+        f4 * f4 * q / ((q + f1 * f1) * (q + f4 * f4))
+    };
+    20.0 * (r(f) / r(1000.0)).log10()
+}
+
+#[test]
+fn weighting_scales_the_detected_level() {
+    // A 10 kHz sine at −20 dB peak through K-weighting (about +2.5 dB at 10 kHz) is above the
+    // threshold, while the same level at 100 Hz (about −1.6 dB) is reduced less.
+    let matrix = {
+        let mut m = SidechainMatrix::own(1);
+        m.level_detectors[0] = DetectorMode::Peak;
+        m
+    };
+    let mut p = fast_params(DynamicsMode::DownwardCompression);
+    p.weighting = Weighting::K;
+    p.threshold_db = -20.0;
+    p.ratio = 2.0;
+    p.attack_ms = 0.02;
+    p.release_ms = 0.02;
+    let hi_freq = snapped_freq(10_000.0, FS);
+    let lo_freq = snapped_freq(100.0, FS);
+    let run = |freq: f64, p: DynamicsParams| -> f64 {
+        let mut unit = DynamicsUnit::new(p, &matrix, FS);
+        sine_peak(&mut unit, freq, FS, 6, |x| vec![0.1 * x])
+    };
+    let hi = run(hi_freq, p);
+    let lo = run(lo_freq, p);
+    let k = WeightingFilter::new(Weighting::K, FS);
+    // 0.1 peak is −20 dB, exactly the threshold; the K-weighting adds its response at that
+    // frequency to the detected level, so R = K_dB(f) · 0.5.
+    // (The peak detector on a 9.6 kHz sine at 48 kHz sees only 5 samples per cycle, so the
+    // sampled crest can sit up to ~0.3 dB below the true crest — hence the tolerance.)
+    let expect_hi = k.response_db(hi_freq, FS) * 0.5;
+    approx(hi, expect_hi, 0.35, "K-weighted 10 kHz reduction");
+    // At 100 Hz the K-weighted level is below the −20 dB threshold → no reduction.
+    approx(lo, 0.0, 1e-6, "K-weighted 100 Hz is below threshold");
+    assert!(hi > lo + 1.0, "K-weighting should favour the highs: {hi} vs {lo}");
+
+    // Changing the weighting at runtime rebuilds the filters and still works.
+    let mut unweighted = fast_params(DynamicsMode::DownwardCompression);
+    unweighted.threshold_db = -20.0;
+    unweighted.ratio = 2.0;
+    unweighted.attack_ms = 0.02;
+    unweighted.release_ms = 0.02;
+    let mut unit = DynamicsUnit::new(unweighted, &matrix, FS);
+    let before = sine_peak(&mut unit, hi_freq, FS, 6, |x| vec![0.1 * x]);
+    approx(before, 0.0, 0.3, "unweighted −20 dB peak sits at (or just under) the −20 dB threshold");
+    unit.set_params(p);
+    let after = sine_peak(&mut unit, hi_freq, FS, 6, |x| vec![0.1 * x]);
+    approx(after, expect_hi, 0.35, "after switching to K-weighting");
+    assert!(after > before + 1.0, "switching to K-weighting raises the reduction at 9.6 kHz");
+}
+
+#[test]
+fn silence_and_reset_are_safe() {
+    for mode in DynamicsMode::ALL {
+        for weighting in [Weighting::None, Weighting::K, Weighting::A, Weighting::C] {
+            let mut p = fast_params(mode);
+            p.weighting = weighting;
+            let mut unit = DynamicsUnit::new(p, &SidechainMatrix::own(1), FS);
+            let mut last = 0.0;
+            for _ in 0..2000 {
+                last = unit.process(&[0.0]);
+            }
+            assert!(last.is_finite(), "{mode:?} {weighting:?} produced {last}");
+            let range = p.max_range_db;
+            assert!(last.abs() <= range + 1e-9, "{mode:?} {weighting:?} out of range: {last}");
+            // Silence: compression leaves it alone, expansion gates it (cut), upward modes boost.
+            match mode {
+                // Above-threshold modes ignore silence.
+                DynamicsMode::DownwardCompression | DynamicsMode::UpwardExpansion => {
+                    approx(last, 0.0, 1e-9, "above-threshold mode on silence")
+                }
+                DynamicsMode::DownwardExpansion => assert!(last > 0.5 * range, "downward expansion should gate silence: {last}"),
+                DynamicsMode::UpwardCompression => assert!(last < -0.5 * range, "upward compression should boost silence: {last}"),
+            }
+            unit.reset();
+            let y = unit.process(&[0.0]);
+            assert!(y.is_finite() && y.abs() <= range + 1e-9, "{mode:?} {weighting:?} after reset: {y}");
+            if matches!(mode, DynamicsMode::DownwardCompression | DynamicsMode::UpwardExpansion) {
+                assert_eq!(y, 0.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn shape_and_times_apply_to_the_smoothed_reduction() {
+    // Fast attack, slow release: a short loud burst cuts quickly and recovers slowly.
+    let matrix = {
+        let mut m = SidechainMatrix::own(1);
+        m.level_detectors[0] = DetectorMode::Peak;
+        m
+    };
+    for shape in BallisticsShape::ALL {
+        let mut p = fast_params(DynamicsMode::DownwardCompression);
+        p.attack_ms = 1.0;
+        p.release_ms = 200.0;
+        p.shape = shape;
+        p.threshold_db = -20.0;
+        p.ratio = 4.0;
+        let mut unit = DynamicsUnit::new(p, &matrix, FS);
+        // 30 ms burst at 0 dB peak → target 15 dB reduction.
+        let after_burst = run_constant(&mut unit, &[1.0], (FS * 0.03) as usize);
+        // 10 ms of silence: still releasing, reduction is lower but clearly positive.
+        let after_10ms = run_constant(&mut unit, &[0.0], (FS * 0.01) as usize);
+        assert!(after_burst > 10.0, "{shape:?}: attack too slow ({after_burst} dB after 30 ms)");
+        assert!(
+            after_10ms > 2.0 && after_10ms < after_burst,
+            "{shape:?}: release too fast/slow ({after_10ms} dB, after burst {after_burst} dB)"
+        );
+    }
+}

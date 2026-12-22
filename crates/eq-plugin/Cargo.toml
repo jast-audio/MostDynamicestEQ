@@ -1,0 +1,16 @@
+[package]
+name = "eq-plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Plugin wrapper (VST3/CLAP/standalone) for MostDynamicestEQ"
+
+[lib]
+name = "eq_plugin"
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+eq-core = { path = "../eq-core" }
+nice-plug = "0.4.2"
+nice-plug-egui = "0.6.0"
+egui = { version = "0.37.0", features = ["monochrome_emoji_fonts"] }

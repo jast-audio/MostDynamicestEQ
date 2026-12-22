@@ -1,0 +1,32 @@
+//! `eq-core` — dependency-free DSP core for MostDynamicestEQ.
+//!
+//! * [`params`] — band types, parameters, ranges and the fixed slope ladder (6–96 dB/oct).
+//! * [`design`] — digital stages, branches, prewarped bilinear mapping and analytic response.
+//! * [`proto`] — Butterworth-ladder prototypes (LP/HP, shelves, bell, tilt) and band design.
+//! * [`process`] — real-time sample processing for a designed band.
+//! * [`dynamics`] — gain computer, ballistics, detectors, weightings and sidechain matrix.
+//! * [`linear`] — FFT, zero-phase FIR design, partitioned convolution and linear-phase mixers.
+
+pub mod complex;
+pub mod design;
+pub mod dynamics;
+pub mod linear;
+pub mod params;
+pub mod process;
+pub mod proto;
+pub mod saturate;
+
+pub use complex::C;
+pub use dynamics::{
+    depth_from_reduction, effective_tilt_db_oct, effective_value_db, BallisticsShape, DetectorMode, DynamicsMode, DynamicsParams,
+    DynamicsUnit, SidechainMatrix, Weighting,
+};
+pub use design::{bilinear_stage, AnalogStage, BandDesign, Branch, Stage};
+pub use linear::{
+    depth_delta_mix, design_zero_phase_fir, fft, gain_control_unit, gain_delta_mix, zero_phase_response, zero_phase_response_db,
+    DelayLine, FirConvolver, StereoConvolver, HOP,
+};
+pub use params::{BandKind, BandParams, KernelPreset, PhaseMode, F_MAX, F_MIN, NEUTRAL_Q};
+pub use process::BandProcessor;
+pub use proto::{audition_design, design_band, preview_db, GainBandFilter, AUDITION_MIN_GAIN_DB};
+pub use saturate::{OversampleFactor, SaturationKind, Saturator, SaturatorParams, OS_LATENCY};

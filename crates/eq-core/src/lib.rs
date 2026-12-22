@@ -27,6 +27,6 @@ pub use linear::{
     DelayLine, FirConvolver, StereoConvolver, HOP,
 };
 pub use params::{BandKind, BandParams, KernelPreset, PhaseMode, F_MAX, F_MIN, NEUTRAL_Q};
-pub use process::BandProcessor;
+pub use process::{dry_effect_sum, BandProcessor};
 pub use proto::{audition_design, design_band, preview_db, GainBandFilter, AUDITION_MIN_GAIN_DB};
-pub use saturate::{OversampleFactor, SaturationKind, Saturator, SaturatorParams, OS_LATENCY};
+pub use saturate::{OversampleFactor, SatSlot, SaturationKind, Saturator, SaturatorParams, OS_LATENCY};

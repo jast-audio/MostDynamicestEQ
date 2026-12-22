@@ -477,6 +477,39 @@ impl Saturator {
     }
 }
 
+/// One pre- or post-filter saturation slot of a band: a [`Saturator`] plus the active check, so
+/// callers can call [`SatSlot::process`] unconditionally (an inactive slot is a pass-through).
+/// Keeps the "Off or zero mix = bypass" rule in one place.
+#[derive(Clone, Debug)]
+pub struct SatSlot {
+    sat: Saturator,
+}
+
+impl SatSlot {
+    pub fn new() -> Self {
+        Self { sat: Saturator::new() }
+    }
+
+    pub fn reset(&mut self) {
+        self.sat.reset();
+    }
+
+    #[inline]
+    pub fn process(&mut self, x: f64, p: &SaturatorParams) -> f64 {
+        if p.is_active() {
+            self.sat.process(x, p)
+        } else {
+            x
+        }
+    }
+}
+
+impl Default for SatSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

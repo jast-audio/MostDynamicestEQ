@@ -17,17 +17,14 @@
 //! stage layout and latency are unchanged the convolvers crossfade from the old kernel to the new
 //! one; layout/latency changes rebuild the stage chain.
 
-use eq_core::dynamics::{
-    depth_from_reduction, effective_tilt_db_oct, effective_value_db, DynamicsParams, DynamicsUnit,
-};
-use eq_core::linear::{
-    design_zero_phase_fir, gain_control_unit, DelayLine, StereoConvolver, HOP,
-};
+use eq_core::dynamics::{depth_from_reduction, effective_tilt_db_oct, effective_value_db};
+use eq_core::linear::{design_zero_phase_fir, gain_control_unit, DelayLine, StereoConvolver, HOP};
 use eq_core::params::{BandKind, BandParams as CoreBandParams, KernelPreset, PhaseMode, GAIN_MAX_DB};
-use eq_core::saturate::{Saturator, SaturatorParams};
-use eq_core::{design_band, BandDesign};
+use eq_core::saturate::{SatSlot, SaturatorParams};
+use eq_core::{design_band, dry_effect_sum, BandDesign};
 
-use crate::params::{DynSnap, DynStructure, NUM_BANDS};
+use crate::dynamics_slot::DynamicsSlot;
+use crate::params::{DynSnap, NUM_BANDS};
 
 /// Per-band saturation snapshot (pre-filter and post-filter slots).
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -219,12 +216,10 @@ struct LinBandState {
     sat: SatBandSnap,
     active_linear: bool,
     dyn_active: bool,
-    /// One dynamics unit per channel so channels never share envelope/detector state.
-    unit: [Option<DynamicsUnit>; 2],
-    structure: Option<DynStructure>,
-    unit_params: Option<DynamicsParams>,
-    pre_sat: [Saturator; 2],
-    post_sat: [Saturator; 2],
+    /// One dynamics unit per channel plus its rebuild keys (shared with the min-phase chain).
+    dynamics: DynamicsSlot,
+    pre_sat: [SatSlot; 2],
+    post_sat: [SatSlot; 2],
 }
 
 impl Default for LinBandState {
@@ -235,11 +230,9 @@ impl Default for LinBandState {
             sat: SatBandSnap::default(),
             active_linear: false,
             dyn_active: false,
-            unit: [None, None],
-            structure: None,
-            unit_params: None,
-            pre_sat: [Saturator::new(), Saturator::new()],
-            post_sat: [Saturator::new(), Saturator::new()],
+            dynamics: DynamicsSlot::new(),
+            pre_sat: [SatSlot::new(), SatSlot::new()],
+            post_sat: [SatSlot::new(), SatSlot::new()],
         }
     }
 }
@@ -329,13 +322,7 @@ impl LinearEngine {
             if !state.dyn_active {
                 return None;
             }
-            let mut sum = 0.0;
-            let mut count = 0.0;
-            for unit in state.unit.iter().flatten() {
-                sum += unit.reduction_db();
-                count += 1.0;
-            }
-            (count > 0.0).then(|| sum / count)
+            state.dynamics.reduction_db()
         })
     }
 
@@ -344,9 +331,7 @@ impl LinearEngine {
             stage.reset();
         }
         for state in &mut self.states {
-            for unit in state.unit.iter_mut().flatten() {
-                unit.reset();
-            }
+            state.dynamics.reset();
             for s in state.pre_sat.iter_mut().chain(state.post_sat.iter_mut()) {
                 s.reset();
             }
@@ -360,9 +345,7 @@ impl LinearEngine {
         self.sample_rate = sample_rate.max(1.0);
         // Forced full rebuild on the next sync (units, kernels and saturators depend on it).
         for state in &mut self.states {
-            state.unit = [None, None];
-            state.structure = None;
-            state.unit_params = None;
+            state.dynamics.clear();
             state.active_linear = false;
             for s in state.pre_sat.iter_mut().chain(state.post_sat.iter_mut()) {
                 s.reset();
@@ -405,25 +388,9 @@ impl LinearEngine {
             state.sat = input.sat;
 
             if state.dyn_active {
-                let structure = input.snap.structure();
-                if state.unit[0].is_none() || state.structure != Some(structure) {
-                    let matrix = input.snap.matrix();
-                    state.unit = [
-                        Some(DynamicsUnit::new(input.snap.params, &matrix, fs)),
-                        Some(DynamicsUnit::new(input.snap.params, &matrix, fs)),
-                    ];
-                    state.structure = Some(structure);
-                    state.unit_params = Some(input.snap.params);
-                } else if state.unit_params != Some(input.snap.params) {
-                    for unit in state.unit.iter_mut().flatten() {
-                        unit.set_params(input.snap.params);
-                    }
-                    state.unit_params = Some(input.snap.params);
-                }
+                state.dynamics.sync(&input.snap, fs);
             } else {
-                state.unit = [None, None];
-                state.structure = None;
-                state.unit_params = None;
+                state.dynamics.clear();
             }
         }
 
@@ -549,79 +516,42 @@ impl LinearEngine {
                     let state = &mut states[band];
                     let pre = state.sat.pre;
                     let post = state.sat.post;
-                    let u = if pre.is_active() {
-                        state.pre_sat[ch].process(x, &pre)
-                    } else {
-                        x
-                    };
+                    let u = state.pre_sat[ch].process(x, &pre);
                     let conv = stage.conv.process(ch, u);
                     let u_del = stage.delay_u[ch].process(u);
-                    let effect = conv - u_del;
-                    let branch = if post.is_active() {
-                        state.post_sat[ch].process(effect, &post)
-                    } else {
-                        effect
-                    };
                     let x_del = stage.delay_x[ch].process(x);
-                    x = x_del + branch;
+                    x = dry_effect_sum(x_del, conv - u_del, &mut state.post_sat[ch], &post);
                 }
                 StageKind::Gain(band) => {
                     let state = &mut states[band];
                     let pre = state.sat.pre;
                     let post = state.sat.post;
-                    let u = if pre.is_active() {
-                        state.pre_sat[ch].process(x, &pre)
-                    } else {
-                        x
-                    };
+                    let u = state.pre_sat[ch].process(x, &pre);
                     let conv = stage.conv.process(ch, u);
                     let x_del = stage.delay_x[ch].process(x);
                     let kind = state.core.kind;
                     let static_value = state.core.gain_db;
-                    let own = conv;
-                    let r = match &mut state.unit[ch] {
-                        Some(unit) => unit.process(&[own, full]),
-                        None => 0.0,
-                    };
+                    let r = state.dynamics.process(ch, &[conv, full]);
                     let value_eff = if kind == BandKind::Tilt {
                         effective_tilt_db_oct(static_value, r)
                     } else {
                         effective_value_db(static_value, r, GAIN_MAX_DB)
                     };
-                    let unit_gain = gain_control_unit(kind, value_eff);
-                    let effect = (unit_gain - 1.0) * conv;
-                    let branch = if post.is_active() {
-                        state.post_sat[ch].process(effect, &post)
-                    } else {
-                        effect
-                    };
-                    x = x_del + branch;
+                    let effect = (gain_control_unit(kind, value_eff) - 1.0) * conv;
+                    x = dry_effect_sum(x_del, effect, &mut state.post_sat[ch], &post);
                 }
                 StageKind::Depth(band) => {
                     let state = &mut states[band];
                     let pre = state.sat.pre;
                     let post = state.sat.post;
-                    let u = if pre.is_active() {
-                        state.pre_sat[ch].process(x, &pre)
-                    } else {
-                        x
-                    };
+                    let u = state.pre_sat[ch].process(x, &pre);
                     let conv = stage.conv.process(ch, u);
                     let u_del = stage.delay_u[ch].process(u);
                     let effect = conv - u_del;
                     let x_del = stage.delay_x[ch].process(x);
-                    let r = match &mut state.unit[ch] {
-                        Some(unit) => unit.process(&[effect, full]),
-                        None => 0.0,
-                    };
+                    let r = state.dynamics.process(ch, &[effect, full]);
                     let depth = depth_from_reduction(r, state.snap.params.max_range_db);
-                    let branch_pre = depth * effect;
-                    let branch = if post.is_active() {
-                        state.post_sat[ch].process(branch_pre, &post)
-                    } else {
-                        branch_pre
-                    };
-                    x = x_del + branch;
+                    x = dry_effect_sum(x_del, depth * effect, &mut state.post_sat[ch], &post);
                 }
             }
         }
@@ -681,7 +611,7 @@ fn build_gain_kernel(key: &BandKey, fs: f64, half: usize) -> Vec<f64> {
 mod tests {
     use super::*;
     use core::f64::consts::PI;
-    use eq_core::dynamics::DetectorMode;
+    use eq_core::dynamics::{DetectorMode, DynamicsParams};
 
     const FS: f64 = 48_000.0;
 

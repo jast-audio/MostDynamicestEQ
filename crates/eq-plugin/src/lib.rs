@@ -9,21 +9,24 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use eq_core::dynamics::{effective_tilt_db_oct, effective_value_db, DynamicsParams, DynamicsUnit};
+use eq_core::dynamics::{effective_tilt_db_oct, effective_value_db};
 use eq_core::linear::{design_zero_phase_fir, DelayLine, StereoConvolver, HOP};
-use eq_core::saturate::Saturator;
+use eq_core::saturate::SatSlot;
 use eq_core::{
-    audition_design, design_band, BandKind, BandParams as CoreBandParams, BandProcessor, GainBandFilter, KernelPreset, PhaseMode,
+    audition_design, design_band, dry_effect_sum, BandKind, BandParams as CoreBandParams, BandProcessor, GainBandFilter,
+    KernelPreset, PhaseMode,
 };
 use nice_plug::prelude::*;
 use nice_plug_egui::{create_egui_editor, EguiEditor, EguiEditorState, EguiNiceSettings, RepaintNotifier};
 
 mod analyzer;
+mod dynamics_slot;
 mod linear_phase;
 mod params;
 mod ui;
 
 use analyzer::{AnalyzerShared, AuditionState, CaptureRing, DelayRing};
+use dynamics_slot::DynamicsSlot;
 
 pub use params::{
     BandKindParam, BandParamSet, DetectorParam, DynSnap, DynStructure, DynamicsModeParam, EqParams, KernelPresetParam,
@@ -47,21 +50,21 @@ struct BandSlot {
     /// non-zero band signal even when the band's base gain is exactly 0 dB.
     detector: BandProcessor,
     detector_core: Option<CoreBandParams>,
-    /// One dynamics unit per channel (independent filter/tap state; linked modes arrive with
-    /// channel linking in M7).
-    dyn_unit: [Option<DynamicsUnit>; 2],
-    dyn_structure: Option<DynStructure>,
-    dyn_params: Option<DynamicsParams>,
+    /// One dynamics unit per channel plus its rebuild keys (shared lifecycle with the
+    /// linear-phase engine).
+    dynamics: DynamicsSlot,
     /// Gain-variable filters used while dynamics are active (bell / shelves / tilt), one per
     /// channel so stereo channels never share filter state.
     gain_filter: Option<[GainBandFilter; 2]>,
     gain_key: Option<CoreBandParams>,
     /// Per-channel pre/post saturator state and the band's dry-path latency alignment.
-    pre_sat: [Saturator; 2],
-    post_sat: [Saturator; 2],
+    pre_sat: [SatSlot; 2],
+    post_sat: [SatSlot; 2],
     dry_delay: Option<[DelayLine; 2]>,
     dry_delay_len: usize,
     sat_enabled: bool,
+    /// Saturation snapshot the slots were last synced with (drives kind-change resets).
+    sat_prev: SatBandSnap,
 }
 
 impl BandSlot {
@@ -73,37 +76,50 @@ impl BandSlot {
             key: None,
             detector: BandProcessor::new(design_band(&placeholder, 48_000.0)),
             detector_core: None,
-            dyn_unit: [None, None],
-            dyn_structure: None,
-            dyn_params: None,
+            dynamics: DynamicsSlot::new(),
             gain_filter: None,
             gain_key: None,
-            pre_sat: [Saturator::new(), Saturator::new()],
-            post_sat: [Saturator::new(), Saturator::new()],
+            pre_sat: [SatSlot::new(), SatSlot::new()],
+            post_sat: [SatSlot::new(), SatSlot::new()],
             dry_delay: None,
             dry_delay_len: 0,
             sat_enabled: false,
+            sat_prev: SatBandSnap::default(),
         }
     }
 
     /// Sync the saturation slots and dry-path latency alignment. Returns the band's own latency
     /// (pre + post oversampling latency, zero when no oversampled saturator is active).
+    ///
+    /// A saturator whose kind changes while it was active has its state reset (same rule as the
+    /// linear-phase engine in `LinearEngine::sync`); disabling the band resets both slots.
     #[inline]
     fn sync_sat(&mut self, enabled: bool, sat: &SatBandSnap) -> usize {
         if !enabled {
             if self.sat_enabled {
-                for s in &mut self.pre_sat {
-                    s.reset();
-                }
-                for s in &mut self.post_sat {
+                for s in self.pre_sat.iter_mut().chain(self.post_sat.iter_mut()) {
                     s.reset();
                 }
                 self.dry_delay = None;
                 self.dry_delay_len = 0;
                 self.sat_enabled = false;
             }
+            self.sat_prev = SatBandSnap::default();
             return 0;
         }
+        if self.sat_enabled {
+            if self.sat_prev.pre.kind != sat.pre.kind && self.sat_prev.pre.is_active() {
+                for s in &mut self.pre_sat {
+                    s.reset();
+                }
+            }
+            if self.sat_prev.post.kind != sat.post.kind && self.sat_prev.post.is_active() {
+                for s in &mut self.post_sat {
+                    s.reset();
+                }
+            }
+        }
+        self.sat_prev = *sat;
         self.sat_enabled = true;
         let lat = sat.pre.latency_samples() + sat.post.latency_samples();
         if lat != self.dry_delay_len {
@@ -151,23 +167,14 @@ impl BandSlot {
     #[inline]
     fn process_static_sample(&mut self, ch: usize, x: f64, sat: &SatBandSnap) -> f64 {
         let dry = x;
-        let u = if sat.pre.is_active() {
-            self.pre_sat[ch].process(x, &sat.pre)
-        } else {
-            x
-        };
+        let u = self.pre_sat[ch].process(x, &sat.pre);
         let filtered = self.processor.process(ch, u);
         let effect = filtered - u;
-        let branch = if sat.post.is_active() {
-            self.post_sat[ch].process(effect, &sat.post)
-        } else {
-            effect
-        };
         let x_del = match &mut self.dry_delay {
             Some(d) => d[ch].process(dry),
             None => dry,
         };
-        x_del + branch
+        dry_effect_sum(x_del, effect, &mut self.post_sat[ch], &sat.post)
     }
 
     /// Process one sample of a dynamic minimum-phase gain band using the dry + effect branch.
@@ -183,18 +190,11 @@ impl BandSlot {
         static_value: f64,
     ) -> f64 {
         let dry = x;
-        let u = if sat.pre.is_active() {
-            self.pre_sat[ch].process(x, &sat.pre)
-        } else {
-            x
-        };
+        let u = self.pre_sat[ch].process(x, &sat.pre);
         // Feedforward own-band detector tap: fixed-reference band effect signal before the
         // dynamics gain, gain-independent and non-zero even at 0 dB base gain.
         let own = self.detector.process(ch, u) - u;
-        let r = match &mut self.dyn_unit[ch] {
-            Some(unit) => unit.process(&[own, full]),
-            None => 0.0,
-        };
+        let r = self.dynamics.process(ch, &[own, full]);
         let value = if kind == BandKind::Tilt {
             effective_tilt_db_oct(static_value, r)
         } else {
@@ -205,16 +205,11 @@ impl BandSlot {
             None => u,
         };
         let effect = filtered - u;
-        let branch = if sat.post.is_active() {
-            self.post_sat[ch].process(effect, &sat.post)
-        } else {
-            effect
-        };
         let x_del = match &mut self.dry_delay {
             Some(d) => d[ch].process(dry),
             None => dry,
         };
-        x_del + branch
+        dry_effect_sum(x_del, effect, &mut self.post_sat[ch], &sat.post)
     }
 
     /// Bring the dynamics unit in line with the current controls. Returns whether the band's
@@ -230,9 +225,7 @@ impl BandSlot {
         if !eligible {
             self.detector.reset();
             self.detector_core = None;
-            self.dyn_unit = [None, None];
-            self.dyn_structure = None;
-            self.dyn_params = None;
+            self.dynamics.clear();
             self.gain_filter = None;
             self.gain_key = None;
             return false;
@@ -266,21 +259,7 @@ impl BandSlot {
             }
             self.gain_key = Some(*core);
         }
-        let structure = snap.structure();
-        if self.dyn_unit[0].is_none() || self.dyn_structure != Some(structure) {
-            let matrix = snap.matrix();
-            self.dyn_unit = [
-                Some(DynamicsUnit::new(snap.params, &matrix, sample_rate)),
-                Some(DynamicsUnit::new(snap.params, &matrix, sample_rate)),
-            ];
-            self.dyn_structure = Some(structure);
-            self.dyn_params = Some(snap.params);
-        } else if self.dyn_params != Some(snap.params) {
-            for unit in self.dyn_unit.iter_mut().flatten() {
-                unit.set_params(snap.params);
-            }
-            self.dyn_params = Some(snap.params);
-        }
+        self.dynamics.sync(snap, sample_rate);
         true
     }
 }
@@ -368,19 +347,7 @@ impl EqPlugin {
     fn publish_reductions(&self, run: &[BandRun; NUM_BANDS]) {
         for i in 0..NUM_BANDS {
             let r = match run[i] {
-                BandRun::Dynamic { .. } => {
-                    let mut sum = 0.0;
-                    let mut count = 0.0;
-                    for unit in self.bands[i].dyn_unit.iter().flatten() {
-                        sum += unit.reduction_db();
-                        count += 1.0;
-                    }
-                    if count > 0.0 {
-                        sum / count
-                    } else {
-                        0.0
-                    }
-                }
+                BandRun::Dynamic { .. } => self.bands[i].dynamics.reduction_db().unwrap_or(0.0),
                 _ => self.linear.reduction_db(i).unwrap_or(0.0),
             };
             self.live_reduction_bits[i].store((r as f32).to_bits(), Ordering::Relaxed);
@@ -479,9 +446,7 @@ impl Plugin for EqPlugin {
         self.linear.set_sample_rate(self.sample_rate);
         for band in &mut self.bands {
             band.key = None;
-            band.dyn_unit = [None, None];
-            band.dyn_structure = None;
-            band.dyn_params = None;
+            band.dynamics.clear();
             band.gain_filter = None;
             band.gain_key = None;
             band.detector.reset();
@@ -492,6 +457,7 @@ impl Plugin for EqPlugin {
             band.dry_delay = None;
             band.dry_delay_len = 0;
             band.sat_enabled = false;
+            band.sat_prev = SatBandSnap::default();
         }
         self.full_hist = [[0.0; FULL_HIST_LEN]; 2];
         self.full_pos = [0; 2];
@@ -522,9 +488,7 @@ impl Plugin for EqPlugin {
         for band in &mut self.bands {
             band.key = None;
             band.processor.reset();
-            band.dyn_unit = [None, None];
-            band.dyn_structure = None;
-            band.dyn_params = None;
+            band.dynamics.clear();
             band.gain_filter = None;
             band.gain_key = None;
             band.detector.reset();
@@ -535,6 +499,7 @@ impl Plugin for EqPlugin {
             band.dry_delay = None;
             band.dry_delay_len = 0;
             band.sat_enabled = false;
+            band.sat_prev = SatBandSnap::default();
         }
         self.linear.reset();
         self.full_hist = [[0.0; FULL_HIST_LEN]; 2];
@@ -877,6 +842,7 @@ nice_plug::nice_export_vst3!(EqPlugin);
 mod tests {
     use super::*;
     use core::f64::consts::PI;
+    use eq_core::dynamics::DynamicsParams;
 
     #[test]
     fn dynamic_minphase_filter_state_is_per_channel() {

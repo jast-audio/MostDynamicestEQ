@@ -479,6 +479,42 @@ fn difference_sidechain_is_gated_in_silence() {
 }
 
 #[test]
+fn zero_weight_sources_are_skipped_and_audio_only_sources_still_contribute() {
+    // Default-style matrix: only source 0 has a level weight. Feeding anything into source 1
+    // (zero weight, zero audio gain) must leave the reduction bit-identical, whatever it contains.
+    let mut m = SidechainMatrix::empty(2);
+    m.set_level_source(0, 1.0, DetectorMode::Peak);
+    m.set_level_source(1, 0.0, DetectorMode::Rms { window_ms: 10.0 });
+    let mut p = fast_params(DynamicsMode::DownwardCompression);
+    p.attack_ms = 0.02;
+    p.release_ms = 0.02;
+    let mut a = DynamicsUnit::new(p, &m, FS);
+    let mut b = DynamicsUnit::new(p, &m, FS);
+    for i in 0..2000 {
+        let x = 0.5 * (2.0 * PI * 1000.0 * i as f64 / FS).sin();
+        let unused = 1e9 * (i as f64 * 0.37).sin();
+        let ra = a.process(&[x, 0.0]);
+        let rb = b.process(&[x, unused]);
+        assert_eq!(ra.to_bits(), rb.to_bits(), "unused source changed the reduction at {i}");
+    }
+
+    // A source with zero level weight but a non-zero audio gain still contributes via the audio
+    // path: source 0 is a −20 dB peak on the level path, source 1 adds a −6.02 dB peak on the
+    // audio path, so with a −40 dB threshold SC = −26.02 dB and R = (−26.02 + 40)·0.75.
+    let mut mixed = SidechainMatrix::empty(2);
+    mixed.set_level_source(0, 1.0, DetectorMode::Peak);
+    mixed.set_audio_gain(1, 1.0);
+    mixed.set_audio_detector(DetectorMode::Peak);
+    let p2 = DynamicsParams {
+        threshold_db: -40.0,
+        ..p
+    };
+    let mut unit = DynamicsUnit::new(p2, &mixed, FS);
+    let r = sine_peak(&mut unit, 1000.0, FS, 6, |x| vec![0.1 * x, 0.5 * x]);
+    approx(r, (-26.0206 + 40.0) * 0.75, 0.05, "audio-only second source contributes");
+}
+
+#[test]
 fn audio_domain_sidechain_mixes_waveforms_before_detection() {
     // External (source 0) minus band (source 1) as audio: identical signals cancel.
     let mut m = SidechainMatrix::empty(2);

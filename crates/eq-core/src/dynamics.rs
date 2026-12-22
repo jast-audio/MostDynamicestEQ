@@ -407,6 +407,11 @@ impl WeightingFilter {
 
     #[inline]
     pub fn process(&mut self, x: f64) -> f64 {
+        // Weighting::None has no stages and unity gain: the common unweighted detector path is a
+        // single branch pass-through.
+        if self.stages.is_empty() {
+            return x;
+        }
         let mut v = x;
         for (st, s) in self.stages.iter().zip(self.state.iter_mut()) {
             v = st.process(s, v);
@@ -623,16 +628,22 @@ impl Default for DynamicsParams {
 }
 
 /// One configured dynamics mode instance.
+///
+/// Sources of the sidechain matrix that neither weight the level path nor contribute to the audio
+/// mix (e.g. the fullband input with the default "Band" sidechain preset) are skipped entirely:
+/// their weighting filter, detector and dB conversion never run.
 #[derive(Clone, Debug)]
 pub struct DynamicsUnit {
     params: DynamicsParams,
     sample_rate: f64,
     level_weights: Vec<f64>,
     audio_gains: Vec<f64>,
+    /// Indices of matrix sources with a non-zero level weight or audio gain, in source order.
+    /// Fixed at construction with the matrix.
+    active_sources: Vec<usize>,
     level_offset_db: f64,
     level_filters: Vec<WeightingFilter>,
     level_detectors: Vec<Detector>,
-    audio_filter: WeightingFilter,
     audio_detector: Detector,
     ballistics: Ballistics,
     has_level: bool,
@@ -648,16 +659,22 @@ impl DynamicsUnit {
         let audio_gains: Vec<f64> = sources.iter().map(|s| s.audio_gain).collect();
         let has_level = level_weights.iter().any(|&w| w != 0.0);
         let has_audio = audio_gains.iter().any(|&g| g != 0.0);
+        let active_sources: Vec<usize> = sources
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.level_weight != 0.0 || s.audio_gain != 0.0)
+            .map(|(i, _)| i)
+            .collect();
         let level_detectors: Vec<Detector> = sources.iter().map(|s| Detector::new(s.level_detector, fs)).collect();
         Self {
             params,
             sample_rate: fs,
             level_weights,
             audio_gains,
+            active_sources,
             level_offset_db: matrix.level_offset_db(),
             level_filters: (0..n).map(|_| WeightingFilter::new(params.weighting, fs)).collect(),
             level_detectors,
-            audio_filter: WeightingFilter::new(params.weighting, fs),
             audio_detector: Detector::new(matrix.audio_detector(), fs),
             ballistics: Ballistics::new(params.attack_ms, params.release_ms, params.shape, fs),
             has_level,
@@ -680,7 +697,6 @@ impl DynamicsUnit {
         for d in &mut self.level_detectors {
             d.reset();
         }
-        self.audio_filter.reset();
         self.audio_detector.reset();
         self.ballistics.reset();
     }
@@ -696,7 +712,6 @@ impl DynamicsUnit {
             for f in &mut self.level_filters {
                 *f = WeightingFilter::new(params.weighting, fs);
             }
-            self.audio_filter = WeightingFilter::new(params.weighting, fs);
         }
         self.ballistics.set(params.attack_ms, params.release_ms, params.shape);
     }
@@ -718,7 +733,8 @@ impl DynamicsUnit {
     }
 
     /// Feed one sample per sidechain source and get the signed reduction `R` in dB
-    /// (positive = reduce, negative = boost), clamped to ±`max_range_db`.
+    /// (positive = reduce, negative = boost), clamped to ±`max_range_db`. Only sources with a
+    /// non-zero level weight or audio gain are evaluated (see [`Self::active_sources`]).
     #[inline]
     pub fn process(&mut self, sources: &[f64]) -> f64 {
         let n = self.level_weights.len();
@@ -726,16 +742,17 @@ impl DynamicsUnit {
         let mut sc_db = 0.0;
         let mut audio_sum = 0.0;
         let mut max_level = LEVEL_FLOOR_DB;
-        for i in 0..n {
+        for &i in &self.active_sources {
             let x = sources.get(i).copied().unwrap_or(0.0);
             let w = self.level_filters[i].process(x);
-            audio_sum += self.audio_gains[i] * w;
-            if self.has_level {
+            if self.has_audio {
+                audio_sum += self.audio_gains[i] * w;
+            }
+            let weight = self.level_weights[i];
+            if weight != 0.0 {
                 let level = self.level_detectors[i].process(w);
-                if self.level_weights[i] != 0.0 {
-                    max_level = max_level.max(level);
-                }
-                sc_db += self.level_weights[i] * level;
+                max_level = max_level.max(level);
+                sc_db += weight * level;
             }
         }
         if self.has_level {

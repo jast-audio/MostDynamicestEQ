@@ -11,9 +11,9 @@ use super::theme::lighten;
 use crate::params::{BandKindParam, BandParamSet};
 /// Fixed-width label column shared by the control rows so the controls line up even for long
 /// labels.
-const LABEL_COL_WIDTH: f32 = 80.0;
+const LABEL_COL_WIDTH: f32 = 64.0;
 /// Fixed-width, right-aligned value column for slider rows.
-const VALUE_COL_WIDTH: f32 = 72.0;
+const VALUE_COL_WIDTH: f32 = 64.0;
 
 /// Display precision class for slider values.
 #[derive(Clone, Copy)]
@@ -46,14 +46,13 @@ fn display_decimals(precision: Precision, value: f32) -> usize {
     }
 }
 
-pub(super) fn label_cell(ui: &mut egui::Ui, label: &str) {
+fn label_cell_styled(ui: &mut egui::Ui, label: &str, font_id: egui::FontId) {
     // Allocate the full column width and paint the label directly: child-UI helpers shrink the
     // allocated space to the text width, which would shift the slider rail left for short labels.
     let (rect, _) = ui.allocate_exact_size(
         Vec2::new(LABEL_COL_WIDTH, ui.spacing().interact_size.y),
         Sense::hover(),
     );
-    let font = egui::TextStyle::Body.resolve(ui.style());
     let color = if ui.is_enabled() {
         ui.visuals().text_color()
     } else {
@@ -63,9 +62,15 @@ pub(super) fn label_cell(ui: &mut egui::Ui, label: &str) {
         Pos2::new(rect.left(), rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        font,
+        font_id,
         color,
     );
+}
+
+static BODY_SMALL: egui::FontId = egui::FontId::proportional(11.0);
+
+pub(super) fn label_cell(ui: &mut egui::Ui, label: &str) {
+    label_cell_styled(ui, label, BODY_SMALL.clone());
 }
 
 /// One option of a [`choice_row`]: value, abbreviated button label, full tooltip text.
@@ -92,14 +97,23 @@ pub(super) fn compact_button_spacing(ui: &mut egui::Ui) {
 /// Row of side-by-side selectable text buttons for an enum-like control. Returns the newly picked
 /// value when the user selects a different option than `current`; each button's tooltip is the
 /// full label of the replaced dropdown. Buttons sit at half the normal horizontal spacing.
-pub(super) fn choice_row<T: Copy + PartialEq>(ui: &mut egui::Ui, label: &str, current: T, options: &[Choice<T>]) -> Option<T> {
+pub(super) fn choice_row<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    label: &str,
+    current: T,
+    options: &[Choice<T>],
+) -> Option<T> {
     let mut picked = None;
     ui.horizontal(|ui| {
         label_cell(ui, label);
         compact_button_spacing(ui);
         for &(value, short, tip) in options {
             let selected = value == current;
-            if toggle_button(ui, selected, short).on_hover_text(tip).clicked() && !selected {
+            if toggle_button(ui, selected, short)
+                .on_hover_text(tip)
+                .clicked()
+                && !selected
+            {
                 picked = Some(value);
             }
         }
@@ -114,7 +128,10 @@ pub(super) fn step_slope(options: &[f64], current: f64, dir: i32) -> f64 {
         return current;
     }
     let n = options.len() as i32;
-    let idx = options.iter().position(|s| (s - current).abs() < 1e-6).unwrap_or(0) as i32;
+    let idx = options
+        .iter()
+        .position(|s| (s - current).abs() < 1e-6)
+        .unwrap_or(0) as i32;
     options[(idx + dir).rem_euclid(n) as usize]
 }
 
@@ -122,8 +139,8 @@ pub(super) fn step_slope(options: &[f64], current: f64, dir: i32) -> f64 {
 /// and tighter spacing to the neighbours placed after it (so the arrow hugs its dropdown).
 pub(super) fn step_arrow(ui: &mut egui::Ui, glyph: &str, tip: &str) -> bool {
     ui.spacing_mut().button_padding.x = 2.0;
-    ui.spacing_mut().item_spacing.x = 2.0;
-    ui.add(egui::Button::new(glyph).small().corner_radius(0.0))
+    ui.spacing_mut().item_spacing.x = 4.0;
+    ui.add(egui::Button::new(glyph).small())
         .on_hover_text(tip)
         .clicked()
 }
@@ -131,7 +148,12 @@ pub(super) fn step_arrow(ui: &mut egui::Ui, glyph: &str, tip: &str) -> bool {
 /// Paint the frame of a selectable button-like widget: selected buttons are blue and get a
 /// slightly lighter background on hover; unselected buttons use the normal hover fill/border.
 /// Returns the foreground colour for the content.
-fn paint_toggle_frame(ui: &egui::Ui, rect: Rect, response: &egui::Response, selected: bool) -> Color32 {
+fn paint_toggle_frame(
+    ui: &egui::Ui,
+    rect: Rect,
+    response: &egui::Response,
+    selected: bool,
+) -> Color32 {
     let enabled = ui.is_enabled();
     let visuals = ui.style().interact_selectable(response, selected);
     let hovered = response.hovered() && enabled;
@@ -152,7 +174,12 @@ fn paint_toggle_frame(ui: &egui::Ui, rect: Rect, response: &egui::Response, sele
     let painter = ui.painter();
     painter.rect_filled(rect, visuals.corner_radius, bg);
     if visuals.bg_stroke.width > 0.0 {
-        painter.rect_stroke(rect, visuals.corner_radius, visuals.bg_stroke, egui::StrokeKind::Inside);
+        painter.rect_stroke(
+            rect,
+            visuals.corner_radius,
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
     }
     fg
 }
@@ -161,7 +188,9 @@ fn paint_toggle_frame(ui: &egui::Ui, rect: Rect, response: &egui::Response, sele
 /// background lightening that egui's built-in button does not provide.
 pub(super) fn toggle_button(ui: &mut egui::Ui, selected: bool, text: &str) -> egui::Response {
     let font = egui::TextStyle::Button.resolve(ui.style());
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
     let padding = ui.spacing().button_padding;
     let size = Vec2::new(
         galley.size().x + 2.0 * padding.x,
@@ -170,7 +199,10 @@ pub(super) fn toggle_button(ui: &mut egui::Ui, selected: bool, text: &str) -> eg
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let fg = paint_toggle_frame(ui, rect, &response, selected);
     ui.painter().galley(
-        Pos2::new(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0),
+        Pos2::new(
+            rect.center().x - galley.size().x / 2.0,
+            rect.center().y - galley.size().y / 2.0,
+        ),
         galley,
         fg,
     );
@@ -186,12 +218,39 @@ pub(super) fn trash_button(ui: &mut egui::Ui) -> egui::Response {
     let c = rect.center();
     let stroke = Stroke::new(1.5, fg);
     // Lid with a small handle.
-    painter.line_segment([Pos2::new(c.x - 4.5, c.y - 2.8), Pos2::new(c.x + 4.5, c.y - 2.8)], stroke);
-    painter.line_segment([Pos2::new(c.x - 1.8, c.y - 2.8), Pos2::new(c.x - 1.8, c.y - 4.6)], stroke);
-    painter.line_segment([Pos2::new(c.x + 1.8, c.y - 2.8), Pos2::new(c.x + 1.8, c.y - 4.6)], stroke);
-    painter.line_segment([Pos2::new(c.x - 1.8, c.y - 4.6), Pos2::new(c.x + 1.8, c.y - 4.6)], stroke);
+    painter.line_segment(
+        [
+            Pos2::new(c.x - 4.5, c.y - 2.8),
+            Pos2::new(c.x + 4.5, c.y - 2.8),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(c.x - 1.8, c.y - 2.8),
+            Pos2::new(c.x - 1.8, c.y - 4.6),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(c.x + 1.8, c.y - 2.8),
+            Pos2::new(c.x + 1.8, c.y - 4.6),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(c.x - 1.8, c.y - 4.6),
+            Pos2::new(c.x + 1.8, c.y - 4.6),
+        ],
+        stroke,
+    );
     // Body.
-    let body = Rect::from_min_max(Pos2::new(c.x - 3.4, c.y - 1.6), Pos2::new(c.x + 3.4, c.y + 5.2));
+    let body = Rect::from_min_max(
+        Pos2::new(c.x - 3.4, c.y - 1.6),
+        Pos2::new(c.x + 3.4, c.y + 5.2),
+    );
     painter.rect_stroke(body, 1.0, stroke, egui::StrokeKind::Middle);
     response
 }
@@ -306,10 +365,13 @@ pub(super) fn slider_row_with_range(
         // value field keeps its normal click-to-edit behaviour.
         let double_clicked = r.double_clicked()
             || ui.input(|i| {
-                i.pointer.button_double_clicked(egui::PointerButton::Primary)
+                i.pointer
+                    .button_double_clicked(egui::PointerButton::Primary)
                     && i.pointer.interact_pos().is_some_and(|p| r.rect.contains(p))
             });
-        if let Some(new_value) = slider_commit(double_clicked, r.changed(), v, param.default_plain_value()) {
+        if let Some(new_value) =
+            slider_commit(double_clicked, r.changed(), v, param.default_plain_value())
+        {
             set_f32(setter, param, new_value);
             v = new_value;
         }
@@ -452,8 +514,8 @@ pub(super) fn reset_band(setter: &ParamSetter, b: &BandParamSet, index: usize) {
 mod tests {
     use super::*;
     use crate::params::{
-        DetectorParam, DynamicsModeParam, KernelPresetParam, OversampleParam, PhaseModeParam, SaturationKindParam,
-        WeightingParam,
+        DetectorParam, DynamicsModeParam, KernelPresetParam, OversampleParam, PhaseModeParam,
+        SaturationKindParam, WeightingParam,
     };
     use eq_core::BandKind;
     #[test]
@@ -527,13 +589,39 @@ mod tests {
             )*};
         }
         check!(
-            enabled, kind, freq, gain, q, order,
-            dyn_on, dyn_mode, dyn_detector, dyn_rms_ms, dyn_weighting, dyn_threshold, dyn_ratio, dyn_knee,
-            dyn_attack, dyn_release, dyn_shape, dyn_range, dyn_src_own, dyn_src_full, dyn_offset,
-            sat_pre_drive, sat_pre_mix, sat_pre_trim,
-            sat_post_drive, sat_post_mix, sat_post_trim,
+            enabled,
+            kind,
+            freq,
+            gain,
+            q,
+            order,
+            dyn_on,
+            dyn_mode,
+            dyn_detector,
+            dyn_rms_ms,
+            dyn_weighting,
+            dyn_threshold,
+            dyn_ratio,
+            dyn_knee,
+            dyn_attack,
+            dyn_release,
+            dyn_shape,
+            dyn_range,
+            dyn_src_own,
+            dyn_src_full,
+            dyn_offset,
+            sat_pre_drive,
+            sat_pre_mix,
+            sat_pre_trim,
+            sat_post_drive,
+            sat_post_mix,
+            sat_post_trim,
         );
-        assert_eq!(ctx.writes.lock().unwrap().len(), 27, "every host parameter must be written");
+        assert_eq!(
+            ctx.writes.lock().unwrap().len(),
+            27,
+            "every host parameter must be written"
+        );
         // Persisted (non-parameter) mode settings are reset directly too.
         assert_eq!(b.phase(), PhaseModeParam::Minimum);
         assert_eq!(b.kernel(), KernelPresetParam::Balanced);
@@ -563,8 +651,14 @@ mod tests {
         });
         let label_to_first = rects[1].left() - rects[0].right();
         let first_to_second = rects[2].left() - rects[1].right();
-        assert!((label_to_first - 8.0).abs() < 1e-3, "label-to-button gap must not change: {label_to_first}");
-        assert!((first_to_second - 4.0).abs() < 1e-3, "button-to-button gap must be halved: {first_to_second}");
+        assert!(
+            (label_to_first - 8.0).abs() < 1e-3,
+            "label-to-button gap must not change: {label_to_first}"
+        );
+        assert!(
+            (first_to_second - 4.0).abs() < 1e-3,
+            "button-to-button gap must be halved: {first_to_second}"
+        );
     }
 
     #[test]
@@ -572,8 +666,16 @@ mod tests {
         let ladder: Vec<f64> = BandKind::Bell.slope_options();
         assert_eq!(ladder.first(), Some(&6.0));
         assert_eq!(ladder.last(), Some(&96.0));
-        assert_eq!(step_slope(&ladder, 6.0, -1), 96.0, "previous on the first step wraps to the last");
-        assert_eq!(step_slope(&ladder, 96.0, 1), 6.0, "next on the last step wraps to the first");
+        assert_eq!(
+            step_slope(&ladder, 6.0, -1),
+            96.0,
+            "previous on the first step wraps to the last"
+        );
+        assert_eq!(
+            step_slope(&ladder, 96.0, 1),
+            6.0,
+            "next on the last step wraps to the first"
+        );
         assert_eq!(step_slope(&ladder, 12.0, 1), 18.0);
         assert_eq!(step_slope(&ladder, 12.0, -1), 6.0);
         // An off-ladder value starts from the first step.
@@ -595,12 +697,32 @@ mod tests {
     #[test]
     fn slider_display_precision_follows_magnitude() {
         // Frequency / dB / timing: 0.01 below 100, 0.1 for 100..1000, 1 above.
-        for (v, want) in [(0.0, 2), (50.0, 2), (99.99, 2), (100.0, 1), (511.6, 1), (999.0, 1), (1000.0, 0), (12345.0, 0)] {
+        for (v, want) in [
+            (0.0, 2),
+            (50.0, 2),
+            (99.99, 2),
+            (100.0, 1),
+            (511.6, 1),
+            (999.0, 1),
+            (1000.0, 0),
+            (12345.0, 0),
+        ] {
             assert_eq!(display_decimals(Precision::General, v), want, "general {v}");
-            assert_eq!(display_decimals(Precision::General, -v), want, "general {v}");
+            assert_eq!(
+                display_decimals(Precision::General, -v),
+                want,
+                "general {v}"
+            );
         }
         // Q: 0.001 below 1, 0.01 above.
-        for (v, want) in [(0.1, 3), (0.707, 3), (0.999, 3), (1.0, 2), (2.5, 2), (30.0, 2)] {
+        for (v, want) in [
+            (0.1, 3),
+            (0.707, 3),
+            (0.999, 3),
+            (1.0, 2),
+            (2.5, 2),
+            (30.0, 2),
+        ] {
             assert_eq!(display_decimals(Precision::Q, v), want, "Q {v}");
         }
     }
@@ -624,7 +746,8 @@ mod tests {
             ] {
                 let row_width = ui.available_width();
                 let spacing = ui.spacing().item_spacing.x;
-                let rail = (row_width - LABEL_COL_WIDTH - VALUE_COL_WIDTH - 2.0 * spacing).max(40.0);
+                let rail =
+                    (row_width - LABEL_COL_WIDTH - VALUE_COL_WIDTH - 2.0 * spacing).max(40.0);
                 ui.horizontal(|ui| {
                     label_cell(ui, label);
                     ui.spacing_mut().slider_width = rail;
@@ -638,17 +761,34 @@ mod tests {
                         egui::UiBuilder::new()
                             .max_rect(value_rect)
                             .layout(egui::Layout::right_to_left(egui::Align::Center)),
-                        |ui| ui.add(egui::DragValue::new(&mut v).suffix(suffix).fixed_decimals(1)),
+                        |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut v)
+                                    .suffix(suffix)
+                                    .fixed_decimals(1),
+                            )
+                        },
                     );
-                    rows.push((label, slider.rect.left(), slider.rect.right(), r.inner.rect.right()));
+                    rows.push((
+                        label,
+                        slider.rect.left(),
+                        slider.rect.right(),
+                        r.inner.rect.right(),
+                    ));
                 });
             }
         });
         assert_eq!(rows.len(), 4);
         let (_, left0, right0, value0) = rows[0];
         for (label, left, right, value_right) in &rows {
-            assert!((left - left0).abs() < 0.01, "{label}: rail left {left} != {left0}");
-            assert!((right - right0).abs() < 0.01, "{label}: rail right {right} != {right0}");
+            assert!(
+                (left - left0).abs() < 0.01,
+                "{label}: rail left {left} != {left0}"
+            );
+            assert!(
+                (right - right0).abs() < 0.01,
+                "{label}: rail right {right} != {right0}"
+            );
             assert!(
                 (value_right - value0).abs() < 0.01,
                 "{label}: value right {value_right} != {value0}"
@@ -665,7 +805,10 @@ mod tests {
         ctx.memory_mut(|m| m.request_focus(widget_id));
         assert!(ctx.egui_wants_keyboard_input());
         release_transient_focus(&ctx);
-        assert!(!ctx.egui_wants_keyboard_input(), "focus on a non-text widget must be released");
+        assert!(
+            !ctx.egui_wants_keyboard_input(),
+            "focus on a non-text widget must be released"
+        );
 
         // An active text field (editing a slider's number) keeps focus so typing still works.
         let mut text = String::new();
@@ -683,7 +826,11 @@ mod tests {
         assert_eq!(ctx.memory(|m| m.focused()), Some(edit_id));
         assert!(ctx.text_edit_focused());
         release_transient_focus(&ctx);
-        assert_eq!(ctx.memory(|m| m.focused()), Some(edit_id), "text editing must keep the keyboard");
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(edit_id),
+            "text editing must keep the keyboard"
+        );
         assert!(ctx.egui_wants_keyboard_input());
 
         // Clicking a slider's number part to type a value must also keep focus (the DragValue
@@ -726,8 +873,14 @@ mod tests {
                 modifiers: egui::Modifiers::default(),
             }],
         );
-        assert!(ctx.text_edit_focused(), "clicking the number field must enter text editing");
+        assert!(
+            ctx.text_edit_focused(),
+            "clicking the number field must enter text editing"
+        );
         release_transient_focus(&ctx);
-        assert!(ctx.egui_wants_keyboard_input(), "number editing must keep the keyboard");
+        assert!(
+            ctx.egui_wants_keyboard_input(),
+            "number editing must keep the keyboard"
+        );
     }
 }

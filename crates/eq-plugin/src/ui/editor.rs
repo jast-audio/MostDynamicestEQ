@@ -3,20 +3,21 @@
 
 use std::sync::atomic::Ordering;
 
-use egui::{Align2, Color32, Vec2};
+use egui::Color32;
 use eq_core::params::TILT_MAX_GAIN_DB;
 use eq_core::BandKind;
 use nice_plug::context::gui::{GuiContext, ParamSetter};
 
 use super::theme::{band_color, COL_TEXT};
 use super::widgets::{
-    choice_row, choices, compact_button_spacing, headphones_button, label_cell, set_bool, set_enum, set_f32, set_i32,
-    slider_row, slider_row_with_range, step_arrow, step_slope, toggle_button, trash_button, Precision,
+    choice_row, choices, compact_button_spacing, headphones_button, label_cell, set_bool, set_enum,
+    set_f32, set_i32, slider_row, slider_row_with_range, step_arrow, step_slope, toggle_button,
+    trash_button, Precision,
 };
 use super::EqUi;
 use crate::params::{
-    BandKindParam, BandParamSet, DetectorParam, DynamicsModeParam, KernelPresetParam, OversampleParam, PhaseModeParam,
-    SaturationKindParam, ShapeParam, WeightingParam,
+    BandKindParam, BandParamSet, DetectorParam, DynamicsModeParam, KernelPresetParam,
+    OversampleParam, PhaseModeParam, SaturationKindParam, ShapeParam, WeightingParam,
 };
 /// Whether the Filter tab shows the Q slider: order-1 LP/HP and shelves are a single real pole
 /// with no resonance control, and tilt has no Q. Bell keeps Q at every order.
@@ -32,30 +33,32 @@ fn post_sat_warning(b: &BandParamSet) -> Option<&'static str> {
     match core.kind {
         BandKind::Bell => None,
         BandKind::LowPass | BandKind::HighPass => Some(
-            "Post-saturation on a minimum-phase LP/HP can sag or notch where the filter's full phase passes 180° at a matching drive level. Usable, but check the result; linear phase is immune.",
+            "Post-saturation on a minimum-phase LP/HP can sag or notch where the filter's full phase crosses 180°. Use with caution, switch to linear phase for more predictable behaviour.",
         ),
         BandKind::LowShelf | BandKind::HighShelf => {
             let risky = core.order() >= 3 || core.q > 1.0 || core.gain_db.abs() >= 6.0;
             if risky {
                 Some(
-                    "Post-saturation on a steep, high-Q or large-gain minimum-phase shelf can sag or notch when the 180° phase crossing sits at a matching magnitude. Usable, but check the result; linear phase is immune.",
+                    "Post-saturation on a steep, high-Q or large-gain minimum-phase shelf can sag or notch at 180° phase crossing. Use with caution, switch to linear phase for more predictable behaviour.",
                 )
             } else {
                 None
             }
         }
         BandKind::Tilt => Some(
-            "Post-saturation on a minimum-phase tilt can interact with its phase rotation around the pivot; check the result. Linear phase is immune.",
+            "Post-saturation on a minimum-phase tilt can interact with its phase rotation around the pivot. Use with caution, switch to linear phase for more predictable behaviour.",
         ),
     }
 }
 
-impl EqUi {    pub(super) fn draw_toolbar(&mut self, ui: &mut egui::Ui, gui_context: &GuiContext) {
+impl EqUi {
+    pub(super) fn draw_toolbar(&mut self, ui: &mut egui::Ui, gui_context: &GuiContext) {
         let setter = gui_context.param_setter();
         let focused = self.focused_enabled_band();
         let active = self.active_band_count();
         let focused_is_tilt =
             focused.is_some_and(|i| self.params.bands[i].kind.value().to_core() == BandKind::Tilt);
+
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("MostDynamicestEQ").strong().size(16.0));
             ui.separator();
@@ -75,7 +78,7 @@ impl EqUi {    pub(super) fn draw_toolbar(&mut self, ui: &mut egui::Ui, gui_cont
                 let r = ui
                     .add_enabled_ui(enabled, |ui| {
                         toggle_button(ui, self.solo_on, "S").on_hover_text(
-                            "Solo: bypass all other bands (combine with Δ to hear only this band's added signal)",
+                            "Solo: bypass all other bands (combine with Δ to hear only this band's changes)",
                         )
                     })
                     .inner;
@@ -99,9 +102,9 @@ impl EqUi {    pub(super) fn draw_toolbar(&mut self, ui: &mut egui::Ui, gui_cont
             {
                 let enabled = !self.audition_on;
                 let tip = if self.solo_on {
-                    "Δ (with Solo): listen only to the focused band's added signal"
+                    "Δ (with Solo): listen only to the focused band's changes"
                 } else {
-                    "Δ: processed output minus the dry input (all bands); combine with S for one band's added signal"
+                    "Δ: only the changes; combine with S for one band's changes"
                 };
                 let r = ui
                     .add_enabled_ui(enabled, |ui| toggle_button(ui, self.delta, "Δ").on_hover_text(tip))
@@ -116,7 +119,7 @@ impl EqUi {    pub(super) fn draw_toolbar(&mut self, ui: &mut egui::Ui, gui_cont
             ui.label(egui::RichText::new(format!("Latency: {latency} samples ({ms:.2} ms)")).small().color(COL_TEXT));
             ui.separator();
             if toggle_button(ui, self.analyzer_on, "Analyzer")
-                .on_hover_text("Overlay the input and output FFT spectra on the graph")
+                .on_hover_text("Show the spectrum analyzer")
                 .clicked()
             {
                 self.analyzer_on = !self.analyzer_on;
@@ -146,15 +149,14 @@ impl EqUi {    pub(super) fn draw_toolbar(&mut self, ui: &mut egui::Ui, gui_cont
     fn draw_band_editor(&mut self, ui: &mut egui::Ui, setter: &ParamSetter) {
         let Some(i) = self.selected else {
             ui.label("No band selected.");
-            ui.small("Double-click the graph to add a band, or click a handle / list entry to select one.");
+            ui.small("Double-click the graph to add a band.");
             return;
         };
         let b = &self.params.bands[i];
 
         let mut remove = false;
         // A band bypassed by Solo (not the soloed focused band) or switched off is greyed out.
-        let soloed_out = self.solo_on
-            && self.focused_enabled_band().is_some_and(|s| s != i);
+        let soloed_out = self.solo_on && self.focused_enabled_band().is_some_and(|s| s != i);
         ui.horizontal(|ui| {
             let mut on = b.enabled.value();
             if ui.checkbox(&mut on, "").changed() {
@@ -163,8 +165,16 @@ impl EqUi {    pub(super) fn draw_toolbar(&mut self, ui: &mut egui::Ui, gui_cont
                     self.drag = None;
                 }
             }
-            let title_color = if soloed_out || !b.enabled.value() { COL_TEXT } else { band_color(i) };
-            ui.label(egui::RichText::new(format!("Band {}", i + 1)).strong().color(title_color));
+            let title_color = if soloed_out || !b.enabled.value() {
+                COL_TEXT
+            } else {
+                band_color(i)
+            };
+            ui.label(
+                egui::RichText::new(format!("Band {}", i + 1))
+                    .strong()
+                    .color(title_color),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if trash_button(ui).on_hover_text("Remove band").clicked() {
                     remove = true;
@@ -174,10 +184,6 @@ impl EqUi {    pub(super) fn draw_toolbar(&mut self, ui: &mut egui::Ui, gui_cont
         if remove {
             self.remove_band(setter, i);
             return;
-        }
-
-        if !b.enabled.value() {
-            ui.small("This band is off. Enable it to edit; changing any control also turns it on.");
         }
 
         // Collapsible sections instead of tabs; open/closed state is remembered by egui.
@@ -201,9 +207,19 @@ impl EqUi {    pub(super) fn draw_toolbar(&mut self, ui: &mut egui::Ui, gui_cont
 
     fn draw_sat_slot(ui: &mut egui::Ui, setter: &ParamSetter, b: &BandParamSet, pre: bool) {
         let (kind_of, drive_p, mix_p, trim_p) = if pre {
-            (b.sat_pre_type(), &b.sat_pre_drive, &b.sat_pre_mix, &b.sat_pre_trim)
+            (
+                b.sat_pre_type(),
+                &b.sat_pre_drive,
+                &b.sat_pre_mix,
+                &b.sat_pre_trim,
+            )
         } else {
-            (b.sat_post_type(), &b.sat_post_drive, &b.sat_post_mix, &b.sat_post_trim)
+            (
+                b.sat_post_type(),
+                &b.sat_post_drive,
+                &b.sat_post_mix,
+                &b.sat_post_trim,
+            )
         };
         let options = choices(
             SaturationKindParam::ALL,
@@ -226,7 +242,7 @@ impl EqUi {    pub(super) fn draw_toolbar(&mut self, ui: &mut egui::Ui, gui_cont
             "Drive",
             " dB",
             Precision::General,
-            "Input drive into the nonlinearity, in dB.",
+            "Input drive into the nonlinearity, in dB",
             setter,
             drive_p,
         );
@@ -235,7 +251,7 @@ impl EqUi {    pub(super) fn draw_toolbar(&mut self, ui: &mut egui::Ui, gui_cont
             "Mix",
             "",
             Precision::General,
-            "Blend between clean (0) and saturated (1).",
+            "Blend between clean (0) and saturated (1)",
             setter,
             mix_p,
         );
@@ -244,7 +260,7 @@ impl EqUi {    pub(super) fn draw_toolbar(&mut self, ui: &mut egui::Ui, gui_cont
             "Trim",
             " dB",
             Precision::General,
-            "Output trim of the saturation branch, in dB.",
+            "Output trim after saturation, in dB",
             setter,
             trim_p,
         );
@@ -254,14 +270,12 @@ impl EqUi {    pub(super) fn draw_toolbar(&mut self, ui: &mut egui::Ui, gui_cont
         let b = &self.params.bands[i];
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Pre-filter saturation").strong());
-            ui.small("before the effect filter");
         });
         Self::draw_sat_slot(ui, setter, b, true);
         ui.add_space(8.0);
         ui.separator();
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Post-filter saturation").strong());
-            ui.small("after gain / depth");
         });
         Self::draw_sat_slot(ui, setter, b, false);
 
@@ -277,29 +291,43 @@ impl EqUi {    pub(super) fn draw_toolbar(&mut self, ui: &mut egui::Ui, gui_cont
         }
 
         // Oversampling only matters while at least one saturation slot is active.
-        if b.sat_pre_type() != SaturationKindParam::Off || b.sat_post_type() != SaturationKindParam::Off {
+        if b.sat_pre_type() != SaturationKindParam::Off
+            || b.sat_post_type() != SaturationKindParam::Off
+        {
             ui.add_space(8.0);
             ui.separator();
-            let os_options = choices(OversampleParam::ALL, OversampleParam::short_label, OversampleParam::label);
-            if let Some(os) = choice_row(ui, "Oversmpl", b.sat_os(), &os_options) {
+            let os_options = choices(
+                OversampleParam::ALL,
+                OversampleParam::short_label,
+                OversampleParam::label,
+            );
+            if let Some(os) = choice_row(ui, "Oversample", b.sat_os(), &os_options) {
                 b.set_sat_os(os);
             }
         }
     }
 
-    /// Filter tab: type, frequency, gain/tilt, Q, slope ladder, phase placeholder.
+    /// Filter tab: type, frequency, gain/tilt, Q, slope ladder, phase.
     fn draw_filter_tab(&mut self, ui: &mut egui::Ui, setter: &ParamSetter, i: usize) {
         let b = &self.params.bands[i];
 
         // --- Type ---------------------------------------------------------------------------
-        let kind_options = choices(BandKindParam::ALL, BandKindParam::short_label, BandKindParam::label);
+        let kind_options = choices(
+            BandKindParam::ALL,
+            BandKindParam::short_label,
+            BandKindParam::label,
+        );
         if let Some(kind) = choice_row(ui, "Type", b.kind.value(), &kind_options) {
             set_enum(setter, &b.kind, kind);
             // Tilt uses the gain control as the maximum tilt gain in dB.
             if kind == BandKindParam::Tilt {
                 let g = b.gain.value();
                 if g.abs() > TILT_MAX_GAIN_DB as f32 {
-                    set_f32(setter, &b.gain, g.clamp(-(TILT_MAX_GAIN_DB as f32), TILT_MAX_GAIN_DB as f32));
+                    set_f32(
+                        setter,
+                        &b.gain,
+                        g.clamp(-(TILT_MAX_GAIN_DB as f32), TILT_MAX_GAIN_DB as f32),
+                    );
                 }
             }
         }
@@ -312,7 +340,7 @@ impl EqUi {    pub(super) fn draw_toolbar(&mut self, ui: &mut egui::Ui, gui_cont
             "Frequency",
             " Hz",
             Precision::General,
-            "Centre frequency (bell / tilt pivot) or cutoff frequency.",
+            "",
             setter,
             &b.freq,
         );
@@ -324,22 +352,14 @@ impl EqUi {    pub(super) fn draw_toolbar(&mut self, ui: &mut egui::Ui, gui_cont
                 "Tilt",
                 " dB",
                 Precision::General,
-                "Tilt gain in dB: asymptotes ±gain around the pivot.",
+                "",
                 setter,
                 &b.gain,
                 -(TILT_MAX_GAIN_DB as f32),
                 TILT_MAX_GAIN_DB as f32,
             );
         } else if core_kind.uses_gain() {
-            slider_row(
-                ui,
-                "Gain",
-                " dB",
-                Precision::General,
-                "Static gain in dB (positive boosts, negative cuts).",
-                setter,
-                &b.gain,
-            );
+            slider_row(ui, "Gain", " dB", Precision::General, "", setter, &b.gain);
         }
 
         // --- Q ------------------------------------------------------------------------------
@@ -349,7 +369,7 @@ impl EqUi {    pub(super) fn draw_toolbar(&mut self, ui: &mut egui::Ui, gui_cont
                 "Q",
                 "",
                 Precision::Q,
-                "Q / resonance. 0.707 is neutral for LP/HP and shelves; sets the bell's half-gain width.",
+                "Q / resonance. 0.707 is neutral for LP/HP and shelves; sets the bell's half-gain width",
                 setter,
                 &b.q,
             );
@@ -387,18 +407,27 @@ impl EqUi {    pub(super) fn draw_toolbar(&mut self, ui: &mut egui::Ui, gui_cont
             });
         }
 
-        // --- Phase popout -------------------------------------------------------------------
+        // --- Phase --------------------------------------------------------------------------
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let phase = b.phase();
-            if ui
-                .button(format!("Phase: {}…", phase.label()))
-                .on_hover_text("Open the phase engine settings (minimum / linear phase, kernel preset)")
-                .clicked()
-            {
-                self.phase_popup = !self.phase_popup;
+        let phase = b.phase();
+        let phase_options = choices(
+            PhaseModeParam::ALL,
+            PhaseModeParam::short_label,
+            PhaseModeParam::label,
+        );
+        if let Some(p) = choice_row(ui, "Phase", phase, &phase_options) {
+            b.set_phase(p);
+        }
+        if phase == PhaseModeParam::Linear {
+            let kernel_options = choices(
+                KernelPresetParam::ALL,
+                KernelPresetParam::short_label,
+                KernelPresetParam::label,
+            );
+            if let Some(k) = choice_row(ui, "Quality", b.kernel(), &kernel_options) {
+                b.set_kernel(k);
             }
-        });
+        }
     }
 
     /// Dynamics tab: one gain-reduction (or depth-reduction) mode instance per band.
@@ -463,8 +492,13 @@ impl EqUi {    pub(super) fn draw_toolbar(&mut self, ui: &mut egui::Ui, gui_cont
         });
 
         // Detector and RMS window.
-        let det_options = choices(DetectorParam::ALL, DetectorParam::short_label, DetectorParam::label);
-        let det = choice_row(ui, "Detector", b.dyn_detector.value(), &det_options).unwrap_or(b.dyn_detector.value());
+        let det_options = choices(
+            DetectorParam::ALL,
+            DetectorParam::short_label,
+            DetectorParam::label,
+        );
+        let det = choice_row(ui, "Detector", b.dyn_detector.value(), &det_options)
+            .unwrap_or(b.dyn_detector.value());
         if det != b.dyn_detector.value() {
             set_enum(setter, &b.dyn_detector, det);
         }
@@ -481,7 +515,11 @@ impl EqUi {    pub(super) fn draw_toolbar(&mut self, ui: &mut egui::Ui, gui_cont
         }
 
         // Weighting.
-        let w_options = choices(WeightingParam::ALL, WeightingParam::short_label, WeightingParam::label);
+        let w_options = choices(
+            WeightingParam::ALL,
+            WeightingParam::short_label,
+            WeightingParam::label,
+        );
         if let Some(w) = choice_row(ui, "Weighting", b.dyn_weighting.value(), &w_options) {
             set_enum(setter, &b.dyn_weighting, w);
         }
@@ -568,7 +606,11 @@ impl EqUi {    pub(super) fn draw_toolbar(&mut self, ui: &mut egui::Ui, gui_cont
         };
         // Custom stays selected after clicking it even while the weights still equal a preset;
         // any non-preset weight combination is Custom regardless of the flag.
-        let source = if preset_source == 3 || self.sidechain_custom[i] { 3 } else { preset_source };
+        let source = if preset_source == 3 || self.sidechain_custom[i] {
+            3
+        } else {
+            preset_source
+        };
         let mut new_source = source;
         ui.horizontal(|ui| {
             label_cell(ui, "Source");
@@ -577,9 +619,17 @@ impl EqUi {    pub(super) fn draw_toolbar(&mut self, ui: &mut egui::Ui, gui_cont
                 (0, "Band", "Detect from the band's own signal"),
                 (1, "Full", "Detect from the fullband input"),
                 (2, "Rel", "Level-relative: fullband minus band"),
-                (3, "Custom", "Set the own-band and fullband weights manually"),
+                (
+                    3,
+                    "Custom",
+                    "Set the own-band and fullband weights manually",
+                ),
             ] {
-                if toggle_button(ui, source == idx, label).on_hover_text(tip).clicked() && source != idx {
+                if toggle_button(ui, source == idx, label)
+                    .on_hover_text(tip)
+                    .clicked()
+                    && source != idx
+                {
                     new_source = idx;
                     match idx {
                         0 => {
@@ -632,62 +682,6 @@ impl EqUi {    pub(super) fn draw_toolbar(&mut self, ui: &mut egui::Ui, gui_cont
             setter,
             &b.dyn_offset,
         );
-    }
-
-    pub(super) fn draw_phase_popup(&mut self, ctx: &egui::Context) {
-        if !self.phase_popup {
-            return;
-        }
-        let Some(i) = self.selected else {
-            self.phase_popup = false;
-            return;
-        };
-        let b = &self.params.bands[i];
-        let mut open = self.phase_popup;
-        // Open aligned to the top-right corner of the graph (closest to the Phase button in the
-        // side panel). `default_pos` only applies until the user drags the window.
-        let (pos, pivot) = match self.graph_rect {
-            Some(rect) => (rect.right_top() + Vec2::new(-10.0, 10.0), Align2::RIGHT_TOP),
-            None => (ctx.content_rect().right_top() + Vec2::new(-10.0, 10.0), Align2::RIGHT_TOP),
-        };
-        egui::Window::new("Phase engine")
-            .open(&mut open)
-            .resizable(false)
-            .collapsible(false)
-            .default_width(360.0)
-            .pivot(pivot)
-            .default_pos(pos)
-            .show(ctx, |ui| {
-                ui.label(egui::RichText::new(format!("Band {} — {}", i + 1, b.kind.value().label())).strong());
-                ui.add_space(4.0);
-
-                let phase = b.phase();
-                let phase_options = choices(PhaseModeParam::ALL, PhaseModeParam::short_label, PhaseModeParam::label);
-                if let Some(p) = choice_row(ui, "Phase", phase, &phase_options) {
-                    b.set_phase(p);
-                }
-
-                let kernel_options = choices(KernelPresetParam::ALL, KernelPresetParam::short_label, KernelPresetParam::label);
-                ui.add_enabled_ui(phase == PhaseModeParam::Linear, |ui| {
-                    if let Some(k) = choice_row(ui, "Quality", b.kernel(), &kernel_options) {
-                        b.set_kernel(k);
-                    }
-                });
-                ui.small("Fast / Balanced / High / Higher / Highest trade latency for a more accurate, sharper zero-phase FIR. The active linear-phase bands share the longest kernel length.");
-
-                ui.add_space(6.0);
-                ui.separator();
-                let latency = self.latency_samples();
-                let ms = latency as f64 * 1000.0 / self.sample_rate();
-                ui.label(egui::RichText::new(format!("Total reported latency: {latency} samples ({ms:.2} ms)")).strong());
-                ui.small("Linear-phase bands are processed after the minimum-phase chain by zero-phase FFT convolution. Static linear bands share one kernel; each dynamic linear band adds one kernel latency.");
-
-                if matches!(b.kind.value().to_core(), BandKind::LowPass | BandKind::HighPass) && phase == PhaseModeParam::Minimum {
-                    ui.add_space(4.0);
-                    ui.small("Low-pass/high-pass depth dynamics need Linear phase.");
-                }
-            });
-        self.phase_popup = open;
     }
 
     // -----------------------------------------------------------------------------------------

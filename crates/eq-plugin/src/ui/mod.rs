@@ -45,8 +45,6 @@ pub struct EqUi {
     menu_band: Option<usize>,
     /// Graph dB range (±).
     db_range: f32,
-    /// Placeholder popout for the phase engine.
-    phase_popup: bool,
     /// Last graph rectangle in screen coordinates (used to anchor the phase popout).
     graph_rect: Option<Rect>,
     /// Shared analyzer capture rings (audio → UI).
@@ -102,7 +100,6 @@ impl EqUi {
             drag_origin: None,
             menu_band: None,
             db_range: 12.0,
-            phase_popup: false,
             graph_rect: None,
             analyzer,
             audition,
@@ -123,7 +120,8 @@ impl EqUi {
     }
 
     fn sample_rate(&self) -> f64 {
-        f32::from_bits(self.sample_rate_bits.load(Ordering::Relaxed)).clamp(8_000.0, 768_000.0) as f64
+        f32::from_bits(self.sample_rate_bits.load(Ordering::Relaxed)).clamp(8_000.0, 768_000.0)
+            as f64
     }
 
     fn latency_samples(&self) -> u32 {
@@ -139,7 +137,9 @@ impl EqUi {
 
     /// Number of enabled bands.
     fn active_band_count(&self) -> usize {
-        (0..NUM_BANDS).filter(|&i| self.params.bands[i].enabled.value()).count()
+        (0..NUM_BANDS)
+            .filter(|&i| self.params.bands[i].enabled.value())
+            .count()
     }
 
     /// The focused band, if it is enabled. Solo and audition are locked to this band.
@@ -167,7 +167,8 @@ impl EqUi {
         if self.active_band_count() <= 1 || focused.is_none() {
             self.solo_on = false;
         }
-        let focused_is_tilt = focused.is_some_and(|i| self.params.bands[i].kind.value().to_core() == BandKind::Tilt);
+        let focused_is_tilt =
+            focused.is_some_and(|i| self.params.bands[i].kind.value().to_core() == BandKind::Tilt);
         if focused.is_none() || focused_is_tilt {
             self.audition_on = false;
         }
@@ -249,6 +250,9 @@ impl NiceEguiApp for EqUi {
             // Labels and hints are not selectable text.
             style.interaction.selectable_labels = false;
             style.interaction.multi_widget_text_select = false;
+            style.visuals.widgets.active.corner_radius = 3.0.into();
+            style.visuals.widgets.hovered.corner_radius = 3.0.into();
+            style.visuals.widgets.inactive.corner_radius = 2.0.into();
         });
         self.gui_context = Some(nice_gui_ctx);
         Ok(())
@@ -286,7 +290,6 @@ impl NiceEguiApp for EqUi {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().inner_margin(panel_margin))
             .show(ui, |ui| self.draw_graph(ui, &gui_context));
-        self.draw_phase_popup(ui.ctx());
         let any_dynamics = (0..NUM_BANDS).any(|i| {
             let b = &self.params.bands[i];
             b.enabled.value() && b.dyn_on.value()
@@ -294,7 +297,8 @@ impl NiceEguiApp for EqUi {
         // Publish button clicks made this frame and clear modes whose target became invalid.
         self.sync_listening_state();
         if any_dynamics || self.analyzer_on {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(33));
         }
         release_transient_focus(ui.ctx());
     }
@@ -330,7 +334,14 @@ mod tests {
     fn listening_modes_are_locked_to_focus_and_mutually_exclusive() {
         let make_ui = |enabled: [bool; 3]| -> (EqUi, Arc<EqParams>, Arc<AuditionState>) {
             let mut params = EqParams::default();
-            for (i, kind) in [BandKindParam::Bell, BandKindParam::Bell, BandKindParam::Tilt].into_iter().enumerate() {
+            for (i, kind) in [
+                BandKindParam::Bell,
+                BandKindParam::Bell,
+                BandKindParam::Tilt,
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 params.bands[i].enabled = BoolParam::new("On", enabled[i]);
                 params.bands[i].kind = EnumParam::new("Type", kind);
             }

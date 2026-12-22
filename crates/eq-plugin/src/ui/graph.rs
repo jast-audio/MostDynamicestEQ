@@ -4,8 +4,8 @@
 use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 use eq_core::params::{F_MAX, F_MIN, GAIN_MAX_DB, Q_MAX, Q_MIN, TILT_MAX_GAIN_DB};
 use eq_core::{
-    audition_design, depth_from_reduction, design_band, effective_tilt_db_oct, effective_value_db, BandKind,
-    BandParams as CoreBandParams, NEUTRAL_Q,
+    audition_design, depth_from_reduction, design_band, effective_tilt_db_oct, effective_value_db,
+    BandKind, BandParams as CoreBandParams, NEUTRAL_Q,
 };
 use nice_plug::context::gui::GuiContext;
 
@@ -56,7 +56,9 @@ impl Zone {
             kind,
             freq,
             gain_db: match kind {
-                BandKind::Bell | BandKind::LowShelf | BandKind::HighShelf => gain_db.clamp(-GAIN_MAX_DB, GAIN_MAX_DB),
+                BandKind::Bell | BandKind::LowShelf | BandKind::HighShelf => {
+                    gain_db.clamp(-GAIN_MAX_DB, GAIN_MAX_DB)
+                }
                 _ => 0.0,
             },
             q: NEUTRAL_Q,
@@ -67,7 +69,7 @@ impl Zone {
 }
 
 /// Selectable graph dB ranges (symmetric around 0 dB).
-const DB_RANGES: [f32; 4] = [12.0, 18.0, 24.0, 36.0];
+const DB_RANGES: [f32; 5] = [6.0, 12.0, 18.0, 24.0, 36.0];
 
 // Graph coordinate mapping
 // ---------------------------------------------------------------------------------------------
@@ -148,7 +150,11 @@ impl CurveCache {
     }
 
     fn insert(&mut self, band: usize, key: CurveKey, curve: Vec<f32>, dyn_label: Option<String>) {
-        self.entries[band] = Some(CachedCurve { key, curve, dyn_label });
+        self.entries[band] = Some(CachedCurve {
+            key,
+            curve,
+            dyn_label,
+        });
     }
 }
 
@@ -165,7 +171,13 @@ fn band_curve(
 ) -> (Vec<f32>, Option<String>) {
     if !dyn_active {
         let design = design_band(core, fs);
-        return (freqs.iter().map(|&f| design.response_db(f, fs) as f32).collect(), None);
+        return (
+            freqs
+                .iter()
+                .map(|&f| design.response_db(f, fs) as f32)
+                .collect(),
+            None,
+        );
     }
     match core.kind {
         BandKind::LowPass | BandKind::HighPass => {
@@ -201,7 +213,10 @@ fn band_curve(
             }
             .clamped();
             let design = design_band(&live_core, fs);
-            let curve: Vec<f32> = freqs.iter().map(|&f| design.response_db(f, fs) as f32).collect();
+            let curve: Vec<f32> = freqs
+                .iter()
+                .map(|&f| design.response_db(f, fs) as f32)
+                .collect();
             let delta = eff_value - core.gain_db;
             let label = if delta.abs() >= 0.05 {
                 Some(format!("Δ {:+.1} dB", delta))
@@ -235,7 +250,8 @@ fn handle_position(core: &CoreBandParams, rect: Rect, range: f32) -> Pos2 {
     Pos2::new(x, y)
 }
 
-impl EqUi {    pub(super) fn draw_graph(&mut self, ui: &mut egui::Ui, gui_context: &GuiContext) {
+impl EqUi {
+    pub(super) fn draw_graph(&mut self, ui: &mut egui::Ui, gui_context: &GuiContext) {
         let setter = gui_context.param_setter();
         let fs = self.sample_rate();
         let range = self.db_range;
@@ -259,7 +275,11 @@ impl EqUi {    pub(super) fn draw_graph(&mut self, ui: &mut egui::Ui, gui_contex
             .map(|i| F_MIN * (F_MAX / F_MIN).powf(i as f64 / n as f64))
             .collect();
 
-        let solo_target = if self.solo_on { self.focused_enabled_band() } else { None };
+        let solo_target = if self.solo_on {
+            self.focused_enabled_band()
+        } else {
+            None
+        };
         let audition_core: Option<CoreBandParams> = if self.audition_on {
             self.focused_enabled_band()
                 .map(|i| self.params.bands[i].to_core())
@@ -273,7 +293,10 @@ impl EqUi {    pub(super) fn draw_graph(&mut self, ui: &mut egui::Ui, gui_contex
         // the audition output on top of that.
         if let Some(core) = audition_core {
             if let Some(design) = audition_design(&core, fs) {
-                let mags: Vec<f32> = freqs.iter().map(|&f| design.response(f, fs).norm() as f32).collect();
+                let mags: Vec<f32> = freqs
+                    .iter()
+                    .map(|&f| design.response(f, fs).norm() as f32)
+                    .collect();
                 let peak = mags.iter().copied().fold(0.0f32, f32::max).max(1e-9);
                 for k in 0..n {
                     let m = 0.5 * (mags[k] + mags[k + 1]);
@@ -283,7 +306,10 @@ impl EqUi {    pub(super) fn draw_graph(&mut self, ui: &mut egui::Ui, gui_contex
                         let x0 = rect.left() + rect.width() * k as f32 / n as f32;
                         let x1 = rect.left() + rect.width() * (k + 1) as f32 / n as f32;
                         painter.rect_filled(
-                            Rect::from_min_max(Pos2::new(x0, rect.top()), Pos2::new(x1 + 0.5, rect.bottom())),
+                            Rect::from_min_max(
+                                Pos2::new(x0, rect.top()),
+                                Pos2::new(x1 + 0.5, rect.bottom()),
+                            ),
                             0.0,
                             Color32::from_black_alpha(alpha),
                         );
@@ -324,13 +350,23 @@ impl EqUi {    pub(super) fn draw_graph(&mut self, ui: &mut egui::Ui, gui_contex
                 fs_bits: fs.to_bits(),
                 points: freqs.len(),
                 live_r_bits: dyn_active.then(|| self.live_reduction(i).to_bits()),
-                max_range_bits: if dyn_active { max_range_db.to_bits() } else { 0 },
+                max_range_bits: if dyn_active {
+                    max_range_db.to_bits()
+                } else {
+                    0
+                },
             };
             let (curve, dyn_label) = match self.curves.get(i, key) {
                 Some(cached) => (cached.curve.clone(), cached.dyn_label.clone()),
                 None => {
-                    let (curve, dyn_label) =
-                        band_curve(&core, fs, &freqs, dyn_active, self.live_reduction(i), max_range_db);
+                    let (curve, dyn_label) = band_curve(
+                        &core,
+                        fs,
+                        &freqs,
+                        dyn_active,
+                        self.live_reduction(i),
+                        max_range_db,
+                    );
                     self.curves.insert(i, key, curve.clone(), dyn_label.clone());
                     (curve, dyn_label)
                 }
@@ -390,7 +426,11 @@ impl EqUi {    pub(super) fn draw_graph(&mut self, ui: &mut egui::Ui, gui_contex
                 let freq = x_to_freq(pos.x, rect).clamp(F_MIN, F_MAX);
                 set_f32(&setter, &b.freq, freq as f32);
                 if kind.uses_gain() || kind.uses_tilt() {
-                    let max = if kind.uses_tilt() { TILT_MAX_GAIN_DB as f32 } else { GAIN_MAX_DB as f32 };
+                    let max = if kind.uses_tilt() {
+                        TILT_MAX_GAIN_DB as f32
+                    } else {
+                        GAIN_MAX_DB as f32
+                    };
                     let gain = y_to_db(pos.y, rect, range).clamp(-max, max);
                     set_f32(&setter, &b.gain, gain);
                 } else if matches!(kind, BandKind::LowPass | BandKind::HighPass) {
@@ -410,7 +450,8 @@ impl EqUi {    pub(super) fn draw_graph(&mut self, ui: &mut egui::Ui, gui_contex
             if let Some(pos) = response.interact_pointer_pos() {
                 if hit(pos).is_none() && rect.contains(pos) {
                     let zone = zone_at(pos, rect);
-                    let core = zone.params(x_to_freq(pos.x, rect), y_to_db(pos.y, rect, range) as f64);
+                    let core =
+                        zone.params(x_to_freq(pos.x, rect), y_to_db(pos.y, rect, range) as f64);
                     if self.create_band(&core, &setter) {
                         created_here = true;
                     }
@@ -435,7 +476,12 @@ impl EqUi {    pub(super) fn draw_graph(&mut self, ui: &mut egui::Ui, gui_contex
             let solo_enabled = !self.audition_on;
             let _ = response.context_menu(|ui| {
                 ui.label(egui::RichText::new(format!("Band {}", i + 1)).strong());
-                if show_solo && solo_enabled && ui.button(if soloed { "Stop solo" } else { "Solo" }).clicked() {
+                if show_solo
+                    && solo_enabled
+                    && ui
+                        .button(if soloed { "Stop solo" } else { "Solo" })
+                        .clicked()
+                {
                     self.solo_on = !soloed;
                     ui.close();
                 }
@@ -450,12 +496,20 @@ impl EqUi {    pub(super) fn draw_graph(&mut self, ui: &mut egui::Ui, gui_contex
         }
 
         // Hover: handle or ghost zone.
-        let hover_pos = if response.dragged() { None } else { response.hover_pos().filter(|p| rect.contains(*p)) };
+        let hover_pos = if response.dragged() {
+            None
+        } else {
+            response.hover_pos().filter(|p| rect.contains(*p))
+        };
         let hover_handle = hover_pos.and_then(hit);
         let ghost = match (hover_pos, hover_handle) {
             (Some(pos), None) if !created_here => {
                 let zone = zone_at(pos, rect);
-                Some((pos, zone, zone.params(x_to_freq(pos.x, rect), y_to_db(pos.y, rect, range) as f64)))
+                Some((
+                    pos,
+                    zone,
+                    zone.params(x_to_freq(pos.x, rect), y_to_db(pos.y, rect, range) as f64),
+                ))
             }
             _ => None,
         };
@@ -499,7 +553,12 @@ impl EqUi {    pub(super) fn draw_graph(&mut self, ui: &mut egui::Ui, gui_contex
                 .curve
                 .iter()
                 .enumerate()
-                .map(|(k, &db)| Pos2::new(rect.left() + rect.width() * k as f32 / n as f32, db_to_y(db, rect, range)))
+                .map(|(k, &db)| {
+                    Pos2::new(
+                        rect.left() + rect.width() * k as f32 / n as f32,
+                        db_to_y(db, rect, range),
+                    )
+                })
                 .collect();
             painter.add(Shape::line(pts, Stroke::new(width, color)));
         }
@@ -508,7 +567,12 @@ impl EqUi {    pub(super) fn draw_graph(&mut self, ui: &mut egui::Ui, gui_contex
         let pts: Vec<Pos2> = overall
             .iter()
             .enumerate()
-            .map(|(k, &db)| Pos2::new(rect.left() + rect.width() * k as f32 / n as f32, db_to_y(db, rect, range)))
+            .map(|(k, &db)| {
+                Pos2::new(
+                    rect.left() + rect.width() * k as f32 / n as f32,
+                    db_to_y(db, rect, range),
+                )
+            })
             .collect();
         painter.add(Shape::line(pts, Stroke::new(2.4, COL_OVERALL)));
 
@@ -519,12 +583,23 @@ impl EqUi {    pub(super) fn draw_graph(&mut self, ui: &mut egui::Ui, gui_contex
             let pts: Vec<Pos2> = freqs
                 .iter()
                 .enumerate()
-                .map(|(k, &f)| Pos2::new(rect.left() + rect.width() * k as f32 / n as f32, db_to_y(design.response_db(f, fs) as f32, rect, range)))
+                .map(|(k, &f)| {
+                    Pos2::new(
+                        rect.left() + rect.width() * k as f32 / n as f32,
+                        db_to_y(design.response_db(f, fs) as f32, rect, range),
+                    )
+                })
                 .collect();
             painter.add(Shape::line(pts, Stroke::new(1.6, ghost_color)));
             let hp = handle_position(&core, rect, range);
             painter.circle_stroke(hp, 7.0, Stroke::new(1.6, ghost_color));
-            painter.text(hp + Vec2::new(11.0, -11.0), Align2::LEFT_BOTTOM, format!("Double-click: {}", zone.label()), FontId::proportional(11.0), ghost_color);
+            painter.text(
+                hp + Vec2::new(11.0, -11.0),
+                Align2::LEFT_BOTTOM,
+                format!("Double-click: {}", zone.label()),
+                FontId::proportional(11.0),
+                ghost_color,
+            );
             let _ = pos;
         }
 
@@ -534,9 +609,17 @@ impl EqUi {    pub(super) fn draw_graph(&mut self, ui: &mut egui::Ui, gui_contex
         for v in &views {
             let selected = self.selected == Some(v.index);
             let hovered = hover_handle == Some(v.index);
-            let r = if selected || hovered { HANDLE_RADIUS_ACTIVE } else { HANDLE_RADIUS };
+            let r = if selected || hovered {
+                HANDLE_RADIUS_ACTIVE
+            } else {
+                HANDLE_RADIUS
+            };
             if v.inactive {
-                painter.circle_filled(v.handle, r, Color32::from_rgba_unmultiplied(22, 24, 28, 190));
+                painter.circle_filled(
+                    v.handle,
+                    r,
+                    Color32::from_rgba_unmultiplied(22, 24, 28, 190),
+                );
                 painter.circle_stroke(v.handle, r, Stroke::new(1.6, v.color.gamma_multiply(0.5)));
                 painter.text(
                     v.handle,
@@ -553,7 +636,18 @@ impl EqUi {    pub(super) fn draw_graph(&mut self, ui: &mut egui::Ui, gui_contex
                     Color32::from_rgba_unmultiplied(v.color.r(), v.color.g(), v.color.b(), 128)
                 };
                 painter.circle_filled(v.handle, r, fill);
-                painter.circle_stroke(v.handle, r, Stroke::new(1.4, if selected { COL_OVERALL } else { Color32::from_black_alpha(160) }));
+                painter.circle_stroke(
+                    v.handle,
+                    r,
+                    Stroke::new(
+                        1.4,
+                        if selected {
+                            COL_OVERALL
+                        } else {
+                            Color32::from_black_alpha(160)
+                        },
+                    ),
+                );
                 painter.text(
                     v.handle,
                     Align2::CENTER_CENTER,
@@ -573,7 +667,11 @@ impl EqUi {    pub(super) fn draw_graph(&mut self, ui: &mut egui::Ui, gui_contex
             };
             let selected = self.selected == Some(v.index);
             let hovered = hover_handle == Some(v.index);
-            let r = if selected || hovered { HANDLE_RADIUS_ACTIVE } else { HANDLE_RADIUS };
+            let r = if selected || hovered {
+                HANDLE_RADIUS_ACTIVE
+            } else {
+                HANDLE_RADIUS
+            };
             let x = v.handle.x.clamp(rect.left() + 42.0, rect.right() - 42.0);
             let (pos, align) = if v.handle.y - (r + 18.0) > rect.top() + 10.0 {
                 (Pos2::new(x, v.handle.y - r - 5.0), Align2::CENTER_BOTTOM)
@@ -584,7 +682,12 @@ impl EqUi {    pub(super) fn draw_graph(&mut self, ui: &mut egui::Ui, gui_contex
         }
 
         // Border.
-        painter.rect_stroke(rect, 0.0, Stroke::new(1.0, COL_GRID_STRONG), egui::StrokeKind::Inside);
+        painter.rect_stroke(
+            rect,
+            0.0,
+            Stroke::new(1.0, COL_GRID_STRONG),
+            egui::StrokeKind::Inside,
+        );
 
         // Graph dB-range dropdown in the top-left corner of the graph: a compact transparent
         // control with a slightly lighter border that doubles as the top axis label. Options omit
@@ -608,7 +711,7 @@ impl EqUi {    pub(super) fn draw_graph(&mut self, ui: &mut egui::Ui, gui_contex
                 ui.spacing_mut().button_padding = Vec2::new(4.0, 1.0);
                 egui::ComboBox::from_id_salt("db_range")
                     .selected_text(format!("±{:.0}", new_range))
-                    .width(46.0)
+                    .width(48.0)
                     .show_ui(ui, |ui| {
                         for r in DB_RANGES {
                             ui.selectable_value(&mut new_range, r, format!("±{r:.0}"));
@@ -621,26 +724,56 @@ impl EqUi {    pub(super) fn draw_graph(&mut self, ui: &mut egui::Ui, gui_contex
     fn draw_grid(&self, painter: &egui::Painter, rect: Rect, range: f32) {
         let font = FontId::proportional(10.0);
         // Frequency lines and labels.
-        for &f in &[20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0] {
+        for &f in &[
+            20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0,
+        ] {
             let x = freq_to_x(f, rect);
-            painter.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], Stroke::new(1.0, COL_GRID));
-            let label = if f >= 1000.0 { format!("{:.0}k", f / 1000.0) } else { format!("{f:.0}") };
-            painter.text(Pos2::new(x + 3.0, rect.bottom() - 3.0), Align2::LEFT_BOTTOM, label, font.clone(), COL_TEXT);
+            painter.line_segment(
+                [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+                Stroke::new(1.0, COL_GRID),
+            );
+            let label = if f >= 1000.0 {
+                format!("{:.0}k", f / 1000.0)
+            } else {
+                format!("{f:.0}")
+            };
+            painter.text(
+                Pos2::new(x + 3.0, rect.bottom() - 3.0),
+                Align2::LEFT_BOTTOM,
+                label,
+                font.clone(),
+                COL_TEXT,
+            );
         }
-        // dB lines: 3 dB steps for the ±12 and ±18 ranges (twice the lines), 6 dB otherwise;
-        // 0 dB is emphasised.
-        let step = if range <= 18.0 { 3.0f32 } else { 6.0f32 };
+        // dB lines: steps depending on scale. 0 dB is emphasised.
+        let step = match range {
+            0.0..12.0 => 2.0f32,
+            12.0..24.00 => 3.0f32,
+            _ => 6.0f32,
+        };
         let mut db = -range.floor();
         while db <= range {
             let y = db_to_y(db, rect, range);
             let strong = db.abs() < 0.01;
-            painter.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], Stroke::new(if strong { 1.4 } else { 1.0 }, if strong { COL_GRID_STRONG } else { COL_GRID }));
+            painter.line_segment(
+                [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+                Stroke::new(
+                    if strong { 1.4 } else { 1.0 },
+                    if strong { COL_GRID_STRONG } else { COL_GRID },
+                ),
+            );
             // Skip the extreme lines: the bottom-left corner is where the first frequency label
             // ("20") sits, and the top-left corner holds the range dropdown (which also labels
             // the top of the axis). This keeps the X and Y axis labels from overlapping.
             let extreme = db <= -range + 0.01 || db >= range - 0.01;
             if !extreme {
-                painter.text(Pos2::new(rect.left() + 4.0, y - 1.0), Align2::LEFT_BOTTOM, format!("{db:+.0}"), font.clone(), COL_TEXT);
+                painter.text(
+                    Pos2::new(rect.left() + 4.0, y - 1.0),
+                    Align2::LEFT_BOTTOM,
+                    format!("{db:+.0}"),
+                    font.clone(),
+                    COL_TEXT,
+                );
             }
             db += step;
         }
@@ -655,7 +788,10 @@ mod tests {
     }
 
     fn at(rect: Rect, fx: f32, fy: f32) -> Pos2 {
-        Pos2::new(rect.left() + fx * rect.width(), rect.top() + fy * rect.height())
+        Pos2::new(
+            rect.left() + fx * rect.width(),
+            rect.top() + fy * rect.height(),
+        )
     }
 
     #[test]

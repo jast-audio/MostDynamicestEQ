@@ -88,13 +88,6 @@ impl Zone {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    Filter,
-    Dynamics,
-    Saturation,
-}
-
 fn post_sat_warning(b: &BandParamSet) -> Option<&'static str> {
     if b.sat_post_type() == SaturationKindParam::Off || b.phase() == PhaseModeParam::Linear {
         return None;
@@ -346,8 +339,6 @@ pub struct EqUi {
     /// Per-band live dynamics reduction `R` in dB (f32 bits), shared with the audio thread.
     live_reduction_bits: Arc<Vec<AtomicU32>>,
     gui_context: Option<GuiContext>,
-    /// Which editor tab is shown for the focused band.
-    tab: Tab,
     /// Focused band.
     selected: Option<usize>,
     /// Band currently being dragged.
@@ -408,7 +399,6 @@ impl EqUi {
             latency_bits,
             live_reduction_bits,
             gui_context: None,
-            tab: Tab::Filter,
             selected: None,
             drag: None,
             drag_origin: None,
@@ -901,24 +891,20 @@ impl EqUi {
             return;
         }
 
-        ui.horizontal(|ui| {
-            for (tab, label) in [(Tab::Filter, "Filter"), (Tab::Dynamics, "Dynamics"), (Tab::Saturation, "Saturation")] {
-                if toggle_button(ui, self.tab == tab, label).clicked() {
-                    self.tab = tab;
-                }
-            }
-        });
-        ui.add_space(4.0);
-
         if !b.enabled.value() {
             ui.small("This band is off. Enable it to edit; changing any control also turns it on.");
         }
 
-        match self.tab {
-            Tab::Filter => self.draw_filter_tab(ui, setter, i),
-            Tab::Dynamics => self.draw_dynamics_tab(ui, setter, i),
-            Tab::Saturation => self.draw_saturation_tab(ui, setter, i),
-        }
+        // Collapsible sections instead of tabs; open/closed state is remembered by egui.
+        egui::CollapsingHeader::new(egui::RichText::new("Filter").strong())
+            .default_open(true)
+            .show(ui, |ui| self.draw_filter_tab(ui, setter, i));
+        egui::CollapsingHeader::new(egui::RichText::new("Dynamics").strong())
+            .default_open(true)
+            .show(ui, |ui| self.draw_dynamics_tab(ui, setter, i));
+        egui::CollapsingHeader::new(egui::RichText::new("Saturation").strong())
+            .default_open(true)
+            .show(ui, |ui| self.draw_saturation_tab(ui, setter, i));
     }
 
     fn draw_sat_slot(ui: &mut egui::Ui, setter: &ParamSetter, b: &BandParamSet, pre: bool) {
@@ -939,34 +925,35 @@ impl EqUi {
                 b.set_sat_post_type(kind);
             }
         }
-        let active = kind_of != SaturationKindParam::Off;
-        ui.add_enabled_ui(active, |ui| {
-            slider_row(
-                ui,
-                "Drive",
-                drive_p.value(),
-                -24.0..=36.0,
-                false,
-                " dB",
-                1,
-                "Input drive into the nonlinearity, in dB.",
-                setter,
-                drive_p,
-            );
-            slider_row(ui, "Mix", mix_p.value(), 0.0..=1.0, false, "", 2, "Blend between clean (0) and saturated (1).", setter, mix_p);
-            slider_row(
-                ui,
-                "Trim",
-                trim_p.value(),
-                -24.0..=24.0,
-                false,
-                " dB",
-                1,
-                "Output trim of the saturation branch, in dB.",
-                setter,
-                trim_p,
-            );
-        });
+        // Hide drive/mix/trim while the slot is Off.
+        if kind_of == SaturationKindParam::Off {
+            return;
+        }
+        slider_row(
+            ui,
+            "Drive",
+            drive_p.value(),
+            -24.0..=36.0,
+            false,
+            " dB",
+            1,
+            "Input drive into the nonlinearity, in dB.",
+            setter,
+            drive_p,
+        );
+        slider_row(ui, "Mix", mix_p.value(), 0.0..=1.0, false, "", 2, "Blend between clean (0) and saturated (1).", setter, mix_p);
+        slider_row(
+            ui,
+            "Trim",
+            trim_p.value(),
+            -24.0..=24.0,
+            false,
+            " dB",
+            1,
+            "Output trim of the saturation branch, in dB.",
+            setter,
+            trim_p,
+        );
     }
 
     fn draw_saturation_tab(&mut self, ui: &mut egui::Ui, setter: &ParamSetter, i: usize) {
@@ -995,11 +982,14 @@ impl EqUi {
             ui.small(msg);
         }
 
-        ui.add_space(8.0);
-        ui.separator();
-        let os_options = choices(OversampleParam::ALL, OversampleParam::short_label, OversampleParam::label);
-        if let Some(os) = choice_row(ui, "Oversampling", b.sat_os(), &os_options) {
-            b.set_sat_os(os);
+        // Oversampling only matters while at least one saturation slot is active.
+        if b.sat_pre_type() != SaturationKindParam::Off || b.sat_post_type() != SaturationKindParam::Off {
+            ui.add_space(8.0);
+            ui.separator();
+            let os_options = choices(OversampleParam::ALL, OversampleParam::short_label, OversampleParam::label);
+            if let Some(os) = choice_row(ui, "Oversampling", b.sat_os(), &os_options) {
+                b.set_sat_os(os);
+            }
         }
     }
 
@@ -1133,17 +1123,20 @@ impl EqUi {
         let kind = b.kind.value().to_core();
         let is_depth = matches!(kind, BandKind::LowPass | BandKind::HighPass);
 
+        let mut on = b.dyn_on.value();
+        if ui.checkbox(&mut on, "Enable dynamics").changed() {
+            set_bool(setter, &b.dyn_on, on);
+        }
+        // Hide all sub-controls while dynamics are off.
+        if !on {
+            return;
+        }
         if is_depth {
             if b.phase() == PhaseModeParam::Linear {
                 ui.small("Depth dynamics (linear phase): R ≥ 0 modulates depth d = 1 − 10^(−R/20); the band starts flat and deepens. Cut-only.");
             } else {
                 ui.small("LP/HP dynamics require Linear phase. Select Linear phase in the Filter tab phase controls; in minimum phase this band stays a static filter.");
             }
-        }
-
-        let mut on = b.dyn_on.value();
-        if ui.checkbox(&mut on, "Enable dynamics").changed() {
-            set_bool(setter, &b.dyn_on, on);
         }
         ui.add_space(4.0);
 

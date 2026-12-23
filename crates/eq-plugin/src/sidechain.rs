@@ -72,6 +72,7 @@ pub struct SidechainSourceBank {
     band_enabled: [bool; NUM_BANDS],
     full_eq_taps: Vec<Option<Tap>>,
     full_eq_needed: bool,
+    any_band_needed: bool,
 }
 
 impl SidechainSourceBank {
@@ -87,6 +88,7 @@ impl SidechainSourceBank {
             band_enabled: [false; NUM_BANDS],
             full_eq_taps: (0..NUM_BANDS).map(|_| None).collect(),
             full_eq_needed: false,
+            any_band_needed: false,
         }
     }
 
@@ -101,6 +103,7 @@ impl SidechainSourceBank {
         self.band_needed = [false; NUM_BANDS];
         self.band_enabled = [false; NUM_BANDS];
         self.full_eq_needed = false;
+        self.any_band_needed = false;
     }
 
     /// Update referenced sources and their static designs for this block.
@@ -127,11 +130,23 @@ impl SidechainSourceBank {
                 }
             }
         }
+        for b in 0..NUM_BANDS {
+            if band_needed[b] && !self.band_needed[b] {
+                // History wasn't updated while this source was unused: start clean instead of
+                // exposing stale samples once it becomes active.
+                // band_hist layout is (channel * NUM_BANDS + band).
+                for ch in 0..2 {
+                    let base = (ch * NUM_BANDS + b) * SOURCE_HIST_LEN;
+                    self.band_hist[base..base + SOURCE_HIST_LEN].fill(0.0);
+                }
+            }
+        }
         self.band_needed = band_needed;
         for b in 0..NUM_BANDS {
             self.band_enabled[b] = inputs[b].enabled;
         }
         self.full_eq_needed = full_eq_needed;
+        self.any_band_needed = band_needed.iter().any(|&n| n);
 
         for b in 0..NUM_BANDS {
             let tap = &mut self.band_taps[b];
@@ -172,16 +187,22 @@ impl SidechainSourceBank {
             0.0
         };
         self.full_eq_hist[ch * SOURCE_HIST_LEN + p] = eq;
-        for b in 0..NUM_BANDS {
-            let out = if self.band_enabled[b] {
-                match self.band_taps[b].as_mut() {
-                    Some(tap) if self.band_needed[b] => tap.procs[ch].process(ch, full),
-                    _ => 0.0,
+        if self.any_band_needed {
+            for b in 0..NUM_BANDS {
+                if !self.band_needed[b] {
+                    // Needed bands only; unneeded slots are never read until re-synced.
+                    continue;
                 }
-            } else {
-                0.0
-            };
-            self.band_hist[(ch * NUM_BANDS + b) * SOURCE_HIST_LEN + p] = out;
+                let out = if self.band_enabled[b] {
+                    match self.band_taps[b].as_mut() {
+                        Some(tap) => tap.procs[ch].process(ch, full),
+                        None => 0.0,
+                    }
+                } else {
+                    0.0
+                };
+                self.band_hist[(ch * NUM_BANDS + b) * SOURCE_HIST_LEN + p] = out;
+            }
         }
     }
 
@@ -210,12 +231,14 @@ impl SidechainSourceBank {
         out[SC_SRC_FULL] = Self::read(&self.full_hist, ch, pos, delay);
         out[SC_SRC_FULL_EQ] = Self::read(&self.full_eq_hist, ch, pos, delay);
         out[SC_SRC_EXT] = Self::read(&self.ext_hist, ch, pos, delay);
-        let d = delay.min(SOURCE_HIST_LEN - 1);
-        let i = (pos + SOURCE_HIST_LEN - d) % SOURCE_HIST_LEN;
-        for b in 0..NUM_BANDS {
-            if self.band_enabled[b] && self.band_needed[b] {
-                out[SC_BAND_BASE + b] =
-                    self.band_hist[(ch * NUM_BANDS + b) * SOURCE_HIST_LEN + i];
+        if self.any_band_needed {
+            let d = delay.min(SOURCE_HIST_LEN - 1);
+            let i = (pos + SOURCE_HIST_LEN - d) % SOURCE_HIST_LEN;
+            for b in 0..NUM_BANDS {
+                if self.band_enabled[b] && self.band_needed[b] {
+                    out[SC_BAND_BASE + b] =
+                        self.band_hist[(ch * NUM_BANDS + b) * SOURCE_HIST_LEN + i];
+                }
             }
         }
     }

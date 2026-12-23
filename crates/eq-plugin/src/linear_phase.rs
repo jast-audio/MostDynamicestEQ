@@ -387,9 +387,13 @@ impl LinearEngine {
                 }
             }
             state.active_linear = active_linear;
-            state.core = input.core;
-            state.snap = input.snap;
             state.dyn_active = active_linear && input.dyn_on;
+            if active_linear {
+                state.core = input.core;
+                if input.dyn_on {
+                    state.snap = input.snap;
+                }
+            }
 
             if state.sat.pre.kind != input.sat.pre.kind && state.sat.pre.is_active() {
                 for s in &mut state.pre_sat {
@@ -405,7 +409,7 @@ impl LinearEngine {
 
             if state.dyn_active {
                 state.dynamics.sync(&input.snap, fs);
-            } else {
+            } else if !state.dynamics.is_inactive() {
                 state.dynamics.clear();
             }
         }

@@ -254,7 +254,12 @@ impl BandSlot {
     fn sync_dynamics(&mut self, active: bool, dyn_on: bool, snap: &DynSnap, core: &CoreBandParams, sample_rate: f64) -> bool {
         let eligible = active && dyn_on && matches!(core.kind, BandKind::Bell | BandKind::LowShelf | BandKind::HighShelf | BandKind::Tilt);
         if !eligible {
-            self.clear_dynamics();
+            if self.detector_core.is_some()
+                || self.gain_filter.is_some()
+                || !self.dynamics.is_inactive()
+            {
+                self.clear_dynamics();
+            }
             return false;
         }
         // Own-band detector reference: a fixed +6 dB version of the band. For a bell/shelf its
@@ -323,6 +328,9 @@ pub struct EqPlugin {
     /// Latency-aligned dry input delay used while delta listening is active.
     delta_delay: DelayRing,
     delta_was_on: bool,
+    /// True after a block with no enabled bands has synced all engines to idle. Lets completely
+    /// empty plugin instances bypass the per-block snapshot/linear sync work.
+    idle_ready: bool,
     /// Audition (headphones) min-phase filter for the focused band and its key.
     audition_iir: Option<(CoreBandParams, BandProcessor)>,
     /// Audition zero-phase FIR filter for a linear-phase band and its key.
@@ -353,6 +361,7 @@ impl Default for EqPlugin {
             audition: Arc::new(AuditionState::new()),
             delta_delay: DelayRing::new(),
             delta_was_on: false,
+            idle_ready: false,
             audition_iir: None,
             audition_fir: None,
             audition_delay: DelayRing::new(),
@@ -404,15 +413,22 @@ impl EqPlugin {
     /// saturation). The same snapshot feeds the minimum-phase chain, the linear-phase engine
     /// and the reference latency, so all three see identical inputs.
     fn snapshot(&self) -> [BandInput; NUM_BANDS] {
+        let off = BandInput::default();
         std::array::from_fn(|i| {
             let b = &self.params.bands[i];
-            let snap = b.dynamics_snapshot();
+            if !b.enabled.value() {
+                return off;
+            }
+            let dyn_on = b.dyn_on.value();
+            // Only read the persisted dynamics/sidechain matrix when dynamics are enabled; a
+            // disabled band needs none of the heavy per-contributor atomic loads.
+            let snap = if dyn_on { b.dynamics_snapshot() } else { DynSnap::default() };
             BandInput {
-                enabled: b.enabled.value(),
+                enabled: true,
                 phase: b.phase().to_core(),
                 kernel: b.kernel().to_core(),
                 core: b.to_core(),
-                dyn_on: snap.on,
+                dyn_on,
                 snap,
                 sat: SatBandSnap {
                     pre: b.pre_sat(),
@@ -490,6 +506,7 @@ impl Plugin for EqPlugin {
         self.sources.reset();
         self.delta_delay.reset(0);
         self.delta_was_on = false;
+        self.idle_ready = false;
         self.audition_iir = None;
         self.audition_fir = None;
         self.audition_delay.reset(0);
@@ -522,6 +539,7 @@ impl Plugin for EqPlugin {
             self.delta_delay.reset(delay_len);
         }
         self.delta_was_on = false;
+        self.idle_ready = false;
         self.audition_iir = None;
         self.audition_fir = None;
         self.audition_delay.reset(0);
@@ -659,34 +677,46 @@ impl Plugin for EqPlugin {
             _ => (None, false),
         };
 
+        // Completely empty instance: once the engines have been synced to idle, skip the whole
+        // per-block snapshot/sync path (the editor's parameter polling keeps bands enabled flags
+        // live, so enabling a band on a later block drops back into the full path).
+        let any_enabled = self.params.bands.iter().any(|b| b.enabled.value());
+        if !any_enabled && !delta_on && self.idle_ready {
+            return self.finish_passthrough(analyzer_on, channels, num_channels, samples);
+        }
+        if any_enabled || delta_on {
+            self.idle_ready = false;
+        }
+
         // One parameter snapshot for the whole block, split into the minimum-phase IIR chain and
         // the linear-phase FIR section (bands bypassed by Solo are masked out of `inputs`).
         let fs = self.sample_rate;
-        let snapshot = self.snapshot();
+        let mut inputs = self.snapshot();
+        // Report the full-chain latency even while Solo drops stages from the processing path,
+        // and pad the soloed output by the difference (keeps host PDC stable; no restart loop).
+        // Computed before masking Solo-bypassed bands.
+        let reference = snapshot_latency(&inputs, fs);
         let mut run = [BandRun::Off; NUM_BANDS];
-        let mut inputs = [BandInput::default(); NUM_BANDS];
         let mut prefix_latency = [0usize; NUM_BANDS];
         let mut min_phase_latency = 0usize;
         for i in 0..NUM_BANDS {
-            let input = snapshot[i];
+            let input = &mut inputs[i];
             let enabled = input.enabled && solo_band.is_none_or(|s| s == i);
+            input.enabled = enabled;
             let core = input.core;
-            let snap = input.snap;
-            let sat = input.sat;
-            inputs[i] = BandInput { enabled, ..input };
             prefix_latency[i] = min_phase_latency;
             let slot = &mut self.bands[i];
             if enabled && input.phase == PhaseMode::Linear {
                 // Linear-phase bands are handled by the FIR engine below, never by the IIR slot.
                 slot.sync(false, &core, fs);
-                slot.sync_dynamics(false, false, &snap, &core, fs);
-                slot.sync_sat(false, &sat);
+                slot.sync_dynamics(false, false, &input.snap, &core, fs);
+                slot.sync_sat(false, &input.sat);
                 run[i] = BandRun::Off;
                 continue;
             }
             let active = slot.sync(enabled, &core, fs);
-            let dynamic = slot.sync_dynamics(active, snap.on, &snap, &core, fs);
-            let band_latency = slot.sync_sat(active, &sat);
+            let dynamic = slot.sync_dynamics(active, input.dyn_on, &input.snap, &core, fs);
+            let band_latency = slot.sync_sat(active, &input.sat);
             if active {
                 min_phase_latency += band_latency;
             }
@@ -704,9 +734,6 @@ impl Plugin for EqPlugin {
 
         let linear_latency = self.linear.sync(&inputs);
         let path_latency = min_phase_latency + linear_latency;
-        // Report the full-chain latency even while Solo drops stages from the processing path,
-        // and pad the soloed output by the difference (keeps host PDC stable; no restart loop).
-        let reference = snapshot_latency(&snapshot, fs);
         let latency = reference.min(u32::MAX as usize) as u32;
         if latency != self.last_reported_latency {
             context.set_latency_samples(latency);
@@ -741,11 +768,26 @@ impl Plugin for EqPlugin {
         let any_min_phase = run.iter().any(|r| !matches!(r, BandRun::Off));
         let any_linear = self.linear.latency_samples() > 0;
         if !any_min_phase && !any_linear && !delta_on {
+            if !any_enabled {
+                self.idle_ready = true;
+            }
             return self.finish_passthrough(analyzer_on, channels, num_channels, samples);
         }
 
-        self.sources.sync(&snapshot, fs);
-        let aux_channels = aux.inputs.first_mut().map(|b| b.as_slice());
+        // Canonical sidechain source histories are only needed when a dynamics consumer is
+        // actually active somewhere in the chain (min-phase or linear-phase).
+        let any_dynamic = run.iter().any(|r| matches!(r, BandRun::Dynamic { .. }))
+            || inputs
+                .iter()
+                .any(|inp| inp.enabled && inp.dyn_on && inp.phase == PhaseMode::Linear);
+        if any_dynamic {
+            self.sources.sync(&inputs, fs);
+        }
+        let aux_channels = if any_dynamic {
+            aux.inputs.first_mut().map(|b| b.as_slice())
+        } else {
+            None
+        };
 
         // Serial chain, sample by sample: minimum-phase bands (dry + effect branch) first, then
         // the linear-phase FIR section. Canonical pre-dynamics sidechain sources are pushed into
@@ -754,16 +796,22 @@ impl Plugin for EqPlugin {
             let data: &mut [f32] = &mut channel[..samples];
             for (si, s) in data.iter_mut().enumerate() {
                 let full = *s as f64;
-                let ext = if let Some(ref chs) = aux_channels {
-                    chs.get(ch)
-                        .or_else(|| chs.first())
-                        .and_then(|d| d.get(si))
-                        .copied()
-                        .unwrap_or(0.0) as f64
+                let ext = if any_dynamic {
+                    if let Some(ref chs) = aux_channels {
+                        chs.get(ch)
+                            .or_else(|| chs.first())
+                            .and_then(|d| d.get(si))
+                            .copied()
+                            .unwrap_or(0.0) as f64
+                    } else {
+                        0.0
+                    }
                 } else {
                     0.0
                 };
-                self.sources.push_sample(ch, full, ext);
+                if any_dynamic {
+                    self.sources.push_sample(ch, full, ext);
+                }
                 let dry_delayed = if delta_on { self.delta_delay.process(ch, full) } else { 0.0 };
                 let mut x = full;
                 for i in 0..NUM_BANDS {
@@ -807,7 +855,9 @@ impl Plugin for EqPlugin {
                     x -= dry_delayed;
                 }
                 *s = x as f32;
-                self.sources.advance(ch);
+                if any_dynamic {
+                    self.sources.advance(ch);
+                }
             }
         }
 
@@ -1039,4 +1089,5 @@ mod tests {
         assert!(size < 150_000, "EqPlugin is {size} bytes; box large inline buffers");
         assert!(std::mem::size_of::<eq_core::Saturator>() <= 64, "Saturator grew past its boxed footprint");
     }
+
 }

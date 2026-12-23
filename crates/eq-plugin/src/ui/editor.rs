@@ -405,7 +405,7 @@ impl EqUi {
                 "Q",
                 "",
                 Precision::Q,
-                "Q / resonance. 0.707 is neutral for LP/HP and shelves; sets the bell's half-gain width",
+                "Q / resonance. 0.707 is neutral for LP/HP and shelves; controls width/resonance for bell and tilt",
                 setter,
                 &b.q,
             );
@@ -436,11 +436,6 @@ impl EqUi {
             if (chosen - current).abs() > 1e-6 {
                 set_i32(setter, &b.order, (chosen / 6.0).round() as i32);
             }
-        } else {
-            ui.horizontal(|ui| {
-                label_cell(ui, "Slope");
-                ui.small("set through the Tilt control");
-            });
         }
 
         // --- Phase --------------------------------------------------------------------------
@@ -1005,8 +1000,9 @@ mod tests {
         assert!(q_control_visible(BandKind::HighShelf, 3));
         assert!(q_control_visible(BandKind::Bell, 1));
         assert!(q_control_visible(BandKind::Bell, 16));
-        // Tilt has no Q control at any slope.
+        // Tilt Q works from order 2 upward (order 1 is first-order per shelf).
         assert!(!q_control_visible(BandKind::Tilt, 1));
-        assert!(!q_control_visible(BandKind::Tilt, 2));
+        assert!(q_control_visible(BandKind::Tilt, 2));
+        assert!(q_control_visible(BandKind::Tilt, 8));
     }
 }

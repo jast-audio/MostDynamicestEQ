@@ -295,6 +295,6 @@ mod tests {
         bank.fill_sources(0, 0, &mut out);
         assert_eq!(out[SC_BAND_BASE], 0.0);
         // With no enabled bands the static EQ-only wideband path is flat (passes the input).
-        assert_eq!(out[SC_SRC_FULL_EQ], 1.0);
+        assert!((out[SC_SRC_FULL_EQ] - 1.0).abs() < 1e-12, "{}", out[SC_SRC_FULL_EQ]);
     }
 }

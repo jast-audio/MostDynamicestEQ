@@ -14,6 +14,10 @@ pub const ORDER_MIN: usize = 1;
 pub const ORDER_MAX: usize = 16;
 pub const SLOPE_MIN_DB_OCT: f64 = 6.0;
 pub const SLOPE_MAX_DB_OCT: f64 = 96.0;
+/// Tilt is built from two shelves (low −gain, high +gain); each shelf order is capped at 8
+/// (48 dB/oct) so both cascades together stay inside the 16-section budget.
+pub const TILT_ORDER_MAX: usize = 8;
+pub const TILT_SLOPE_MAX_DB_OCT: f64 = 48.0;
 
 pub const Q_MIN: f64 = 0.1;
 pub const Q_MAX: f64 = 30.0;
@@ -131,11 +135,11 @@ impl BandKind {
         }
     }
 
-    /// All selectable slopes in dB/oct. Every band type uses the same full ladder
-    /// (6, 12, …, 96 dB/oct, one step per pole order); kept as a method so call sites read as
-    /// "this band's slope options".
+    /// Selectable slopes for this band type. LP/HP, shelves and bell use the full 6–96 dB/oct
+    /// ladder; tilt (a low-shelf + high-shelf pair) stops at 48 dB/oct.
     pub fn slope_options(self) -> Vec<f64> {
-        slope_ladder()
+        let max = if matches!(self, BandKind::Tilt) { TILT_ORDER_MAX } else { ORDER_MAX };
+        (ORDER_MIN..=max).map(order_to_slope).collect()
     }
 
     /// Default slope of a freshly created band (also used by the graph's hover ghost).
@@ -156,12 +160,20 @@ impl BandKind {
         matches!(self, BandKind::Tilt)
     }
 
+    /// Q is meaningful for every band type (tilt's width/transition resonance; ignored on
+    /// single-section order-1 filters, where the UI hides it).
     pub fn uses_q(self) -> bool {
-        !matches!(self, BandKind::Tilt)
+        true
     }
 
+    /// Every band type exposes the slope ladder (tilt up to 48 dB/oct).
     pub fn uses_slope(self) -> bool {
-        !matches!(self, BandKind::Tilt)
+        true
+    }
+
+    /// Maximum pole order supported by this kind's slope ladder.
+    pub fn max_order(self) -> usize {
+        if matches!(self, BandKind::Tilt) { TILT_ORDER_MAX } else { ORDER_MAX }
     }
 }
 
@@ -211,15 +223,20 @@ impl BandParams {
         .clamped()
     }
 
-    /// Pole order (1..=16) selected by the current slope.
+    /// Pole order selected by the current slope (`1..=16`, or `1..=8` for tilt).
     pub fn order(&self) -> usize {
-        slope_to_order(self.slope_db_oct)
+        let max = self.kind.max_order();
+        let order = (self.slope_db_oct / SLOPE_STEP_DB_OCT).round();
+        order.clamp(ORDER_MIN as f64, max as f64) as usize
     }
 
     /// Clamp every field into its supported range and snap the slope to the ladder.
     pub fn clamped(mut self) -> Self {
         self.freq = self.freq.clamp(F_MIN, F_MAX);
-        self.slope_db_oct = order_to_slope(slope_to_order(self.slope_db_oct));
+        let max = self.kind.max_order();
+        let order = (self.slope_db_oct / SLOPE_STEP_DB_OCT).round();
+        let order = order.clamp(ORDER_MIN as f64, max as f64) as usize;
+        self.slope_db_oct = order as f64 * SLOPE_STEP_DB_OCT;
         self.q = self.q.clamp(Q_MIN, Q_MAX);
         self.gain_db = if self.kind.uses_tilt() {
             self.gain_db.clamp(-TILT_MAX_GAIN_DB, TILT_MAX_GAIN_DB)

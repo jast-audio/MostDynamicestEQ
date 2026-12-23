@@ -4,7 +4,7 @@
 //! rebuild and an in-place parameter update. Keeping that in one type means the rebuild rules
 //! and the live-reduction readout exist once.
 
-use eq_core::dynamics::{DynamicsParams, DynamicsUnit};
+use eq_core::dynamics::{DynamicsParams, DynamicsUnit, SidechainMatrix};
 
 use crate::params::{DynSnap, DynStructure};
 
@@ -16,6 +16,7 @@ pub struct DynamicsSlot {
     unit: [Option<DynamicsUnit>; 2],
     structure: Option<DynStructure>,
     params: Option<DynamicsParams>,
+    matrix: Option<SidechainMatrix>,
 }
 
 impl DynamicsSlot {
@@ -33,6 +34,7 @@ impl DynamicsSlot {
         self.unit = [None, None];
         self.structure = None;
         self.params = None;
+        self.matrix = None;
     }
 
     /// Reset the state of the existing units (keeps the units themselves).
@@ -42,24 +44,33 @@ impl DynamicsSlot {
         }
     }
 
-    /// Bring the units in line with `snap`. Structural changes (mode, weighting, detector,
-    /// sidechain weights/offset) rebuild the units; continuous controls (threshold, ratio,
-    /// knee, times, shape, max range) are updated in place so dragging them stays smooth.
+    /// Bring the units in line with `snap`. Only active-contributor topology changes rebuild the
+    /// units; continuous controls, matrix weights, Amount/Offset and per-contributor
+    /// detector/weighting settings are updated in place.
     pub fn sync(&mut self, snap: &DynSnap, sample_rate: f64) {
         let structure = snap.structure();
+        let matrix = snap.matrix();
         if self.is_inactive() || self.structure != Some(structure) {
-            let matrix = snap.matrix();
             self.unit = [
                 Some(DynamicsUnit::new(snap.params, &matrix, sample_rate)),
                 Some(DynamicsUnit::new(snap.params, &matrix, sample_rate)),
             ];
             self.structure = Some(structure);
             self.params = Some(snap.params);
-        } else if self.params != Some(snap.params) {
+            self.matrix = Some(matrix);
+            return;
+        }
+        if self.params != Some(snap.params) {
             for unit in self.unit.iter_mut().flatten() {
                 unit.set_params(snap.params);
             }
             self.params = Some(snap.params);
+        }
+        if self.matrix != Some(matrix.clone()) {
+            for unit in self.unit.iter_mut().flatten() {
+                unit.set_sidechain(&matrix);
+            }
+            self.matrix = Some(matrix);
         }
     }
 

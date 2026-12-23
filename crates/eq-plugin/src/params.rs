@@ -7,7 +7,8 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use eq_core::dynamics::{
-    BallisticsShape, DetectorMode, DynamicsMode, DynamicsParams, SidechainMatrix, Weighting,
+    BallisticsShape, DetectorMode, DynamicsMode, DynamicsParams, SidechainContributor, SidechainMatrix, SidechainRole,
+    Weighting,
 };
 use eq_core::params::{
     F_MAX, F_MIN, GAIN_MAX_DB, KernelPreset, ORDER_MAX, ORDER_MIN, PhaseMode, Q_MAX, Q_MIN, SLOPE_STEP_DB_OCT,
@@ -20,8 +21,19 @@ use nice_plug::prelude::*;
 /// Maximum number of bands.
 pub const NUM_BANDS: usize = 24;
 
-/// Sidechain sources wired for v1: [0] the band's own filtered signal, [1] the fullband input.
-pub const NUM_SC_SOURCES: usize = 2;
+/// Fixed source slots in the sidechain source array: own band, fullband input, static-EQ-only
+/// fullband output, external stereo sidechain, then one slot per band (0..NUM_BANDS).
+pub const SC_SRC_OWN: usize = 0;
+pub const SC_SRC_FULL: usize = 1;
+pub const SC_SRC_FULL_EQ: usize = 2;
+pub const SC_SRC_EXT: usize = 3;
+pub const SC_BAND_BASE: usize = 4;
+pub const NUM_SC_SOURCES: usize = SC_BAND_BASE + NUM_BANDS;
+
+/// Source slot of another band `band` (0-based).
+pub const fn sc_band_source(band: usize) -> usize {
+    SC_BAND_BASE + band
+}
 
 /// Value type of a [`Persisted`] field: a small enum (or bool) stored as an `AtomicU32`
 /// discriminant.
@@ -485,6 +497,199 @@ impl ShapeParam {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScSourcePreset {
+    Band,
+    Full,
+    Ext,
+    Rel,
+    RelExt,
+    Custom,
+}
+
+/// Which matrix section a contributor entry belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScSection {
+    Additive,
+    Relative,
+}
+
+/// Persisted per-source contributor entry for one section. `present` records that the user added
+/// the source to this section (so the add menu greys it out); `enabled` is the per-element bypass.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScEntry {
+    pub present: bool,
+    pub enabled: bool,
+    pub weight: f32,
+    pub detector: DetectorParam,
+    pub rms_ms: f32,
+    pub weighting: WeightingParam,
+}
+
+impl ScEntry {
+    pub fn empty() -> Self {
+        Self {
+            present: false,
+            enabled: false,
+            weight: 1.0,
+            detector: DetectorParam::Rms,
+            rms_ms: 5.0,
+            weighting: WeightingParam::None,
+        }
+    }
+
+    pub fn new(detector: DetectorParam, rms_ms: f32, weighting: WeightingParam) -> Self {
+        Self {
+            present: true,
+            enabled: true,
+            weight: 1.0,
+            detector,
+            rms_ms,
+            weighting,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.present && self.enabled && self.weight.is_finite() && self.weight > 0.0
+    }
+}
+
+fn detector_to_u32(d: DetectorParam) -> u32 {
+    match d {
+        DetectorParam::Peak => 0,
+        DetectorParam::Rms => 1,
+    }
+}
+
+fn detector_from_u32(v: u32) -> DetectorParam {
+    match v {
+        0 => DetectorParam::Peak,
+        _ => DetectorParam::Rms,
+    }
+}
+
+fn weighting_to_u32(w: WeightingParam) -> u32 {
+    WeightingParam::ALL
+        .iter()
+        .position(|&v| v == w)
+        .unwrap_or(0) as u32
+}
+
+fn weighting_from_u32(v: u32) -> WeightingParam {
+    WeightingParam::ALL.get(v as usize).copied().unwrap_or(WeightingParam::None)
+}
+
+/// Number of persisted matrix sections (additive, relative).
+const SC_SECTIONS: usize = 2;
+
+/// Persisted non-parameter sidechain matrix for one band, lock-free via atomics. Each
+/// (section, source) slot uses three u32 cells: metadata (present/enabled/detector/weighting),
+/// weight bits, RMS ms bits. Persisted as a JSON number array.
+pub struct PersistedSidechain {
+    cells: [AtomicU32; SC_SECTIONS * NUM_SC_SOURCES * 3],
+}
+
+impl Default for PersistedSidechain {
+    fn default() -> Self {
+        let p = Self {
+            cells: std::array::from_fn(|_| AtomicU32::new(0)),
+        };
+        p.set_entry(
+            ScSection::Additive,
+            SC_SRC_OWN,
+            ScEntry::new(DetectorParam::Rms, 5.0, WeightingParam::None),
+        );
+        p
+    }
+}
+
+impl PersistedSidechain {
+    fn cell_index(section: ScSection, source: usize) -> usize {
+        let sec = match section {
+            ScSection::Additive => 0,
+            ScSection::Relative => 1,
+        };
+        (sec * NUM_SC_SOURCES + source) * 3
+    }
+
+    fn entry(&self, section: ScSection, source: usize) -> ScEntry {
+        if source >= NUM_SC_SOURCES {
+            return ScEntry::empty();
+        }
+        let i = Self::cell_index(section, source);
+        let meta = self.cells[i].load(Ordering::Relaxed);
+        let weight_bits = self.cells[i + 1].load(Ordering::Relaxed);
+        let rms_bits = self.cells[i + 2].load(Ordering::Relaxed);
+        if meta == 0 && weight_bits == 0 && rms_bits == 0 {
+            return ScEntry::empty();
+        }
+        let present = (meta & 0x1) != 0;
+        let enabled = (meta & 0x2) != 0;
+        let detector = detector_from_u32((meta >> 2) & 0x1);
+        let weighting = weighting_from_u32((meta >> 3) & 0x3);
+        let weight = f32::from_bits(weight_bits);
+        let rms_ms = f32::from_bits(rms_bits);
+        if !present {
+            // Fresh cells are all zero: return canonical empty defaults.
+            let weight = if weight.is_finite() && weight > 0.0 { weight.clamp(0.1, 5.0) } else { 1.0 };
+            let rms_ms = if rms_ms.is_finite() && rms_ms > 0.0 { rms_ms } else { 5.0 };
+            return ScEntry {
+                present: false,
+                enabled: false,
+                weight,
+                detector,
+                rms_ms,
+                weighting,
+            };
+        }
+        ScEntry {
+            present: true,
+            enabled,
+            weight: if weight.is_finite() { weight.clamp(0.1, 5.0) } else { 1.0 },
+            detector,
+            rms_ms: if rms_ms.is_finite() { rms_ms } else { 5.0 },
+            weighting,
+        }
+    }
+
+    fn set_entry(&self, section: ScSection, source: usize, e: ScEntry) {
+        if source >= NUM_SC_SOURCES {
+            return;
+        }
+        let i = Self::cell_index(section, source);
+        let meta = (e.present as u32)
+            | ((e.enabled as u32) << 1)
+            | (detector_to_u32(e.detector) << 2)
+            | (weighting_to_u32(e.weighting) << 3);
+        self.cells[i].store(meta, Ordering::Relaxed);
+        self.cells[i + 1].store(e.weight.to_bits(), Ordering::Relaxed);
+        self.cells[i + 2].store(e.rms_ms.to_bits(), Ordering::Relaxed);
+    }
+
+    fn entries(&self, section: ScSection) -> [ScEntry; NUM_SC_SOURCES] {
+        std::array::from_fn(|i| self.entry(section, i))
+    }
+}
+
+impl<'a> PersistentField<'a, Vec<u32>> for PersistedSidechain {
+    fn set(&self, new_value: Vec<u32>) {
+        for (i, cell) in self.cells.iter().enumerate() {
+            cell.store(new_value.get(i).copied().unwrap_or(0), Ordering::Relaxed);
+        }
+    }
+
+    fn map<F, R>(&self, f: F) -> R
+    where
+        F: Fn(&Vec<u32>) -> R,
+    {
+        let v: Vec<u32> = self
+            .cells
+            .iter()
+            .map(|c| c.load(Ordering::Relaxed))
+            .collect();
+        f(&v)
+    }
+}
 /// Parameters of one band: filter section + one dynamics mode instance.
 #[derive(Params)]
 pub struct BandParamSet {
@@ -519,26 +724,25 @@ pub struct BandParamSet {
     /// `SaturationKindParam` discriminant of the post-filter slot (Off = disabled).
     #[persist = "sat_post_type"]
     sat_post_kind: Persisted<SaturationKindParam>,
-    /// `OversampleParam` discriminant.
-    #[persist = "sat_os"]
-    sat_os_factor: Persisted<OversampleParam>,
+    /// `OversampleParam` discriminant of the pre-filter saturator.
+    #[persist = "sat_pre_os"]
+    sat_pre_os_factor: Persisted<OversampleParam>,
+    /// `OversampleParam` discriminant of the post-filter saturator.
+    #[persist = "sat_post_os"]
+    sat_post_os_factor: Persisted<OversampleParam>,
     /// 1 between "band added" and "band deleted", 0 for untouched slots. Persisted so a band
     /// switched off stays visible (greyed out) in the graph and band list.
     #[persist = "used"]
     used_state: Persisted<bool>,
+    /// Persisted sidechain matrix (contributors + per-contributor detector/weighting).
+    #[persist = "sc_matrix"]
+    sc_matrix: PersistedSidechain,
 
     // --- Dynamics (one mode instance) -----------------------------------------------------
     #[id = "dyn_on"]
     pub dyn_on: BoolParam,
     #[id = "dyn_mode"]
     pub dyn_mode: EnumParam<DynamicsModeParam>,
-    #[id = "dyn_detector"]
-    pub dyn_detector: EnumParam<DetectorParam>,
-    /// RMS averaging time constant in ms.
-    #[id = "dyn_rms_ms"]
-    pub dyn_rms_ms: FloatParam,
-    #[id = "dyn_weighting"]
-    pub dyn_weighting: EnumParam<WeightingParam>,
     #[id = "dyn_threshold"]
     pub dyn_threshold: FloatParam,
     #[id = "dyn_ratio"]
@@ -554,13 +758,11 @@ pub struct BandParamSet {
     /// Maximum magnitude of the reduction in dB.
     #[id = "dyn_range"]
     pub dyn_range: FloatParam,
-    /// Sidechain level weight of the band's own filtered signal.
-    #[id = "dyn_src_own"]
-    pub dyn_src_own: FloatParam,
-    /// Sidechain level weight of the fullband input.
-    #[id = "dyn_src_full"]
-    pub dyn_src_full: FloatParam,
-    /// Offset added to the dB-level sidechain sum.
+    /// Relative section influence, in percent (0–100).
+    #[id = "dyn_amount"]
+    pub dyn_amount: FloatParam,
+    /// Offset shifting the relative difference centre, in dB (ignored without relative
+    /// contributors).
     #[id = "dyn_offset"]
     pub dyn_offset: FloatParam,
 
@@ -608,16 +810,13 @@ impl BandParamSet {
             kernel: Persisted::new(KernelPresetParam::Balanced),
             sat_pre_kind: Persisted::new(SaturationKindParam::Off),
             sat_post_kind: Persisted::new(SaturationKindParam::Off),
-            sat_os_factor: Persisted::new(OversampleParam::X2),
+            sat_pre_os_factor: Persisted::new(OversampleParam::X2),
+            sat_post_os_factor: Persisted::new(OversampleParam::X2),
             used_state: Persisted::new(false),
+            sc_matrix: PersistedSidechain::default(),
 
             dyn_on: BoolParam::new(name("Dynamics on"), false),
             dyn_mode: EnumParam::new(name("Mode"), DynamicsModeParam::DownwardCompression),
-            dyn_detector: EnumParam::new(name("Detector"), DetectorParam::Rms),
-            dyn_rms_ms: FloatParam::new(name("RMS window"), 10.0, FloatRange::Skewed { min: 1.0, max: 100.0, factor: FloatRange::skew_factor(-1.5) })
-                .with_unit(" ms")
-                .with_step_size(0.01),
-            dyn_weighting: EnumParam::new(name("Detector weighting"), WeightingParam::None),
             dyn_threshold: FloatParam::new(name("Threshold"), d.threshold_db as f32, FloatRange::Linear { min: -80.0, max: 0.0 })
                 .with_unit(" dB")
                 .with_step_size(0.01),
@@ -636,9 +835,10 @@ impl BandParamSet {
             dyn_range: FloatParam::new(name("Max range"), d.max_range_db as f32, FloatRange::Linear { min: 0.0, max: 36.0 })
                 .with_unit(" dB")
                 .with_step_size(0.01),
-            dyn_src_own: FloatParam::new(name("Own band level weight"), 1.0, FloatRange::Linear { min: -2.0, max: 2.0 }).with_step_size(0.01),
-            dyn_src_full: FloatParam::new(name("Fullband level weight"), 0.0, FloatRange::Linear { min: -2.0, max: 2.0 }).with_step_size(0.01),
-            dyn_offset: FloatParam::new(name("Sidechain offset"), 0.0, FloatRange::Linear { min: -60.0, max: 60.0 })
+            dyn_amount: FloatParam::new(name("Relative amount"), 100.0, FloatRange::Linear { min: 0.0, max: 100.0 })
+                .with_unit("%")
+                .with_step_size(1.0),
+            dyn_offset: FloatParam::new(name("Sidechain offset"), -24.0, FloatRange::Linear { min: -60.0, max: 0.0 })
                 .with_unit(" dB")
                 .with_step_size(0.01),
 
@@ -685,11 +885,17 @@ impl BandParamSet {
     pub fn set_sat_post_type(&self, v: SaturationKindParam) {
         self.sat_post_kind.set(v);
     }
-    pub fn sat_os(&self) -> OversampleParam {
-        self.sat_os_factor.get()
+    pub fn sat_pre_os(&self) -> OversampleParam {
+        self.sat_pre_os_factor.get()
     }
-    pub fn set_sat_os(&self, v: OversampleParam) {
-        self.sat_os_factor.set(v);
+    pub fn set_sat_pre_os(&self, v: OversampleParam) {
+        self.sat_pre_os_factor.set(v);
+    }
+    pub fn sat_post_os(&self) -> OversampleParam {
+        self.sat_post_os_factor.get()
+    }
+    pub fn set_sat_post_os(&self, v: OversampleParam) {
+        self.sat_post_os_factor.set(v);
     }
     /// Whether this slot holds a band (set when a band is added, cleared when it is deleted).
     pub fn is_used(&self) -> bool {
@@ -722,7 +928,7 @@ impl BandParamSet {
             self.sat_pre_drive.value(),
             self.sat_pre_mix.value(),
             self.sat_pre_trim.value(),
-            self.sat_os(),
+            self.sat_pre_os(),
         )
     }
 
@@ -732,7 +938,7 @@ impl BandParamSet {
             self.sat_post_drive.value(),
             self.sat_post_mix.value(),
             self.sat_post_trim.value(),
-            self.sat_os(),
+            self.sat_post_os(),
         )
     }
 
@@ -749,19 +955,89 @@ impl BandParamSet {
         .clamped()
     }
 
+    pub fn sc_entry(&self, section: ScSection, source: usize) -> ScEntry {
+        self.sc_matrix.entry(section, source)
+    }
+
+    pub fn set_sc_entry(&self, section: ScSection, source: usize, entry: ScEntry) {
+        self.sc_matrix.set_entry(section, source, entry);
+    }
+
+    fn sc_entries_for(&self, section: ScSection) -> [ScEntry; NUM_SC_SOURCES] {
+        self.sc_matrix.entries(section)
+    }
+
+    /// Reset the persisted sidechain matrix to the fresh-band default (own band additive).
+    pub fn reset_sc_matrix(&self) {
+        for section in [ScSection::Additive, ScSection::Relative] {
+            for source in 0..NUM_SC_SOURCES {
+                self.sc_matrix.set_entry(section, source, ScEntry::empty());
+            }
+        }
+        self.sc_matrix.set_entry(
+            ScSection::Additive,
+            SC_SRC_OWN,
+            ScEntry::new(DetectorParam::Rms, 5.0, WeightingParam::None),
+        );
+    }
+
+    pub fn has_active_relative(&self) -> bool {
+        self.sc_entries_for(ScSection::Relative)
+            .iter()
+            .any(|e| e.is_active())
+    }
+
+    /// Rewrite the matrix for a preset (Band/Full/Rel); Custom leaves the matrix untouched.
+    /// Detector/weighting settings on reused sources are preserved where possible.
+    pub fn set_sc_preset(&self, preset: ScSourcePreset) {
+        if preset == ScSourcePreset::Custom {
+            return;
+        }
+        let mut add = self.sc_entries_for(ScSection::Additive);
+        let mut rel = self.sc_entries_for(ScSection::Relative);
+        for e in add.iter_mut().chain(rel.iter_mut()) {
+            e.present = false;
+            e.enabled = false;
+        }
+        let enable = |entries: &mut [ScEntry; NUM_SC_SOURCES], source: usize| {
+            let old = entries[source];
+            entries[source] = ScEntry {
+                present: true,
+                enabled: true,
+                weight: 1.0,
+                detector: old.detector,
+                rms_ms: old.rms_ms,
+                weighting: old.weighting,
+            };
+        };
+        match preset {
+            ScSourcePreset::Band => enable(&mut add, SC_SRC_OWN),
+            ScSourcePreset::Full => enable(&mut add, SC_SRC_FULL),
+            ScSourcePreset::Ext => enable(&mut add, SC_SRC_EXT),
+            ScSourcePreset::Rel => {
+                enable(&mut add, SC_SRC_OWN);
+                enable(&mut rel, SC_SRC_FULL);
+            }
+            ScSourcePreset::RelExt => {
+                enable(&mut add, SC_SRC_OWN);
+                enable(&mut rel, SC_SRC_EXT);
+            }
+            ScSourcePreset::Custom => {}
+        }
+        for (i, e) in add.into_iter().enumerate() {
+            self.sc_matrix.set_entry(ScSection::Additive, i, e);
+        }
+        for (i, e) in rel.into_iter().enumerate() {
+            self.sc_matrix.set_entry(ScSection::Relative, i, e);
+        }
+    }
+
     /// Snapshot of the dynamics controls (read once per block).
     pub fn dynamics_snapshot(&self) -> DynSnap {
-        let detector = match self.dyn_detector.value() {
-            DetectorParam::Peak => DetectorMode::Peak,
-            DetectorParam::Rms => DetectorMode::Rms {
-                window_ms: self.dyn_rms_ms.value() as f64,
-            },
-        };
         DynSnap {
             on: self.dyn_on.value(),
             params: DynamicsParams {
                 mode: self.dyn_mode.value().to_core(),
-                weighting: self.dyn_weighting.value().to_core(),
                 threshold_db: self.dyn_threshold.value() as f64,
                 ratio: self.dyn_ratio.value() as f64,
                 knee_db: self.dyn_knee.value() as f64,
@@ -770,12 +1046,20 @@ impl BandParamSet {
                 shape: self.dyn_shape.value().to_core(),
                 max_range_db: self.dyn_range.value() as f64,
             },
-            detector,
-            own: self.dyn_src_own.value() as f64,
-            full: self.dyn_src_full.value() as f64,
+            amount: (self.dyn_amount.value() / 100.0) as f64,
             offset: self.dyn_offset.value() as f64,
+            add: self.sc_entries_for(ScSection::Additive),
+            rel: self.sc_entries_for(ScSection::Relative),
         }
     }
+}
+
+fn default_sc_entries(section: ScSection) -> [ScEntry; NUM_SC_SOURCES] {
+    let mut entries = [ScEntry::empty(); NUM_SC_SOURCES];
+    if section == ScSection::Additive {
+        entries[SC_SRC_OWN] = ScEntry::new(DetectorParam::Rms, 5.0, WeightingParam::None);
+    }
+    entries
 }
 
 /// Plain snapshot of one band's dynamics parameters, taken once per audio block.
@@ -783,10 +1067,11 @@ impl BandParamSet {
 pub struct DynSnap {
     pub on: bool,
     pub params: DynamicsParams,
-    pub detector: DetectorMode,
-    pub own: f64,
-    pub full: f64,
+    /// Relative section influence in 0..=1.
+    pub amount: f64,
     pub offset: f64,
+    pub add: [ScEntry; NUM_SC_SOURCES],
+    pub rel: [ScEntry; NUM_SC_SOURCES],
 }
 
 impl Default for DynSnap {
@@ -794,64 +1079,61 @@ impl Default for DynSnap {
         Self {
             on: false,
             params: DynamicsParams::default(),
-            detector: DetectorMode::default(),
-            own: 1.0,
-            full: 0.0,
-            offset: 0.0,
+            amount: 1.0,
+            offset: -24.0,
+            add: default_sc_entries(ScSection::Additive),
+            rel: default_sc_entries(ScSection::Relative),
         }
     }
 }
 
 impl DynSnap {
-    /// Sidechain matrix for the two wired sources: [own band, fullband input].
+    /// Build the core sidechain matrix from the persisted contributor entries.
     pub fn matrix(&self) -> SidechainMatrix {
-        let mut m = SidechainMatrix::empty(NUM_SC_SOURCES);
-        m.set_level_source(0, self.own, self.detector);
-        m.set_level_source(1, self.full, self.detector);
-        m.set_level_offset_db(self.offset);
-        m
+        let mut contributors = Vec::new();
+        let mut push = |section: &[ScEntry; NUM_SC_SOURCES], role: SidechainRole| {
+            for (source, e) in section.iter().enumerate() {
+                if !e.is_active() {
+                    continue;
+                }
+                let detector = match e.detector {
+                    DetectorParam::Peak => DetectorMode::Peak,
+                    DetectorParam::Rms => DetectorMode::Rms {
+                        window_ms: e.rms_ms.max(0.05) as f64,
+                    },
+                };
+                contributors.push(SidechainContributor::new(
+                    source,
+                    role,
+                    e.weight as f64,
+                    detector,
+                    e.weighting.to_core(),
+                ));
+            }
+        };
+        push(&self.add, SidechainRole::Additive);
+        push(&self.rel, SidechainRole::Relative);
+        SidechainMatrix::new(contributors, self.amount, self.offset)
     }
 
-    /// Everything that requires rebuilding the dynamics unit when it changes. Continuous
-    /// parameters (threshold, ratio, knee, times, shape, max range) are updated in place.
+    /// Contributor topology only (active entries per section). Weights, Amount, Offset,
+    /// detector and weighting changes update the unit in place.
     pub fn structure(&self) -> DynStructure {
-        DynStructure {
-            mode: self.params.mode,
-            weighting: self.params.weighting,
-            detector: self.detector.into(),
-            own: self.own.to_bits(),
-            full: self.full.to_bits(),
-            offset: self.offset.to_bits(),
+        let mut topology = [0u8; 2 * NUM_SC_SOURCES];
+        for (i, e) in self.add.iter().enumerate() {
+            topology[i] = e.is_active() as u8;
         }
+        for (i, e) in self.rel.iter().enumerate() {
+            topology[NUM_SC_SOURCES + i] = e.is_active() as u8;
+        }
+        DynStructure { topology }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DynStructure {
-    pub mode: DynamicsMode,
-    pub weighting: Weighting,
-    pub detector: DetectorModeBits,
-    pub own: u64,
-    pub full: u64,
-    pub offset: u64,
+    pub topology: [u8; 2 * NUM_SC_SOURCES],
 }
-
-/// Bitwise wrapper so the structural key can derive `Eq` even though `DetectorMode` holds an f64.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DetectorModeBits {
-    Peak,
-    Rms(u64),
-}
-
-impl From<DetectorMode> for DetectorModeBits {
-    fn from(m: DetectorMode) -> Self {
-        match m {
-            DetectorMode::Peak => DetectorModeBits::Peak,
-            DetectorMode::Rms { window_ms } => DetectorModeBits::Rms(window_ms.to_bits()),
-        }
-    }
-}
-
 #[derive(Params)]
 pub struct EqParams {
     #[id = "bypass"]

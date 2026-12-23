@@ -26,22 +26,20 @@ mod analyzer;
 mod dynamics_slot;
 mod linear_phase;
 mod params;
+mod sidechain;
 mod ui;
 
 use analyzer::{AnalyzerShared, AuditionState, CaptureRing, DelayRing, ListenMode};
 use dynamics_slot::DynamicsSlot;
+use sidechain::SidechainSourceBank;
 
 pub use params::{
     BandKindParam, BandParamSet, DetectorParam, DynSnap, DynStructure, DynamicsModeParam, EqParams, KernelPresetParam,
-    OversampleParam, PhaseModeParam, SaturationKindParam, ShapeParam, WeightingParam, NUM_BANDS, NUM_SC_SOURCES,
+    OversampleParam, PhaseModeParam, SaturationKindParam, ScEntry, ScSection, ScSourcePreset, ShapeParam, WeightingParam,
+    NUM_BANDS, NUM_SC_SOURCES, SC_BAND_BASE, SC_SRC_EXT, SC_SRC_FULL, SC_SRC_FULL_EQ, SC_SRC_OWN, sc_band_source,
 };
 
 use linear_phase::{snapshot_latency, BandInput, LinearEngine, SatBandSnap};
-
-/// Length of the per-channel input history ring used to align the fullband sidechain tap with
-/// bands delayed by upstream saturation oversampling. Worst case: 24 bands × 2 slots × 54
-/// samples (OS_LATENCY) = 2592 < 4096. Lookahead (M6) replaces this ring.
-const FULL_HIST_LEN: usize = 4096;
 
 /// One playing band: filter processor, dynamics unit and the cached state used to detect changes.
 struct BandSlot {
@@ -216,7 +214,7 @@ impl BandSlot {
         &mut self,
         ch: usize,
         x: f64,
-        full: f64,
+        sources: &mut [f64; NUM_SC_SOURCES],
         sat: &SatBandSnap,
         kind: BandKind,
         static_value: f64,
@@ -226,7 +224,8 @@ impl BandSlot {
         // Feedforward own-band detector tap: fixed-reference band effect signal before the
         // dynamics gain, gain-independent and non-zero even at 0 dB base gain.
         let own = self.detector.process(ch, u) - u;
-        let r = self.dynamics.process(ch, &[own, full]);
+        sources[params::SC_SRC_OWN] = own;
+        let r = self.dynamics.process(ch, sources);
         let value = if kind == BandKind::Tilt {
             effective_tilt_db_oct(static_value, r)
         } else {
@@ -315,10 +314,8 @@ pub struct EqPlugin {
     last_reported_latency: u32,
     bands: Vec<BandSlot>,
     linear: LinearEngine,
-    /// Per-channel plugin-input history for aligning the fullband sidechain source with bands
-    /// delayed by upstream saturation oversampling latency (see `FULL_HIST_LEN`).
-    full_hist: [[f64; FULL_HIST_LEN]; 2],
-    full_pos: [usize; 2],
+    /// Canonical pre-dynamics sidechain sources and their per-channel history rings.
+    sources: Box<SidechainSourceBank>,
     /// Lock-free analyzer input/output capture shared with the editor.
     analyzer: Arc<AnalyzerShared>,
     /// Transient solo/delta listening state shared UI → audio.
@@ -351,8 +348,7 @@ impl Default for EqPlugin {
             last_reported_latency: 0,
             bands: (0..NUM_BANDS).map(|_| BandSlot::new()).collect(),
             linear: LinearEngine::new(48_000.0),
-            full_hist: [[0.0; FULL_HIST_LEN]; 2],
-            full_pos: [0; 2],
+            sources: Box::new(SidechainSourceBank::new()),
             analyzer: Arc::new(AnalyzerShared::new()),
             audition: Arc::new(AuditionState::new()),
             delta_delay: DelayRing::new(),
@@ -444,7 +440,7 @@ impl Plugin for EqPlugin {
     const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[AudioIOLayout {
         main_input_channels: Some(new_nonzero_u32(2)),
         main_output_channels: Some(new_nonzero_u32(2)),
-        aux_input_ports: &[],
+        aux_input_ports: &[new_nonzero_u32(2)],
         ..AudioIOLayout::const_default()
     }];
 
@@ -491,8 +487,7 @@ impl Plugin for EqPlugin {
         for band in &mut self.bands {
             band.reset_all();
         }
-        self.full_hist = [[0.0; FULL_HIST_LEN]; 2];
-        self.full_pos = [0; 2];
+        self.sources.reset();
         self.delta_delay.reset(0);
         self.delta_was_on = false;
         self.audition_iir = None;
@@ -521,8 +516,7 @@ impl Plugin for EqPlugin {
             band.reset_all();
         }
         self.linear.reset();
-        self.full_hist = [[0.0; FULL_HIST_LEN]; 2];
-        self.full_pos = [0; 2];
+        self.sources.reset();
         let delay_len = self.delta_delay.len();
         if delay_len > 0 {
             self.delta_delay.reset(delay_len);
@@ -539,7 +533,7 @@ impl Plugin for EqPlugin {
     fn process(
         &mut self,
         buffer: &mut Buffer,
-        _aux: &mut AuxiliaryBuffers,
+        aux: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
         let samples = buffer.samples();
@@ -750,16 +744,26 @@ impl Plugin for EqPlugin {
             return self.finish_passthrough(analyzer_on, channels, num_channels, samples);
         }
 
+        self.sources.sync(&snapshot, fs);
+        let aux_channels = aux.inputs.first_mut().map(|b| b.as_slice());
+
         // Serial chain, sample by sample: minimum-phase bands (dry + effect branch) first, then
-        // the linear-phase FIR section. `full` is the plugin input of this sample (fullband
-        // detector source), kept in a ring so it can be aligned with bands delayed by upstream
-        // saturation oversampling.
-        for ch in 0..num_channels {
-            let data: &mut [f32] = &mut channels[ch][..samples];
-            let mut pos = self.full_pos[ch];
-            for s in data.iter_mut() {
+        // the linear-phase FIR section. Canonical pre-dynamics sidechain sources are pushed into
+        // the source bank once per sample and read with each consumer's alignment delay.
+        for (ch, channel) in channels[..num_channels].iter_mut().enumerate() {
+            let data: &mut [f32] = &mut channel[..samples];
+            for (si, s) in data.iter_mut().enumerate() {
                 let full = *s as f64;
-                self.full_hist[ch][pos] = full;
+                let ext = if let Some(ref chs) = aux_channels {
+                    chs.get(ch)
+                        .or_else(|| chs.first())
+                        .and_then(|d| d.get(si))
+                        .copied()
+                        .unwrap_or(0.0) as f64
+                } else {
+                    0.0
+                };
+                self.sources.push_sample(ch, full, ext);
                 let dry_delayed = if delta_on { self.delta_delay.process(ch, full) } else { 0.0 };
                 let mut x = full;
                 for i in 0..NUM_BANDS {
@@ -769,12 +773,12 @@ impl Plugin for EqPlugin {
                             x = self.bands[i].process_static_sample(ch & 1, x, &inputs[i].sat);
                         }
                         BandRun::Dynamic { kind, static_value } => {
-                            let d = prefix_latency[i].min(FULL_HIST_LEN - 1);
-                            let full_band = self.full_hist[ch][(pos + FULL_HIST_LEN - d) % FULL_HIST_LEN];
+                            let mut src = [0.0; NUM_SC_SOURCES];
+                            self.sources.fill_sources(ch, prefix_latency[i], &mut src);
                             x = self.bands[i].process_dynamic_sample(
                                 ch & 1,
                                 x,
-                                full_band,
+                                &mut src,
                                 &inputs[i].sat,
                                 kind,
                                 static_value,
@@ -784,12 +788,17 @@ impl Plugin for EqPlugin {
                 }
                 if any_linear {
                     let lin_full = if min_phase_latency > 0 {
-                        let d = min_phase_latency.min(FULL_HIST_LEN - 1);
-                        self.full_hist[ch][(pos + FULL_HIST_LEN - d) % FULL_HIST_LEN]
+                        self.sources.full_sample(ch, min_phase_latency)
                     } else {
                         full
                     };
-                    x = self.linear.process_sample(ch, x, lin_full);
+                    x = self.linear.process_sample(
+                        ch,
+                        x,
+                        lin_full,
+                        Some(&self.sources),
+                        min_phase_latency,
+                    );
                 }
                 if extra_delay > 0 {
                     x = self.solo_delay.process(ch, x);
@@ -798,12 +807,8 @@ impl Plugin for EqPlugin {
                     x -= dry_delayed;
                 }
                 *s = x as f32;
-                pos += 1;
-                if pos == FULL_HIST_LEN {
-                    pos = 0;
-                }
+                self.sources.advance(ch);
             }
-            self.full_pos[ch] = pos;
         }
 
         if analyzer_on {
@@ -902,14 +907,12 @@ mod tests {
             max_range_db: 12.0,
             ..DynamicsParams::default()
         };
-        let snap = DynSnap {
+        let mut snap = DynSnap {
             on: true,
             params,
-            detector: eq_core::DetectorMode::Peak,
-            own: 1.0,
-            full: 0.0,
-            offset: 0.0,
+            ..DynSnap::default()
         };
+        snap.add[0].detector = params::DetectorParam::Peak;
         let mut slot = BandSlot::new();
         assert!(slot.sync(true, &core, fs));
         assert!(slot.sync_dynamics(true, true, &snap, &core, fs));
@@ -919,7 +922,9 @@ mod tests {
         let mut last_y = 0.0;
         for i in 0..8820 {
             let x = 0.5 * (2.0 * PI * 1000.0 * i as f64 / fs).sin();
-            last_y = slot.process_dynamic_sample(0, x, x, &sat, core.kind, core.gain_db);
+            let mut src = [0.0; NUM_SC_SOURCES];
+            src[params::SC_SRC_FULL] = x;
+            last_y = slot.process_dynamic_sample(0, x, &mut src, &sat, core.kind, core.gain_db);
         }
         // With compression engaged the 1 kHz tone must be well below the 0.5 input amplitude.
         assert!(last_y.abs() < 0.25, "no dynamics at 0 dB base gain: output amplitude {:.3}", last_y.abs());

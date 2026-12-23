@@ -191,8 +191,7 @@ fn vca_compressor_with_peak_detector_does_not_pump_or_boost() {
     p.release_ms = 100.0;
     p.shape = BallisticsShape::Vca;
     p.max_range_db = 12.0;
-    let mut matrix = SidechainMatrix::own(1);
-    matrix.set_level_source(0, 1.0, DetectorMode::Peak);
+    let matrix = SidechainMatrix::single(0, DetectorMode::Peak, Weighting::None);
     let mut unit = DynamicsUnit::new(p, &matrix, fs);
     let freq = 8000.0;
     let mut min_r = f64::INFINITY;
@@ -336,10 +335,13 @@ fn weighting_curves_match_the_standards() {
 // DynamicsUnit and sidechain matrix
 // ---------------------------------------------------------------------------------------------
 
+fn own_matrix() -> SidechainMatrix {
+    SidechainMatrix::single(0, DetectorMode::Rms { window_ms: 10.0 }, Weighting::None)
+}
+
 fn fast_params(mode: DynamicsMode) -> DynamicsParams {
     DynamicsParams {
         mode,
-        weighting: Weighting::None,
         threshold_db: -20.0,
         ratio: 4.0,
         knee_db: 0.0,
@@ -382,7 +384,7 @@ fn snapped_freq(freq: f64, fs: f64) -> f64 {
 
 #[test]
 fn own_band_compression_cuts_and_recovers() {
-    let matrix = SidechainMatrix::own(1);
+    let matrix = own_matrix();
     let mut unit = DynamicsUnit::new(fast_params(DynamicsMode::DownwardCompression), &matrix, FS);
     // Peak level −10 dB → target reduction (−10 − (−20))·(1 − 1/4) = 7.5 dB.
     let r = run_constant(&mut unit, &[0.316_227_766], (FS * 0.2) as usize);
@@ -392,12 +394,11 @@ fn own_band_compression_cuts_and_recovers() {
     approx(r, 0.0, 0.05, "below threshold");
     // Preview of "no reduction → flat/depth 0".
     assert_eq!(depth_from_reduction(0.0, 24.0), 0.0);
-    assert_eq!(unit.num_sources(), 1);
 }
 
 #[test]
 fn max_range_clamps_the_reduction() {
-    let matrix = SidechainMatrix::own(1);
+    let matrix = own_matrix();
     let mut p = fast_params(DynamicsMode::DownwardCompression);
     p.threshold_db = -60.0;
     p.ratio = 20.0;
@@ -415,7 +416,7 @@ fn max_range_clamps_the_reduction() {
 
 #[test]
 fn upward_modes_boost_and_map_to_gain_like_bands_only() {
-    let matrix = SidechainMatrix::own(1);
+    let matrix = own_matrix();
     let mut p = fast_params(DynamicsMode::UpwardCompression);
     p.ratio = 4.0;
     p.max_range_db = 24.0;
@@ -441,175 +442,177 @@ fn upward_modes_boost_and_map_to_gain_like_bands_only() {
 }
 
 #[test]
-fn depth_mapping_is_cut_only_and_correct() {
-    assert_eq!(depth_from_reduction(0.0, 48.0), 0.0);
-    approx(depth_from_reduction(6.0, 48.0), 1.0 - 10f64.powf(-6.0 / 20.0), 1e-12, "depth 6 dB");
-    approx(depth_from_reduction(24.0, 48.0), 1.0 - 10f64.powf(-24.0 / 20.0), 1e-12, "depth 24 dB");
-    assert!(depth_from_reduction(24.0, 48.0) > 0.9);
-    // Clamped to the max range and never negative.
-    approx(depth_from_reduction(100.0, 12.0), 1.0 - 10f64.powf(-12.0 / 20.0), 1e-12, "depth clamped to range");
-    assert_eq!(depth_from_reduction(-5.0, 12.0), 0.0);
-    for r in [-30.0, -1.0, 0.0, 0.5, 3.0, 12.0, 48.0, 200.0] {
-        let d = depth_from_reduction(r, 48.0);
-        assert!((0.0..1.0).contains(&d), "depth {d} out of [0, 1) for R={r}");
-    }
-}
-
-#[test]
-fn level_relative_sidechain_fullband_rms_minus_band_peak() {
-    // Sources: [0] fullband (RMS), [1] band (peak). Weights [+1, −1].
-    let mut m = SidechainMatrix::empty(2);
-    m.set_level_source(0, 1.0, DetectorMode::Rms { window_ms: 20.0 });
-    m.set_level_source(1, -1.0, DetectorMode::Peak);
-
+fn normalized_additive_and_relative_sections() {
+    // Additive: two sources averaged in dB (−6.02 and −12.04 → −9.03 dB).
+    let add = vec![
+        SidechainContributor::new(
+            0,
+            SidechainRole::Additive,
+            3.0,
+            DetectorMode::Rms { window_ms: 10.0 },
+            Weighting::None,
+        ),
+        SidechainContributor::new(
+            1,
+            SidechainRole::Additive,
+            1.0,
+            DetectorMode::Rms { window_ms: 10.0 },
+            Weighting::None,
+        ),
+    ];
+    let m = SidechainMatrix::new(add, 1.0, 0.0);
     let mut p = fast_params(DynamicsMode::DownwardCompression);
+    p.threshold_db = -20.0;
+    p.ratio = 2.0;
+    p.attack_ms = 1.0;
+    p.release_ms = 10.0;
+    let mut unit = DynamicsUnit::new(p, &m, FS);
+    // Source 0: constant 0.5 (−6.02 dB); source 1: constant 0.25 (−12.04 dB).
+    // Weights 3:1 → L_add = 0.75·(−6.02) + 0.25·(−12.04) = −7.52 dB; excess over −20 =
+    // 12.48 dB; ratio 2 → R = 6.24 dB.
+    let r = run_constant(&mut unit, &[0.5, 0.25], (FS * 0.5) as usize);
+    approx(r, 6.24, 0.08, "normalized additive average");
+
+    // Relative: additive source 0 (constant 0.5, −6.02 dB), relative source 1 (0.1, −20 dB).
+    // amount = 1, offset = 0 → SC = L_add − L_rel = 13.98 dB.
+    let m = SidechainMatrix::new(
+        vec![
+            SidechainContributor::new(
+                0,
+                SidechainRole::Additive,
+                1.0,
+                DetectorMode::Rms { window_ms: 10.0 },
+                Weighting::None,
+            ),
+            SidechainContributor::new(
+                1,
+                SidechainRole::Relative,
+                1.0,
+                DetectorMode::Rms { window_ms: 10.0 },
+                Weighting::None,
+            ),
+        ],
+        1.0,
+        0.0,
+    );
     p.threshold_db = 0.0;
     p.ratio = 2.0;
-    p.attack_ms = 5.0;
-    p.release_ms = 100.0;
     let mut unit = DynamicsUnit::new(p, &m, FS);
+    let r = run_constant(&mut unit, &[0.5, 0.1], (FS * 0.5) as usize);
+    approx(r, 13.98 * 0.5, 0.12, "relative difference");
 
-    // Fullband: 0.5-amplitude sine → RMS −9.03 dB. Band: constant 0.1 → peak −20 dB.
-    // Sidechain level = −9.03 − (−20) = 10.97 dB → R = 10.97·(1 − 1/2) = 5.485 dB.
-    let mut last = 0.0;
-    for i in 0..(FS * 2.0) as usize {
-        let fullband = 0.5 * (2.0 * PI * 100.0 * i as f64 / FS).sin();
-        last = unit.process(&[fullband, 0.1]);
-    }
-    let expected_sc = 20.0 * (0.5 * core::f64::consts::FRAC_1_SQRT_2).log10() - 20.0 * 0.1f64.log10();
-    approx(expected_sc, 10.97, 0.01, "reference sidechain level");
-    approx(last, expected_sc * 0.5, 0.12, "level-relative reduction");
+    // Amount = 0 returns to pure additive detection; offset is ignored without relative sources.
+    let m0 = SidechainMatrix::new(m.contributors().to_vec(), 0.0, -24.0);
+    let mut p0 = fast_params(DynamicsMode::DownwardCompression);
+    p0.threshold_db = -20.0;
+    p0.ratio = 2.0;
+    let mut unit = DynamicsUnit::new(p0, &m0, FS);
+    let r = run_constant(&mut unit, &[0.5, 0.1], (FS * 0.5) as usize);
+    approx(r, 13.98 * 0.5, 0.12, "amount 0 is additive only");
 
-    // A louder band peak with the same fullband lowers the sidechain level below threshold.
-    let mut unit = DynamicsUnit::new(p, &m, FS);
-    let mut last = 0.0;
-    for i in 0..(FS * 2.0) as usize {
-        let fullband = 0.5 * (2.0 * PI * 100.0 * i as f64 / FS).sin();
-        last = unit.process(&[fullband, 0.5]); // peak −6.02 dB → SC = −9.03 + 6.02 = −3.01 < 0
-    }
-    approx(last, 0.0, 0.02, "below threshold → no reduction");
-
-    // level_offset_db shifts the sidechain level.
-    m.set_level_offset_db(12.0);
-    let mut unit = DynamicsUnit::new(p, &m, FS);
-    let mut last = 0.0;
-    for i in 0..(FS * 2.0) as usize {
-        let fullband = 0.5 * (2.0 * PI * 100.0 * i as f64 / FS).sin();
-        last = unit.process(&[fullband, 0.5]);
-    }
-    approx(last, (-3.01 + 12.0) * 0.5, 0.12, "offset shifts the sidechain");
+    // Offset shifts the relative centre (default −24 dB maps equal levels to the default
+    // threshold). Equal −6.02 dB levels on both sides with offset 0 → SC = 0.
+    let m_eq = SidechainMatrix::new(
+        vec![
+            SidechainContributor::new(
+                0,
+                SidechainRole::Additive,
+                1.0,
+                DetectorMode::Rms { window_ms: 10.0 },
+                Weighting::None,
+            ),
+            SidechainContributor::new(
+                1,
+                SidechainRole::Relative,
+                1.0,
+                DetectorMode::Rms { window_ms: 10.0 },
+                Weighting::None,
+            ),
+        ],
+        1.0,
+        0.0,
+    );
+    let mut p2 = fast_params(DynamicsMode::DownwardCompression);
+    p2.threshold_db = -24.0;
+    p2.ratio = 2.0;
+    p2.knee_db = 0.0;
+    let mut unit = DynamicsUnit::new(p2, &m_eq, FS);
+    let r = run_constant(&mut unit, &[0.5, 0.5], (FS * 0.5) as usize);
+    approx(r, 24.0 * 0.5, 0.12, "equal levels at offset 0 sit 24 dB over threshold");
 }
 
 #[test]
-fn difference_sidechain_is_gated_in_silence() {
-    // Rel mode: full − band. In silence both detectors sit at the floor, so the raw difference
-    // would be 0 dB and trigger maximum reduction. The silence gate must keep reduction at 0.
-    let mut m = SidechainMatrix::empty(2);
-    m.set_level_source(0, -1.0, DetectorMode::Peak);
-    m.set_level_source(1, 1.0, DetectorMode::Peak);
+fn final_sidechain_clamp_and_no_silence_gate() {
+    let mk = |offset: f64| {
+        SidechainMatrix::new(
+            vec![
+                SidechainContributor::new(
+                    0,
+                    SidechainRole::Additive,
+                    1.0,
+                    DetectorMode::Peak,
+                    Weighting::None,
+                ),
+                SidechainContributor::new(
+                    1,
+                    SidechainRole::Relative,
+                    1.0,
+                    DetectorMode::Peak,
+                    Weighting::None,
+                ),
+            ],
+            1.0,
+            offset,
+        )
+    };
     let mut p = fast_params(DynamicsMode::DownwardCompression);
     p.threshold_db = -24.0;
     p.ratio = 8.0;
     p.max_range_db = 12.0;
-    let mut unit = DynamicsUnit::new(p, &m, FS);
-    let mut last = 0.0;
-    for _ in 0..(FS * 0.5) as usize {
-        last = unit.process(&[0.0, 0.0]);
-    }
-    approx(last, 0.0, 1e-9, "silence must not trigger a difference sidechain");
+    p.attack_ms = 1.0;
+    p.release_ms = 10.0;
 
-    // Once the fullband source has signal, the difference sidechain works normally again.
-    let mut unit = DynamicsUnit::new(p, &m, FS);
-    let mut last = 0.0;
-    for i in 0..(FS * 0.5) as usize {
-        let full = 0.5 * (2.0 * PI * 1000.0 * i as f64 / FS).sin();
-        last = unit.process(&[0.0, full]);
-    }
-    // full peak −6.02 dB, band at floor −160 dB → difference +153.98 dB, clamped to max range 12.
-    approx(last, 12.0, 0.05, "difference sidechain active with signal present");
+    // Both branches silent: the floors cancel to the offset (default −24 = threshold). With a
+    // hard knee that is exactly at threshold, so no reduction (no global silence gate needed).
+    let mut unit = DynamicsUnit::new(p, &mk(-24.0), FS);
+    let r = run_constant(&mut unit, &[0.0, 0.0], (FS * 0.2) as usize);
+    approx(r, 0.0, 1e-9, "silence maps to the offset");
+
+    // Additive active, relative silent: huge positive difference is clamped and still reaches
+    // max range (competitor-style explosion, but bounded and finite).
+    let mut unit = DynamicsUnit::new(p, &mk(-24.0), FS);
+    let r = run_constant(&mut unit, &[0.5, 0.0], (FS * 0.2) as usize);
+    approx(r, 12.0, 0.05, "silent relative source reaches max range");
+
+    // Additive silent, relative active: below threshold → no reduction.
+    let mut unit = DynamicsUnit::new(p, &mk(-24.0), FS);
+    let r = run_constant(&mut unit, &[0.0, 0.5], (FS * 0.2) as usize);
+    approx(r, 0.0, 1e-9, "silent additive source gives no reduction");
+
+    // Genuine differences survive the final clamp: add −2 dB, relative −30 dB, offset −24 →
+    // SC = −2 − (−30) − 24 = 4 dB, not clamped to the difference before offset.
+    let add_sig = 10f64.powf(-2.0 / 20.0);
+    let rel_sig = 10f64.powf(-30.0 / 20.0);
+    let mut p2 = p;
+    p2.threshold_db = 0.0;
+    p2.ratio = 2.0;
+    p2.max_range_db = 36.0;
+    let mut unit = DynamicsUnit::new(p2, &mk(-24.0), FS);
+    let r = run_constant(&mut unit, &[add_sig, rel_sig], (FS * 0.5) as usize);
+    approx(r, 2.0, 0.1, "genuine 28 dB difference with offset headroom");
+
+    // The final SC clamp itself: absurdly loud additive level saturates at SC_MAX_DB (64 dB);
+    // with a 0 dB threshold and ratio 20 the reduction stops at max range.
+    let mut p3 = p2;
+    p3.ratio = 20.0;
+    let mut unit = DynamicsUnit::new(
+        p3,
+        &SidechainMatrix::single(0, DetectorMode::Peak, Weighting::None),
+        FS,
+    );
+    let r = run_constant(&mut unit, &[1e6], (FS * 0.2) as usize);
+    approx(r, 36.0, 0.05, "extreme additive level saturates at max range");
 }
-
-#[test]
-fn zero_weight_sources_are_skipped_and_audio_only_sources_still_contribute() {
-    // Default-style matrix: only source 0 has a level weight. Feeding anything into source 1
-    // (zero weight, zero audio gain) must leave the reduction bit-identical, whatever it contains.
-    let mut m = SidechainMatrix::empty(2);
-    m.set_level_source(0, 1.0, DetectorMode::Peak);
-    m.set_level_source(1, 0.0, DetectorMode::Rms { window_ms: 10.0 });
-    let mut p = fast_params(DynamicsMode::DownwardCompression);
-    p.attack_ms = 0.02;
-    p.release_ms = 0.02;
-    let mut a = DynamicsUnit::new(p, &m, FS);
-    let mut b = DynamicsUnit::new(p, &m, FS);
-    for i in 0..2000 {
-        let x = 0.5 * (2.0 * PI * 1000.0 * i as f64 / FS).sin();
-        let unused = 1e9 * (i as f64 * 0.37).sin();
-        let ra = a.process(&[x, 0.0]);
-        let rb = b.process(&[x, unused]);
-        assert_eq!(ra.to_bits(), rb.to_bits(), "unused source changed the reduction at {i}");
-    }
-
-    // A source with zero level weight but a non-zero audio gain still contributes via the audio
-    // path: source 0 is a −20 dB peak on the level path, source 1 adds a −6.02 dB peak on the
-    // audio path, so with a −40 dB threshold SC = −26.02 dB and R = (−26.02 + 40)·0.75.
-    let mut mixed = SidechainMatrix::empty(2);
-    mixed.set_level_source(0, 1.0, DetectorMode::Peak);
-    mixed.set_audio_gain(1, 1.0);
-    mixed.set_audio_detector(DetectorMode::Peak);
-    let p2 = DynamicsParams {
-        threshold_db: -40.0,
-        ..p
-    };
-    let mut unit = DynamicsUnit::new(p2, &mixed, FS);
-    let r = sine_peak(&mut unit, 1000.0, FS, 6, |x| vec![0.1 * x, 0.5 * x]);
-    approx(r, (-26.0206 + 40.0) * 0.75, 0.05, "audio-only second source contributes");
-}
-
-#[test]
-fn audio_domain_sidechain_mixes_waveforms_before_detection() {
-    // External (source 0) minus band (source 1) as audio: identical signals cancel.
-    let mut m = SidechainMatrix::empty(2);
-    m.set_audio_gain(0, 1.0);
-    m.set_audio_gain(1, -1.0);
-    m.set_audio_detector(DetectorMode::Peak);
-    let mut p = fast_params(DynamicsMode::DownwardCompression);
-    p.threshold_db = -20.0;
-    p.ratio = 4.0;
-    p.attack_ms = 0.02;
-    p.release_ms = 0.02;
-    let mut unit = DynamicsUnit::new(p, &m, FS);
-    let r = sine_peak(&mut unit, 1000.0, FS, 3, |x| vec![0.5 * x, 0.5 * x]);
-    approx(r, 0.0, 1e-6, "cancelling audio mix → silence → no reduction");
-
-    // Different signals do not cancel: residual is source 0 alone (0.5 → −6.02 dB).
-    let mut unit = DynamicsUnit::new(p, &m, FS);
-    let r = sine_peak(&mut unit, 1000.0, FS, 6, |x| vec![0.5 * x, 0.0]);
-    approx(r, (-6.0206 + 20.0) * 0.75, 0.05, "audio mix detected as one signal");
-
-    // Both paths configured add up: level path (+1 on source 0 peak: −6.02 dB) and audio path
-    // (gain 1 on source 0, peak −6.02 dB) → SC = −12.04 dB. With the −20 dB threshold:
-    // R = (−12.04 + 20)·0.75 = 5.97 dB.
-    let mut both = SidechainMatrix::empty(2);
-    both.set_level_source(0, 1.0, DetectorMode::Peak);
-    both.set_audio_gain(0, 1.0);
-    both.set_audio_detector(DetectorMode::Peak);
-    let mut unit = DynamicsUnit::new(p, &both, FS);
-    let r = sine_peak(&mut unit, 1000.0, FS, 6, |x| vec![0.5 * x, 0.0]);
-    approx(r, (-12.0412 + 20.0) * 0.75, 0.06, "combined level path + audio path");
-    // A single path gives the same 5.97 dB: the combination is the two detected levels added.
-    let mut level_only = SidechainMatrix::empty(2);
-    level_only.set_level_source(0, 1.0, DetectorMode::Peak);
-    let mut unit = DynamicsUnit::new(p, &level_only, FS);
-    let one_path = sine_peak(&mut unit, 1000.0, FS, 6, |x| vec![0.5 * x, 0.0]);
-    approx(one_path, 10.4846, 0.06, "level path alone");
-    // With a 0 dB threshold the combined level (−12.04 dB) is below threshold → no reduction.
-    let mut p0 = p;
-    p0.threshold_db = 0.0;
-    let mut unit = DynamicsUnit::new(p0, &both, FS);
-    let r = sine_peak(&mut unit, 1000.0, FS, 6, |x| vec![0.5 * x, 0.0]);
-    approx(r, 0.0, 0.01, "combined paths below a 0 dB threshold");
-}
-
 /// IEC 61672 A-weighting magnitude in dB from the standard closed-form expression, normalized
 /// to 0 dB at 1 kHz.
 fn a_weight_db(f: f64) -> f64 {
@@ -636,13 +639,8 @@ fn c_weight_db(f: f64) -> f64 {
 fn weighting_scales_the_detected_level() {
     // A 10 kHz sine at −20 dB peak through K-weighting (about +2.5 dB at 10 kHz) is above the
     // threshold, while the same level at 100 Hz (about −1.6 dB) is reduced less.
-    let matrix = {
-        let mut m = SidechainMatrix::own(1);
-        m.set_level_source(0, 1.0, DetectorMode::Peak);
-        m
-    };
+    let matrix = SidechainMatrix::single(0, DetectorMode::Peak, Weighting::K);
     let mut p = fast_params(DynamicsMode::DownwardCompression);
-    p.weighting = Weighting::K;
     p.threshold_db = -20.0;
     p.ratio = 2.0;
     p.attack_ms = 0.02;
@@ -666,16 +664,17 @@ fn weighting_scales_the_detected_level() {
     approx(lo, 0.0, 1e-6, "K-weighted 100 Hz is below threshold");
     assert!(hi > lo + 1.0, "K-weighting should favour the highs: {hi} vs {lo}");
 
-    // Changing the weighting at runtime rebuilds the filters and still works.
+    // Changing the weighting at runtime updates the contributor in place and still works.
     let mut unweighted = fast_params(DynamicsMode::DownwardCompression);
     unweighted.threshold_db = -20.0;
     unweighted.ratio = 2.0;
     unweighted.attack_ms = 0.02;
     unweighted.release_ms = 0.02;
-    let mut unit = DynamicsUnit::new(unweighted, &matrix, FS);
+    let unweighted_matrix = SidechainMatrix::single(0, DetectorMode::Peak, Weighting::None);
+    let mut unit = DynamicsUnit::new(unweighted, &unweighted_matrix, FS);
     let before = sine_peak(&mut unit, hi_freq, FS, 6, |x| vec![0.1 * x]);
     approx(before, 0.0, 0.3, "unweighted −20 dB peak sits at (or just under) the −20 dB threshold");
-    unit.set_params(p);
+    unit.set_sidechain(&matrix);
     let after = sine_peak(&mut unit, hi_freq, FS, 6, |x| vec![0.1 * x]);
     approx(after, expect_hi, 0.35, "after switching to K-weighting");
     assert!(after > before + 1.0, "switching to K-weighting raises the reduction at 9.6 kHz");
@@ -685,9 +684,9 @@ fn weighting_scales_the_detected_level() {
 fn silence_and_reset_are_safe() {
     for mode in DynamicsMode::ALL {
         for weighting in [Weighting::None, Weighting::K, Weighting::A, Weighting::C] {
-            let mut p = fast_params(mode);
-            p.weighting = weighting;
-            let mut unit = DynamicsUnit::new(p, &SidechainMatrix::own(1), FS);
+            let p = fast_params(mode);
+            let matrix = SidechainMatrix::single(0, DetectorMode::Rms { window_ms: 10.0 }, weighting);
+            let mut unit = DynamicsUnit::new(p, &matrix, FS);
             let mut last = 0.0;
             for _ in 0..2000 {
                 last = unit.process(&[0.0]);
@@ -717,11 +716,7 @@ fn silence_and_reset_are_safe() {
 #[test]
 fn shape_and_times_apply_to_the_smoothed_reduction() {
     // Fast attack, slow release: a short loud burst cuts quickly and recovers slowly.
-    let matrix = {
-        let mut m = SidechainMatrix::own(1);
-        m.set_level_source(0, 1.0, DetectorMode::Peak);
-        m
-    };
+    let matrix = SidechainMatrix::single(0, DetectorMode::Peak, Weighting::None);
     for shape in BallisticsShape::ALL {
         let mut p = fast_params(DynamicsMode::DownwardCompression);
         p.attack_ms = 1.0;

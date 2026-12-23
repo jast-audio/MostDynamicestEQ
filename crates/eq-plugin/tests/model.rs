@@ -6,8 +6,8 @@ use eq_core::dynamics::{DetectorMode, DynamicsMode, Weighting};
 use eq_core::params::{TILT_MAX_GAIN_DB, GAIN_MAX_DB};
 use eq_core::{BandKind, NEUTRAL_Q};
 use eq_plugin::{
-    BandKindParam, BandParamSet, DetectorParam, DynamicsModeParam, EqParams, KernelPresetParam, PhaseModeParam, WeightingParam,
-    NUM_BANDS,
+    BandKindParam, BandParamSet, DetectorParam, DynamicsModeParam, EqParams, KernelPresetParam, PhaseModeParam,
+    ScEntry, ScSection, WeightingParam, NUM_BANDS, SC_SRC_FULL, SC_SRC_OWN,
 };
 use nice_plug::prelude::*;
 
@@ -19,12 +19,9 @@ const FILTER_IDS: [&str; 6] = [
     "band_q",
     "band_order",
 ];
-const DYNAMICS_IDS: [&str; 15] = [
+const DYNAMICS_IDS: [&str; 11] = [
     "dyn_on",
     "dyn_mode",
-    "dyn_detector",
-    "dyn_rms_ms",
-    "dyn_weighting",
     "dyn_threshold",
     "dyn_ratio",
     "dyn_knee",
@@ -32,8 +29,7 @@ const DYNAMICS_IDS: [&str; 15] = [
     "dyn_release",
     "dyn_shape",
     "dyn_range",
-    "dyn_src_own",
-    "dyn_src_full",
+    "dyn_amount",
     "dyn_offset",
 ];
 const SAT_IDS: [&str; 6] = [
@@ -49,7 +45,7 @@ const SAT_IDS: [&str; 6] = [
 fn param_map_lists_every_band_parameter_with_unique_ids() {
     let params = EqParams::default();
     let map = params.param_map();
-    // 1 global bypass + 24 bands × (6 filter + 15 dynamics + 6 saturation) host parameters.
+    // 1 global bypass + 24 bands × (6 filter + 11 dynamics + 6 saturation) host parameters.
     assert_eq!(
         map.len(),
         1 + NUM_BANDS * (FILTER_IDS.len() + DYNAMICS_IDS.len() + SAT_IDS.len())
@@ -60,7 +56,7 @@ fn param_map_lists_every_band_parameter_with_unique_ids() {
     // Mode/topology settings are persisted state, not host parameters: they must not appear in
     // the host's parameter list at all (so hosts cannot automate or show them).
     for band in 1..=NUM_BANDS {
-        for name in ["band_phase", "band_kernel", "sat_pre_type", "sat_post_type", "sat_os"] {
+        for name in ["band_phase", "band_kernel", "sat_pre_type", "sat_post_type", "sat_pre_os", "sat_post_os", "sc_matrix"] {
             let id = format!("{name}_{band}");
             assert!(!ids.contains(&id), "non-parameter setting leaked into param map: {id}");
         }
@@ -92,7 +88,8 @@ fn fresh_instance_has_no_bands_on() {
         assert_eq!(band.kernel(), KernelPresetParam::Balanced);
         assert_eq!(band.sat_pre_type(), eq_plugin::SaturationKindParam::Off);
         assert_eq!(band.sat_post_type(), eq_plugin::SaturationKindParam::Off);
-        assert_eq!(band.sat_os(), eq_plugin::OversampleParam::X2);
+        assert_eq!(band.sat_pre_os(), eq_plugin::OversampleParam::X2);
+        assert_eq!(band.sat_post_os(), eq_plugin::OversampleParam::X2);
         assert!(!band.is_used(), "fresh slots are unused");
     }
     assert_eq!(params.bands[0].freq.value(), 1000.0);
@@ -128,11 +125,12 @@ fn persisted_mode_settings_survive_state_round_trip() {
     b.set_kernel(KernelPresetParam::Long);
     b.set_sat_pre_type(SaturationKindParam::Tape);
     b.set_sat_post_type(SaturationKindParam::Tube);
-    b.set_sat_os(OversampleParam::X8);
+    b.set_sat_pre_os(OversampleParam::X8);
+    b.set_sat_post_os(OversampleParam::Off);
     let fields = source.serialize_fields();
-    // One persisted key per mode setting per band (phase, kernel, sat pre/post type, sat OS,
-    // used flag), uniquely suffixed.
-    assert_eq!(fields.len(), NUM_BANDS * 6);
+    // One persisted key per non-parameter setting per band (phase, kernel, sat pre/post type,
+    // sat pre/post OS, used flag, sidechain matrix), uniquely suffixed.
+    assert_eq!(fields.len(), NUM_BANDS * 8);
     assert!(fields.keys().any(|k| k.contains("phase")), "missing phase key: {:?}", fields.keys().take(6).collect::<Vec<_>>());
 
     let restored = EqParams::default();
@@ -142,10 +140,47 @@ fn persisted_mode_settings_survive_state_round_trip() {
     assert_eq!(rb.kernel(), KernelPresetParam::Long);
     assert_eq!(rb.sat_pre_type(), SaturationKindParam::Tape);
     assert_eq!(rb.sat_post_type(), SaturationKindParam::Tube);
-    assert_eq!(rb.sat_os(), OversampleParam::X8);
+    assert_eq!(rb.sat_pre_os(), OversampleParam::X8);
+    assert_eq!(rb.sat_post_os(), OversampleParam::Off);
+    // Each slot's oversampling feeds only its own saturator parameters.
+    assert_eq!(rb.pre_sat().oversample, eq_core::OversampleFactor::X8);
+    assert_eq!(rb.post_sat().oversample, eq_core::OversampleFactor::X1);
     // Other bands and untouched bands keep their defaults.
     assert_eq!(restored.bands[0].phase(), PhaseModeParam::Minimum);
     assert_eq!(restored.bands[3].sat_pre_type(), SaturationKindParam::Off);
+}
+
+#[test]
+fn persisted_sidechain_matrix_survives_state_round_trip() {
+    use eq_plugin::ScSourcePreset;
+
+    let source = EqParams::default();
+    let b = &source.bands[5];
+    b.set_sc_preset(ScSourcePreset::Custom);
+    b.set_sc_entry(
+        ScSection::Additive,
+        SC_SRC_OWN,
+        ScEntry::new(DetectorParam::Peak, 12.5, WeightingParam::K),
+    );
+    b.set_sc_entry(
+        ScSection::Relative,
+        SC_SRC_OWN,
+        ScEntry::new(DetectorParam::Rms, 33.0, WeightingParam::A),
+    );
+    let mut disabled = ScEntry::new(DetectorParam::Peak, 8.0, WeightingParam::C);
+    disabled.enabled = false;
+    b.set_sc_entry(ScSection::Relative, SC_SRC_FULL, disabled);
+    let fields = source.serialize_fields();
+
+    let restored = EqParams::default();
+    restored.deserialize_fields(&fields);
+    let rb = &restored.bands[5];
+    assert_eq!(rb.sc_entry(ScSection::Additive, SC_SRC_OWN), b.sc_entry(ScSection::Additive, SC_SRC_OWN));
+    assert_eq!(rb.sc_entry(ScSection::Relative, SC_SRC_OWN), b.sc_entry(ScSection::Relative, SC_SRC_OWN));
+    assert_eq!(rb.sc_entry(ScSection::Relative, SC_SRC_FULL), disabled);
+    assert!(!rb.sc_entry(ScSection::Additive, SC_SRC_FULL).present);
+    assert!(restored.bands[4].sc_entry(ScSection::Additive, SC_SRC_OWN).present);
+    assert!(!restored.bands[4].sc_entry(ScSection::Relative, SC_SRC_FULL).present);
 }
 
 #[test]
@@ -156,7 +191,7 @@ fn mode_settings_are_not_host_parameters() {
     let params = EqParams::default();
     let map = params.param_map();
     for (id, _, _) in &map {
-        for needle in ["phase", "kernel", "sat_pre_type", "sat_post_type", "sat_os"] {
+        for needle in ["phase", "kernel", "sat_pre_type", "sat_post_type", "sat_pre_os", "sat_post_os", "sc_matrix"] {
             assert!(!id.contains(needle), "unexpected host parameter {id}");
         }
     }
@@ -290,39 +325,55 @@ fn band_with(kind: BandKindParam, freq: f32, gain: f32, q: f32, order: i32) -> B
 
 #[test]
 fn dynamics_defaults_and_snapshot_mapping() {
+    use eq_core::dynamics::SidechainRole;
+
     let params = EqParams::default();
     let b = &params.bands[0];
     assert!(!b.dyn_on.value());
     let snap = b.dynamics_snapshot();
     assert!(!snap.on);
     assert_eq!(snap.params.mode, DynamicsMode::DownwardCompression);
-    assert_eq!(snap.params.weighting, Weighting::None);
     assert_eq!(snap.params.threshold_db, -24.0);
     assert_eq!(snap.params.ratio, 4.0);
     assert_eq!(snap.params.knee_db, 6.0);
     assert_eq!(snap.params.attack_ms, 10.0);
     assert_eq!(snap.params.release_ms, 100.0);
     assert_eq!(snap.params.max_range_db, 12.0);
-    assert_eq!(snap.detector, DetectorMode::Rms { window_ms: 10.0 });
-    assert_eq!((snap.own, snap.full, snap.offset), (1.0, 0.0, 0.0));
+    assert_eq!(snap.amount, 1.0);
+    assert_eq!(snap.offset, -24.0);
+    assert!(snap.add[SC_SRC_OWN].is_active());
+    assert_eq!(snap.add[SC_SRC_OWN].detector, DetectorParam::Rms);
+    assert_eq!(snap.add[SC_SRC_OWN].weighting, WeightingParam::None);
+    assert!(snap.rel.iter().all(|e| !e.is_active()));
 
-    // Matrix: two sources (own band, fullband input) on the level path, same detector for both.
+    // Matrix: one additive own-band contributor with RMS detector and no weighting.
     let m = snap.matrix();
-    assert_eq!(m.num_sources(), 2);
-    let weights: Vec<f64> = m.sources().iter().map(|s| s.level_weight).collect();
-    let detectors: Vec<DetectorMode> = m.sources().iter().map(|s| s.level_detector).collect();
-    assert_eq!(weights, vec![1.0, 0.0]);
-    assert_eq!(detectors, vec![DetectorMode::Rms { window_ms: 10.0 }; 2]);
-    assert_eq!(m.level_offset_db(), 0.0);
-    assert!(!m.has_audio_path());
+    assert_eq!(m.contributors().len(), 1);
+    let c = m.contributors()[0];
+    assert_eq!(c.source, SC_SRC_OWN);
+    assert_eq!(c.role, SidechainRole::Additive);
+    assert_eq!(c.weight, 1.0);
+    assert_eq!(c.detector, DetectorMode::Rms { window_ms: 5.0 });
+    assert_eq!(c.weighting, Weighting::None);
+    assert_eq!(m.amount(), 1.0);
+    assert_eq!(m.offset_db(), -24.0);
 
-    // Structure changes only when a structural control changes; continuous controls do not.
+    // Only contributor topology rebuilds the unit; continuous params, detector/weighting,
+    // amount/offset and weights update in place.
     let s0 = snap.structure();
     let mut changed = snap;
     changed.params.threshold_db = -12.0;
     assert_eq!(changed.structure(), s0, "threshold must not rebuild the unit");
     changed.params.mode = DynamicsMode::UpwardCompression;
-    assert_ne!(changed.structure(), s0, "mode change must rebuild the unit");
+    assert_eq!(changed.structure(), s0, "mode change must not rebuild the unit");
+    changed.add[SC_SRC_OWN].detector = DetectorParam::Peak;
+    changed.add[SC_SRC_OWN].weighting = WeightingParam::K;
+    changed.offset = -18.0;
+    changed.amount = 0.5;
+    assert_eq!(changed.structure(), s0, "per-contributor settings update in place");
+    let mut topology = snap;
+    topology.rel[SC_SRC_FULL] = ScEntry::new(DetectorParam::Peak, 10.0, WeightingParam::None);
+    assert_ne!(topology.structure(), s0, "additive topology change rebuilds");
 
     // Parameter enums map to the core enums.
     for (p, c) in [
@@ -333,22 +384,60 @@ fn dynamics_defaults_and_snapshot_mapping() {
     ] {
         assert_eq!(p.to_core(), c);
     }
+
+    // Empty slots and preset-created sources default to RMS 5 ms / no weighting / weight 1.
+    let fresh = &params.bands[1];
+    let empty = fresh.sc_entry(ScSection::Additive, SC_SRC_FULL);
+    assert_eq!(empty.detector, DetectorParam::Rms);
+    assert_eq!(empty.rms_ms, 5.0);
+    assert_eq!(empty.weighting, WeightingParam::None);
+    assert_eq!(empty.weight, 1.0);
+    fresh.set_sc_preset(eq_plugin::ScSourcePreset::Full);
+    let full = fresh.sc_entry(ScSection::Additive, SC_SRC_FULL);
+    assert!(full.is_active());
+    assert_eq!(full.detector, DetectorParam::Rms);
+    assert_eq!(full.rms_ms, 5.0);
+    fresh.set_sc_preset(eq_plugin::ScSourcePreset::Rel);
+    let rel = fresh.sc_entry(ScSection::Relative, SC_SRC_FULL);
+    assert!(rel.is_active());
+    assert_eq!(rel.detector, DetectorParam::Rms);
+    assert_eq!(rel.rms_ms, 5.0);
+    fresh.set_sc_preset(eq_plugin::ScSourcePreset::Ext);
+    let ext = fresh.sc_entry(ScSection::Additive, eq_plugin::SC_SRC_EXT);
+    assert!(ext.is_active());
+    assert_eq!(ext.rms_ms, 5.0);
+    assert!(!fresh.sc_entry(ScSection::Additive, SC_SRC_OWN).present);
+    fresh.set_sc_preset(eq_plugin::ScSourcePreset::RelExt);
+    assert!(fresh.sc_entry(ScSection::Additive, SC_SRC_OWN).is_active());
+    let rel_ext = fresh.sc_entry(ScSection::Relative, eq_plugin::SC_SRC_EXT);
+    assert!(rel_ext.is_active());
+    assert_eq!(rel_ext.rms_ms, 5.0);
+
+    // Same source may appear once in Additive and once in Relative with independent settings.
     let mut peak = band_with(BandKindParam::Bell, 1000.0, 0.0, 0.707, 2);
-    peak.dyn_detector = EnumParam::new("Detector", DetectorParam::Peak);
-    peak.dyn_weighting = EnumParam::new("Detector weighting", WeightingParam::K);
-    peak.dyn_src_full = FloatParam::new("Fullband level weight", -0.5, FloatRange::Linear { min: -2.0, max: 2.0 });
+    peak.set_sc_entry(
+        ScSection::Additive,
+        SC_SRC_OWN,
+        ScEntry::new(DetectorParam::Peak, 10.0, WeightingParam::K),
+    );
+    peak.set_sc_entry(
+        ScSection::Relative,
+        SC_SRC_OWN,
+        ScEntry::new(DetectorParam::Rms, 25.0, WeightingParam::A),
+    );
     peak.dyn_threshold = FloatParam::new("Threshold", -18.0, FloatRange::Linear { min: -80.0, max: 0.0 });
     peak.dyn_on = BoolParam::new("Dynamics on", true);
     let snap = peak.dynamics_snapshot();
     assert!(snap.on);
-    assert_eq!(snap.detector, DetectorMode::Peak);
-    assert_eq!(snap.params.weighting, Weighting::K);
     assert_eq!(snap.params.threshold_db, -18.0);
-    assert_eq!(snap.own, 1.0);
-    assert_eq!(snap.full, -0.5);
     let m = snap.matrix();
-    let weights: Vec<f64> = m.sources().iter().map(|s| s.level_weight).collect();
-    assert_eq!(weights, vec![1.0, -0.5]);
+    assert_eq!(m.contributors().len(), 2);
+    assert_eq!(m.contributors()[0].role, SidechainRole::Additive);
+    assert_eq!(m.contributors()[0].detector, DetectorMode::Peak);
+    assert_eq!(m.contributors()[0].weighting, Weighting::K);
+    assert_eq!(m.contributors()[1].role, SidechainRole::Relative);
+    assert_eq!(m.contributors()[1].detector, DetectorMode::Rms { window_ms: 25.0 });
+    assert_eq!(m.contributors()[1].weighting, Weighting::A);
 }
 
 #[test]

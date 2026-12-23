@@ -10,6 +10,11 @@
 //!
 //! Sign convention: `R > 0` reduces level (cut), `R < 0` boosts. Upward modes produce negative
 //! reductions and are therefore only allowed on gain-like bands.
+//!
+//! Sidechain detection is dB-level only. Contributors are split into an additive and a relative
+//! section, each normalized independently to sum 1:
+//! `SC_dB = L_add − amount·L_sub + amount·offset` (when relative contributors are present),
+//! with the final sidechain level clamped to `[LEVEL_FLOOR_DB, SC_MAX_DB]`.
 
 use core::f64::consts::PI;
 
@@ -19,6 +24,11 @@ use crate::params::TILT_MAX_GAIN_DB;
 
 /// Levels are floored at this value so the gain computer never sees −∞.
 pub const LEVEL_FLOOR_DB: f64 = -160.0;
+
+/// Upper bound of the effective sidechain level after Amount and Offset. Beyond this point no
+/// valid threshold/ratio/knee/max-range combination can distinguish a larger value; the clamp
+/// only contains floor artefacts such as a silent relative source.
+pub const SC_MAX_DB: f64 = 64.0;
 
 /// If every weighted level-path source is at or below this level, the level path is treated as
 /// silent (`LEVEL_FLOOR_DB`) instead of summing to 0 dB. Without this, difference-based
@@ -517,123 +527,102 @@ fn c_weighting_stages(fs: f64) -> Vec<Stage> {
 // Sidechain matrix and dynamics unit
 // ---------------------------------------------------------------------------------------------
 
-/// Routing of one sidechain source: its gain on the audio mix path, its weight on the dB level
-/// path, and the detector used for it on the level path.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SidechainSource {
-    /// Gain in the audio waveform mix (`Σ audio_gain[i] · weighted_i`); 0 = not in the mix.
-    pub audio_gain: f64,
-    /// Weight on the dB level path (`Σ level_weight[i] · level_i(dB)`); 0 = not in the sum.
-    pub level_weight: f64,
-    /// Detector mode of this source on the level path.
-    pub level_detector: DetectorMode,
+/// Role of a contributor in the band's dB-level sidechain matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidechainRole {
+    /// Additive section: contributes its detected level to `L_add`.
+    Additive,
+    /// Relative section: contributes its detected level to `L_sub`.
+    Relative,
 }
 
-impl Default for SidechainSource {
-    fn default() -> Self {
+/// One sidechain contributor: a source input plus its own detector and weighting.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SidechainContributor {
+    /// Index into the per-sample source array.
+    pub source: usize,
+    pub role: SidechainRole,
+    /// Nonnegative raw weight; normalized per section inside `DynamicsUnit`.
+    pub weight: f64,
+    pub detector: DetectorMode,
+    pub weighting: Weighting,
+}
+
+impl SidechainContributor {
+    pub fn new(
+        source: usize,
+        role: SidechainRole,
+        weight: f64,
+        detector: DetectorMode,
+        weighting: Weighting,
+    ) -> Self {
         Self {
-            audio_gain: 0.0,
-            level_weight: 0.0,
-            level_detector: DetectorMode::default(),
+            source,
+            role,
+            weight,
+            detector,
+            weighting,
         }
     }
 }
 
-/// Sidechain mixing matrix over `N` sources (own band, other bands, fullband, external, …), one
-/// [`SidechainSource`] per source so the audio gain, level weight and detector of a source can
-/// never go out of sync.
-///
-/// * **Level path (primary):** every source is weighted, detected and combined in dB:
-///   `Σ level_weight[i] · level_i(dB) + level_offset_db`. Signed weights allow differences such
-///   as wideband RMS minus band peak.
-/// * **Audio path (secondary):** weighted source signals are summed as audio
-///   (`Σ audio_gain[i] · weighted_i`), then weighted and detected as one signal. Signed gains
-///   allow waveform cancellation (e.g. external minus band).
-///
-/// If both paths are configured, the detected level is the sum of the level-path dB value and
-/// the audio-path detected level. Every source has its own detector mode (e.g. wideband RMS
-/// minus band peak), so level-relative sidechains with mixed detectors work out of the box.
+/// Sidechain configuration: additive / relative contributors, relative Amount (0..=1) and
+/// Offset (dB, applied only while relative contributors are present).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SidechainMatrix {
-    sources: Vec<SidechainSource>,
-    audio_detector: DetectorMode,
-    level_offset_db: f64,
+    contributors: Vec<SidechainContributor>,
+    amount: f64,
+    offset_db: f64,
 }
 
 impl SidechainMatrix {
-    /// `n` sources with both paths silent.
-    pub fn empty(n: usize) -> Self {
+    pub fn empty() -> Self {
         Self {
-            sources: vec![SidechainSource::default(); n],
-            audio_detector: DetectorMode::default(),
-            level_offset_db: 0.0,
+            contributors: Vec::new(),
+            amount: 1.0,
+            offset_db: 0.0,
         }
     }
 
-    /// Only source 0 at 0 dB on the level path (the usual "detect the band itself").
-    pub fn own(n: usize) -> Self {
-        let mut m = Self::empty(n);
-        if let Some(source) = m.sources.first_mut() {
-            source.level_weight = 1.0;
-        }
-        m
-    }
-
-    /// Per-source routing, in source order.
-    pub fn sources(&self) -> &[SidechainSource] {
-        &self.sources
-    }
-
-    /// Detector applied to the summed audio path.
-    pub fn audio_detector(&self) -> DetectorMode {
-        self.audio_detector
-    }
-
-    /// Offset added to the dB-level sidechain sum.
-    pub fn level_offset_db(&self) -> f64 {
-        self.level_offset_db
-    }
-
-    pub fn num_sources(&self) -> usize {
-        self.sources.len()
-    }
-
-    /// Configure source `index` on the level path (ignored when out of range).
-    pub fn set_level_source(&mut self, index: usize, weight: f64, detector: DetectorMode) {
-        if let Some(source) = self.sources.get_mut(index) {
-            source.level_weight = weight;
-            source.level_detector = detector;
+    pub fn new(contributors: Vec<SidechainContributor>, amount: f64, offset_db: f64) -> Self {
+        Self {
+            contributors,
+            amount,
+            offset_db,
         }
     }
 
-    /// Configure source `index` on the audio waveform-mix path (ignored when out of range).
-    pub fn set_audio_gain(&mut self, index: usize, gain: f64) {
-        if let Some(source) = self.sources.get_mut(index) {
-            source.audio_gain = gain;
-        }
+    /// Convenience constructor for a single additive source 0.
+    pub fn single(source: usize, detector: DetectorMode, weighting: Weighting) -> Self {
+        Self::new(
+            vec![SidechainContributor::new(
+                source,
+                SidechainRole::Additive,
+                1.0,
+                detector,
+                weighting,
+            )],
+            1.0,
+            0.0,
+        )
     }
 
-    pub fn set_audio_detector(&mut self, detector: DetectorMode) {
-        self.audio_detector = detector;
+    pub fn contributors(&self) -> &[SidechainContributor] {
+        &self.contributors
     }
 
-    pub fn set_level_offset_db(&mut self, offset_db: f64) {
-        self.level_offset_db = offset_db;
+    pub fn amount(&self) -> f64 {
+        self.amount
     }
 
-    pub fn has_level_path(&self) -> bool {
-        self.sources.iter().any(|s| s.level_weight != 0.0)
-    }
-
-    pub fn has_audio_path(&self) -> bool {
-        self.sources.iter().any(|s| s.audio_gain != 0.0)
+    pub fn offset_db(&self) -> f64 {
+        self.offset_db
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DynamicsParams {
     pub mode: DynamicsMode,
-    pub weighting: Weighting,
     pub threshold_db: f64,
     /// Ratio ≥ 1.
     pub ratio: f64,
@@ -649,7 +638,6 @@ impl Default for DynamicsParams {
     fn default() -> Self {
         Self {
             mode: DynamicsMode::DownwardCompression,
-            weighting: Weighting::None,
             threshold_db: -24.0,
             ratio: 4.0,
             knee_db: 6.0,
@@ -661,63 +649,63 @@ impl Default for DynamicsParams {
     }
 }
 
-/// One configured dynamics mode instance.
-///
-/// Sources of the sidechain matrix that neither weight the level path nor contribute to the audio
-/// mix (e.g. the fullband input with the default "Band" sidechain preset) are skipped entirely:
-/// their weighting filter, detector and dB conversion never run.
+#[derive(Clone, Debug)]
+struct ContributorState {
+    source: usize,
+    role: SidechainRole,
+    raw_weight: f64,
+    weighting: Weighting,
+    detector_mode: DetectorMode,
+    filter: WeightingFilter,
+    detector: Detector,
+    add_weight: f64,
+    rel_weight: f64,
+}
+
+impl ContributorState {
+    fn new(cfg: SidechainContributor, fs: f64) -> Self {
+        Self {
+            source: cfg.source,
+            role: cfg.role,
+            raw_weight: cfg.weight,
+            weighting: cfg.weighting,
+            detector_mode: cfg.detector,
+            filter: WeightingFilter::new(cfg.weighting, fs),
+            detector: Detector::new(cfg.detector, fs),
+            add_weight: 0.0,
+            rel_weight: 0.0,
+        }
+    }
+}
+
+/// One configured dynamics mode instance with per-contributor dB-level sidechain detection.
 #[derive(Clone, Debug)]
 pub struct DynamicsUnit {
     params: DynamicsParams,
     sample_rate: f64,
-    level_weights: Vec<f64>,
-    audio_gains: Vec<f64>,
-    /// Indices of matrix sources with a non-zero level weight or audio gain, in source order.
-    /// Fixed at construction with the matrix.
-    active_sources: Vec<usize>,
-    level_offset_db: f64,
-    level_filters: Vec<WeightingFilter>,
-    level_detectors: Vec<Detector>,
-    audio_detector: Detector,
+    contributors: Vec<ContributorState>,
+    amount: f64,
+    offset_db: f64,
+    has_add: bool,
+    has_rel: bool,
     ballistics: Ballistics,
-    has_level: bool,
-    has_audio: bool,
 }
 
 impl DynamicsUnit {
     pub fn new(params: DynamicsParams, matrix: &SidechainMatrix, sample_rate: f64) -> Self {
         let fs = sample_rate.max(1.0);
-        let sources = matrix.sources();
-        let n = sources.len();
-        let level_weights: Vec<f64> = sources.iter().map(|s| s.level_weight).collect();
-        let audio_gains: Vec<f64> = sources.iter().map(|s| s.audio_gain).collect();
-        let has_level = level_weights.iter().any(|&w| w != 0.0);
-        let has_audio = audio_gains.iter().any(|&g| g != 0.0);
-        let active_sources: Vec<usize> = sources
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.level_weight != 0.0 || s.audio_gain != 0.0)
-            .map(|(i, _)| i)
-            .collect();
-        let level_detectors: Vec<Detector> = sources.iter().map(|s| Detector::new(s.level_detector, fs)).collect();
-        Self {
+        let mut unit = Self {
             params,
             sample_rate: fs,
-            level_weights,
-            audio_gains,
-            active_sources,
-            level_offset_db: matrix.level_offset_db(),
-            level_filters: (0..n).map(|_| WeightingFilter::new(params.weighting, fs)).collect(),
-            level_detectors,
-            audio_detector: Detector::new(matrix.audio_detector(), fs),
+            contributors: Vec::new(),
+            amount: 1.0,
+            offset_db: 0.0,
+            has_add: false,
+            has_rel: false,
             ballistics: Ballistics::new(params.attack_ms, params.release_ms, params.shape, fs),
-            has_level,
-            has_audio,
-        }
-    }
-
-    pub fn num_sources(&self) -> usize {
-        self.level_weights.len()
+        };
+        unit.set_sidechain(matrix);
+        unit
     }
 
     pub fn params(&self) -> &DynamicsParams {
@@ -725,29 +713,91 @@ impl DynamicsUnit {
     }
 
     pub fn reset(&mut self) {
-        for f in &mut self.level_filters {
-            f.reset();
+        for c in &mut self.contributors {
+            c.filter.reset();
+            c.detector.reset();
         }
-        for d in &mut self.level_detectors {
-            d.reset();
-        }
-        self.audio_detector.reset();
         self.ballistics.reset();
     }
 
-    /// Update the parameters. Changing the weighting rebuilds the filter bank; everything else is
-    /// applied in place. (The matrix, including per-source detector modes, is fixed at
-    /// construction: build a new unit when the sidechain topology changes.)
+    /// Update continuous dynamics parameters in place (also precomputes ballistics coeffs).
     pub fn set_params(&mut self, params: DynamicsParams) {
-        let structure_changed = self.params.weighting != params.weighting;
         self.params = params;
-        if structure_changed {
-            let fs = self.sample_rate;
-            for f in &mut self.level_filters {
-                *f = WeightingFilter::new(params.weighting, fs);
+        self.ballistics.set(params.attack_ms, params.release_ms, params.shape);
+    }
+
+    /// Update the sidechain matrix. Same-topology changes (weights, Amount, Offset, per-contributor
+    /// detector/weighting settings) update in place; topology changes rebuild contributor state.
+    pub fn set_sidechain(&mut self, matrix: &SidechainMatrix) {
+        let desired: Vec<SidechainContributor> = matrix
+            .contributors()
+            .iter()
+            .copied()
+            .filter(|c| c.weight.is_finite() && c.weight > 0.0)
+            .collect();
+        let same_topology = self.contributors.len() == desired.len()
+            && self
+                .contributors
+                .iter()
+                .zip(desired.iter())
+                .all(|(state, cfg)| state.source == cfg.source && state.role == cfg.role);
+        if !same_topology {
+            self.contributors = desired
+                .iter()
+                .copied()
+                .map(|cfg| ContributorState::new(cfg, self.sample_rate))
+                .collect();
+        } else {
+            for (state, cfg) in self.contributors.iter_mut().zip(desired.iter()) {
+                state.raw_weight = cfg.weight;
+                if state.detector_mode != cfg.detector {
+                    state.detector.set_mode(cfg.detector);
+                    state.detector_mode = cfg.detector;
+                }
+                if state.weighting != cfg.weighting {
+                    state.filter = WeightingFilter::new(cfg.weighting, self.sample_rate);
+                    state.weighting = cfg.weighting;
+                }
             }
         }
-        self.ballistics.set(params.attack_ms, params.release_ms, params.shape);
+        self.amount = matrix.amount().clamp(0.0, 1.0);
+        self.offset_db = matrix.offset_db();
+        self.normalize_weights();
+    }
+
+    fn normalize_weights(&mut self) {
+        let mut add_sum = 0.0;
+        let mut rel_sum = 0.0;
+        for c in &mut self.contributors {
+            let w = if c.raw_weight.is_finite() && c.raw_weight > 0.0 {
+                c.raw_weight
+            } else {
+                0.0
+            };
+            match c.role {
+                SidechainRole::Additive => add_sum += w,
+                SidechainRole::Relative => rel_sum += w,
+            }
+        }
+        self.has_add = add_sum > 0.0;
+        self.has_rel = rel_sum > 0.0;
+        for c in &mut self.contributors {
+            let w = if c.raw_weight.is_finite() && c.raw_weight > 0.0 {
+                c.raw_weight
+            } else {
+                0.0
+            };
+            match c.role {
+                SidechainRole::Additive => {
+                    c.add_weight = if add_sum > 0.0 { w / add_sum } else { 0.0 };
+                    c.rel_weight = 0.0;
+                }
+                SidechainRole::Relative => {
+                    c.add_weight = 0.0;
+                    c.rel_weight = if rel_sum > 0.0 { w / rel_sum } else { 0.0 };
+                }
+            }
+        }
     }
 
     /// Current smoothed reduction `R` in dB (positive = cut, negative = boost). Used for the
@@ -767,40 +817,29 @@ impl DynamicsUnit {
     }
 
     /// Feed one sample per sidechain source and get the signed reduction `R` in dB
-    /// (positive = reduce, negative = boost), clamped to ±`max_range_db`. Only sources with a
-    /// non-zero level weight or audio gain are evaluated (see [`Self::active_sources`]).
+    /// (positive = reduce, negative = boost), clamped to ±`max_range_db`.
     #[inline]
     pub fn process(&mut self, sources: &[f64]) -> f64 {
-        let n = self.level_weights.len();
-        debug_assert!(sources.len() >= n);
-        let mut sc_db = 0.0;
-        let mut audio_sum = 0.0;
-        let mut max_level = LEVEL_FLOOR_DB;
-        for &i in &self.active_sources {
-            let x = sources.get(i).copied().unwrap_or(0.0);
-            let w = self.level_filters[i].process(x);
-            if self.has_audio {
-                audio_sum += self.audio_gains[i] * w;
+        let mut add_db = 0.0;
+        let mut rel_db = 0.0;
+        for c in &mut self.contributors {
+            if c.add_weight == 0.0 && c.rel_weight == 0.0 {
+                continue;
             }
-            let weight = self.level_weights[i];
-            if weight != 0.0 {
-                let level = self.level_detectors[i].process(w);
-                max_level = max_level.max(level);
-                sc_db += weight * level;
-            }
+            let x = sources.get(c.source).copied().unwrap_or(0.0);
+            let w = c.filter.process(x);
+            let level = c.detector.process(w);
+            add_db += c.add_weight * level;
+            rel_db += c.rel_weight * level;
         }
-        if self.has_level {
-            // Difference-based sidechains (e.g. full − band) would read 0 dB in silence because
-            // both sources sit at the floor; gate the level path to silence instead.
-            if max_level <= SIDECHAIN_SILENCE_DB {
-                sc_db = LEVEL_FLOOR_DB;
-            } else {
-                sc_db += self.level_offset_db;
-            }
-        }
-        if self.has_audio {
-            sc_db += self.audio_detector.process(audio_sum);
-        }
+        let sc_db = if !self.has_add {
+            LEVEL_FLOOR_DB
+        } else if self.has_rel {
+            add_db + self.amount * (self.offset_db - rel_db)
+        } else {
+            add_db
+        };
+        let sc_db = sc_db.clamp(LEVEL_FLOOR_DB, SC_MAX_DB);
         let target = self.gain_computer().compute(sc_db);
         let range = self.params.max_range_db.abs();
         let target = target.clamp(-range, range);

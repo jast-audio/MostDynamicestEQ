@@ -16,9 +16,36 @@ use super::widgets::{
 };
 use super::EqUi;
 use crate::params::{
-    BandKindParam, BandParamSet, DetectorParam, DynamicsModeParam, KernelPresetParam,
-    OversampleParam, PhaseModeParam, SaturationKindParam, ShapeParam, WeightingParam,
+    sc_band_source, BandKindParam, BandParamSet, DetectorParam, DynamicsModeParam, KernelPresetParam,
+    OversampleParam, PhaseModeParam, SaturationKindParam, ScEntry, ScSection, ScSourcePreset, ShapeParam,
+    WeightingParam, NUM_BANDS, NUM_SC_SOURCES, SC_SRC_EXT, SC_SRC_FULL, SC_SRC_FULL_EQ, SC_SRC_OWN,
 };
+
+fn fmt_freq(f: f64) -> String {
+    if f < 1000.0 {
+        format!("{f:.0} Hz")
+    } else {
+        format!("{:.2} kHz", f / 1000.0)
+    }
+}
+
+fn sat_summary(b: &BandParamSet, pre: bool) -> String {
+    let (kind, drive, os) = if pre {
+        (b.sat_pre_type(), b.sat_pre_drive.value(), b.sat_pre_os())
+    } else {
+        (b.sat_post_type(), b.sat_post_drive.value(), b.sat_post_os())
+    };
+    if kind == SaturationKindParam::Off {
+        "Off".to_owned()
+    } else {
+        format!(
+            "{} · {:+.1} dB · {}",
+            kind.label(),
+            drive,
+            os.short_label()
+        )
+    }
+}
 /// Whether the Filter tab shows the Q slider: order-1 LP/HP and shelves are a single real pole
 /// with no resonance control, and tilt has no Q. Bell keeps Q at every order.
 fn q_control_visible(kind: BandKind, order: i32) -> bool {
@@ -186,23 +213,60 @@ impl EqUi {
             return;
         }
 
-        // Collapsible sections instead of tabs; open/closed state is remembered by egui.
-        // Unindented bodies (no vertical line / extra left padding), separated by a subtle rule.
+        // Collapsible sections in signal-flow order; open/closed state is remembered by egui.
+        // Pre/post-saturation default to collapsed unless already enabled.
+        let (pre_on, post_on, pre_header, post_header, pre_warning) = {
+            let b = &self.params.bands[i];
+            (
+                b.sat_pre_type() != SaturationKindParam::Off,
+                b.sat_post_type() != SaturationKindParam::Off,
+                format!("Pre-saturation · {}", sat_summary(b, true)),
+                format!("Post-saturation · {}", sat_summary(b, false)),
+                post_sat_warning(b),
+            )
+        };
+        ui.spacing_mut().item_spacing.y = 2.0;
+        egui::CollapsingHeader::new(egui::RichText::new(pre_header).strong())
+            .id_salt(("pre_sat", i))
+            .default_open(pre_on)
+            .show_unindented(ui, |ui| {
+                let b = &self.params.bands[i];
+                Self::draw_sat_slot(ui, setter, b, true);
+            });
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
         egui::CollapsingHeader::new(egui::RichText::new("Filter").strong())
+            .id_salt(("filter", i))
             .default_open(true)
             .show_unindented(ui, |ui| self.draw_filter_tab(ui, setter, i));
         ui.add_space(6.0);
         ui.separator();
         ui.add_space(6.0);
         egui::CollapsingHeader::new(egui::RichText::new("Dynamics").strong())
+            .id_salt(("dynamics", i))
             .default_open(true)
             .show_unindented(ui, |ui| self.draw_dynamics_tab(ui, setter, i));
         ui.add_space(6.0);
         ui.separator();
         ui.add_space(6.0);
-        egui::CollapsingHeader::new(egui::RichText::new("Saturation").strong())
-            .default_open(true)
-            .show_unindented(ui, |ui| self.draw_saturation_tab(ui, setter, i));
+        egui::CollapsingHeader::new(egui::RichText::new(post_header).strong())
+            .id_salt(("post_sat", i))
+            .default_open(post_on)
+            .show_unindented(ui, |ui| {
+                let b = &self.params.bands[i];
+                Self::draw_sat_slot(ui, setter, b, false);
+                if let Some(msg) = pre_warning {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new("⚠ Post-saturation warning")
+                            .color(Color32::from_rgb(255, 184, 92))
+                            .strong(),
+                    )
+                    .on_hover_text(msg);
+                    ui.small(msg);
+                }
+            });
     }
 
     fn draw_sat_slot(ui: &mut egui::Ui, setter: &ParamSetter, b: &BandParamSet, pre: bool) {
@@ -264,46 +328,18 @@ impl EqUi {
             setter,
             trim_p,
         );
-    }
-
-    fn draw_saturation_tab(&mut self, ui: &mut egui::Ui, setter: &ParamSetter, i: usize) {
-        let b = &self.params.bands[i];
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Pre-filter saturation").strong());
-        });
-        Self::draw_sat_slot(ui, setter, b, true);
-        ui.add_space(8.0);
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Post-filter saturation").strong());
-        });
-        Self::draw_sat_slot(ui, setter, b, false);
-
-        if let Some(msg) = post_sat_warning(b) {
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new("⚠ Post-saturation warning")
-                    .color(Color32::from_rgb(255, 184, 92))
-                    .strong(),
-            )
-            .on_hover_text(msg);
-            ui.small(msg);
-        }
-
-        // Oversampling only matters while at least one saturation slot is active.
-        if b.sat_pre_type() != SaturationKindParam::Off
-            || b.sat_post_type() != SaturationKindParam::Off
-        {
-            ui.add_space(8.0);
-            ui.separator();
-            let os_options = choices(
-                OversampleParam::ALL,
-                OversampleParam::short_label,
-                OversampleParam::label,
-            );
-            if let Some(os) = choice_row(ui, "Oversample", b.sat_os(), &os_options) {
-                b.set_sat_os(os);
-            }
+        let os_options = choices(
+            OversampleParam::ALL,
+            OversampleParam::short_label,
+            OversampleParam::label,
+        );
+        let (os, set_os): (OversampleParam, fn(&BandParamSet, OversampleParam)) = if pre {
+            (b.sat_pre_os(), BandParamSet::set_sat_pre_os)
+        } else {
+            (b.sat_post_os(), BandParamSet::set_sat_post_os)
+        };
+        if let Some(picked) = choice_row(ui, "Oversample", os, &os_options) {
+            set_os(b, picked);
         }
     }
 
@@ -430,8 +466,275 @@ impl EqUi {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn entry_slider(
+        ui: &mut egui::Ui,
+        label: &str,
+        suffix: &str,
+        min: f32,
+        max: f32,
+        logarithmic: bool,
+        value: f32,
+        tip: &str,
+    ) -> Option<f32> {
+        let mut out = None;
+        ui.horizontal(|ui| {
+            label_cell(ui, label);
+            let mut v = value.clamp(min, max);
+            let r = ui.add(
+                egui::Slider::new(&mut v, min..=max)
+                    .logarithmic(logarithmic)
+                    .suffix(suffix)
+                    .fixed_decimals(2),
+            );
+            let r = if tip.is_empty() {
+                r
+            } else {
+                r.on_hover_text(tip)
+            };
+            if r.changed() {
+                out = Some(v);
+            }
+        });
+        out
+    }
+
+    /// Detector (Peak/RMS + window), weighting and (in Custom) weight controls of one contributor.
+    fn draw_contributor_settings(
+        ui: &mut egui::Ui,
+        b: &BandParamSet,
+        section: ScSection,
+        source: usize,
+        show_weight: bool,
+    ) {
+        let mut e = b.sc_entry(section, source);
+        if show_weight {
+            if let Some(w) = Self::entry_slider(
+                ui,
+                "Weight",
+                "",
+                0.1,
+                5.0,
+                false,
+                e.weight,
+                "Increase to give this source a higher percentage, decrease to give it a lower percentage",
+            ) {
+                e.weight = w;
+                b.set_sc_entry(section, source, e);
+            }
+        }
+        let det_options = choices(
+            DetectorParam::ALL,
+            DetectorParam::short_label,
+            DetectorParam::label,
+        );
+        if let Some(det) = choice_row(ui, "Detector", e.detector, &det_options) {
+            e.detector = det;
+            b.set_sc_entry(section, source, e);
+        }
+        if e.detector == DetectorParam::Rms {
+            if let Some(ms) =
+                Self::entry_slider(ui, "RMS size", " ms", 1.0, 100.0, true, e.rms_ms, "")
+            {
+                e.rms_ms = ms;
+                b.set_sc_entry(section, source, e);
+            }
+        }
+        let w_options = choices(
+            WeightingParam::ALL,
+            WeightingParam::short_label,
+            WeightingParam::label,
+        );
+        if let Some(w) = choice_row(ui, "Weighting", e.weighting, &w_options) {
+            e.weighting = w;
+            b.set_sc_entry(section, source, e);
+        }
+    }
+
+    fn add_sc_source(b: &BandParamSet, section: ScSection, source: usize) {
+        let old = b.sc_entry(section, source);
+        b.set_sc_entry(
+            section,
+            source,
+            ScEntry {
+                present: true,
+                enabled: true,
+                weight: 1.0,
+                ..old
+            },
+        );
+    }
+
+    fn draw_add_source_menu(
+        ui: &mut egui::Ui,
+        b: &BandParamSet,
+        section: ScSection,
+        available_bands: &[(usize, String)],
+    ) {
+        ui.menu_button("+ Add source", |ui| {
+            ui.set_min_width(190.0);
+            for (label, source) in [
+                ("This band", SC_SRC_OWN),
+                ("Fullband", SC_SRC_FULL),
+                ("Sum of bands", SC_SRC_FULL_EQ),
+                ("External sidechain", SC_SRC_EXT),
+            ] {
+                let taken = b.sc_entry(section, source).present;
+                if ui
+                    .add_enabled(!taken, egui::Button::new(label))
+                    .on_disabled_hover_text("Already in this section")
+                    .clicked()
+                {
+                    Self::add_sc_source(b, section, source);
+                    ui.close();
+                }
+            }
+            ui.menu_button("Other bands", |ui| {
+                ui.set_min_width(280.0);
+                if available_bands.is_empty() {
+                    ui.add_enabled(false, egui::Button::new("No other used bands"));
+                }
+                for (k, label) in available_bands {
+                    let source = sc_band_source(*k);
+                    let taken = b.sc_entry(section, source).present;
+                    if ui
+                        .add_enabled(!taken, egui::Button::new(label))
+                        .on_disabled_hover_text("Already in this section")
+                        .clicked()
+                    {
+                        Self::add_sc_source(b, section, source);
+                        ui.close();
+                    }
+                }
+            });
+        });
+    }
+
+    fn draw_sc_section(
+        ui: &mut egui::Ui,
+        b: &BandParamSet,
+        section: ScSection,
+        title: &str,
+        band_labels: &[String],
+        available_bands: &[(usize, String)],
+    ) {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(title).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                Self::draw_add_source_menu(ui, b, section, available_bands);
+            });
+        });
+        let sources: Vec<usize> = (0..NUM_SC_SOURCES)
+            .filter(|&s| b.sc_entry(section, s).present)
+            .collect();
+        if sources.is_empty() {
+            ui.small("No sources.");
+            return;
+        }
+        let sum: f32 = sources
+            .iter()
+            .map(|&s| {
+                let e = b.sc_entry(section, s);
+                if e.is_active() {
+                    e.weight.max(0.0)
+                } else {
+                    0.0
+                }
+            })
+            .sum();
+        let show_weight = sources.len() > 1;
+        for s in sources {
+            let mut e = b.sc_entry(section, s);
+            let label = if s < 4 {
+                ["This band", "Fullband", "Sum of bands", "External sidechain"][s].to_owned()
+            } else {
+                band_labels[s - 4].clone()
+            };
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut e.enabled, "")
+                    .on_hover_text("Bypass / enable this contributor")
+                    .changed()
+                {
+                    b.set_sc_entry(section, s, e);
+                }
+                ui.label(label);
+                if e.is_active() && sum > 0.0 {
+                    ui.small(format!("{:.0}%", 100.0 * e.weight / sum));
+                } else {
+                    ui.small("off");
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if trash_button(ui).on_hover_text("Remove contributor").clicked() {
+                        let mut removed = b.sc_entry(section, s);
+                        removed.present = false;
+                        removed.enabled = false;
+                        b.set_sc_entry(section, s, removed);
+                    }
+                    let resp = ui.button(format!(
+                        "{} · {}",
+                        e.detector.short_label(),
+                        e.weighting.short_label()
+                    ));
+                    egui::Popup::menu(&resp)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            ui.set_min_width(200.0);
+                            Self::draw_contributor_settings(ui, b, section, s, show_weight);
+                        });
+                });
+            });
+        }
+    }
+
+    fn derive_sc_preset(b: &BandParamSet) -> ScSourcePreset {
+        let add: Vec<usize> = (0..NUM_SC_SOURCES)
+            .filter(|&s| b.sc_entry(ScSection::Additive, s).is_active())
+            .collect();
+        let rel: Vec<usize> = (0..NUM_SC_SOURCES)
+            .filter(|&s| b.sc_entry(ScSection::Relative, s).is_active())
+            .collect();
+        match (add.as_slice(), rel.as_slice()) {
+            ([SC_SRC_OWN], []) => ScSourcePreset::Band,
+            ([SC_SRC_FULL], []) => ScSourcePreset::Full,
+            ([SC_SRC_EXT], []) => ScSourcePreset::Ext,
+            ([SC_SRC_OWN], [SC_SRC_FULL]) => ScSourcePreset::Rel,
+            ([SC_SRC_OWN], [SC_SRC_EXT]) => ScSourcePreset::RelExt,
+            _ => ScSourcePreset::Custom,
+        }
+    }
+
     /// Dynamics tab: one gain-reduction (or depth-reduction) mode instance per band.
     fn draw_dynamics_tab(&mut self, ui: &mut egui::Ui, setter: &ParamSetter, i: usize) {
+        let band_labels: Vec<String> = (0..NUM_BANDS)
+            .map(|k| {
+                let kb = &self.params.bands[k];
+                let core = kb.to_core();
+                format!(
+                    "B{} · {} · {} · Q {:.2} · {:+.1} dB",
+                    k + 1,
+                    kb.kind.value().short_label(),
+                    fmt_freq(core.freq),
+                    core.q,
+                    core.gain_db
+                )
+            })
+            .collect();
+        let available_bands: Vec<(usize, String)> = (0..NUM_BANDS)
+            .filter(|&k| k != i && self.params.bands[k].is_used())
+            .map(|k| (k, band_labels[k].clone()))
+            .collect();
+        self.draw_dynamics_tab_inner(ui, setter, i, &band_labels, &available_bands)
+    }
+
+    fn draw_dynamics_tab_inner(
+        &mut self,
+        ui: &mut egui::Ui,
+        setter: &ParamSetter,
+        i: usize,
+        band_labels: &[String],
+        available_bands: &[(usize, String)],
+    ) {
         let b = &self.params.bands[i];
         let kind = b.kind.value().to_core();
         let is_depth = matches!(kind, BandKind::LowPass | BandKind::HighPass);
@@ -490,39 +793,6 @@ impl EqUi {
                 set_enum(setter, &b.dyn_mode, DynamicsModeParam::from_parts(expand, !upward));
             }
         });
-
-        // Detector and RMS window.
-        let det_options = choices(
-            DetectorParam::ALL,
-            DetectorParam::short_label,
-            DetectorParam::label,
-        );
-        let det = choice_row(ui, "Detector", b.dyn_detector.value(), &det_options)
-            .unwrap_or(b.dyn_detector.value());
-        if det != b.dyn_detector.value() {
-            set_enum(setter, &b.dyn_detector, det);
-        }
-        if det == DetectorParam::Rms {
-            slider_row(
-                ui,
-                "RMS size",
-                " ms",
-                Precision::General,
-                "Averaging window of the RMS detector.",
-                setter,
-                &b.dyn_rms_ms,
-            );
-        }
-
-        // Weighting.
-        let w_options = choices(
-            WeightingParam::ALL,
-            WeightingParam::short_label,
-            WeightingParam::label,
-        );
-        if let Some(w) = choice_row(ui, "Weighting", b.dyn_weighting.value(), &w_options) {
-            set_enum(setter, &b.dyn_weighting, w);
-        }
 
         ui.add_space(4.0);
         slider_row(
@@ -588,100 +858,129 @@ impl EqUi {
             set_enum(setter, &b.dyn_shape, shape);
         }
 
-        // Sidechain source: simplified presets over the two level weights; the manual weights
-        // only show up in Custom mode.
+        // Sidechain source preset and contributor settings.
         ui.add_space(6.0);
         ui.label(egui::RichText::new("Sidechain").strong());
-        let own = b.dyn_src_own.value();
-        let full = b.dyn_src_full.value();
-        let near = |a: f32, b: f32| (a - b).abs() < 0.005;
-        let preset_source = if near(own, 1.0) && near(full, 0.0) {
-            0
-        } else if near(own, 0.0) && near(full, 1.0) {
-            1
-        } else if near(own, -1.0) && near(full, 1.0) {
-            2
+        let derived = Self::derive_sc_preset(b);
+        let source = if derived == ScSourcePreset::Custom || self.sidechain_custom[i] {
+            ScSourcePreset::Custom
         } else {
-            3
-        };
-        // Custom stays selected after clicking it even while the weights still equal a preset;
-        // any non-preset weight combination is Custom regardless of the flag.
-        let source = if preset_source == 3 || self.sidechain_custom[i] {
-            3
-        } else {
-            preset_source
+            derived
         };
         let mut new_source = source;
         ui.horizontal(|ui| {
             label_cell(ui, "Source");
             compact_button_spacing(ui);
-            for (idx, label, tip) in [
-                (0, "Band", "Detect from the band's own signal"),
-                (1, "Full", "Detect from the fullband input"),
-                (2, "Rel", "Level-relative: fullband minus band"),
+            for (value, label, tip) in [
+                (ScSourcePreset::Band, "Band", "Detect from this band's own signal"),
+                (ScSourcePreset::Full, "Full", "Detect from the fullband input"),
                 (
-                    3,
+                    ScSourcePreset::Ext,
+                    "Ext",
+                    "Detect from the external sidechain input",
+                ),
+                (
+                    ScSourcePreset::Rel,
+                    "Rel",
+                    "Relative: band level relative to the wideband input",
+                ),
+                (
+                    ScSourcePreset::RelExt,
+                    "RelExt",
+                    "Relative: band level relative to the external sidechain input",
+                ),
+                (
+                    ScSourcePreset::Custom,
                     "Custom",
-                    "Set the own-band and fullband weights manually",
+                    "Build a custom additive / relative sidechain",
                 ),
             ] {
-                if toggle_button(ui, source == idx, label)
+                if toggle_button(ui, source == value, label)
                     .on_hover_text(tip)
                     .clicked()
-                    && source != idx
+                    && source != value
                 {
-                    new_source = idx;
-                    match idx {
-                        0 => {
-                            set_f32(setter, &b.dyn_src_own, 1.0);
-                            set_f32(setter, &b.dyn_src_full, 0.0);
-                        }
-                        1 => {
-                            set_f32(setter, &b.dyn_src_own, 0.0);
-                            set_f32(setter, &b.dyn_src_full, 1.0);
-                        }
-                        2 => {
-                            set_f32(setter, &b.dyn_src_own, -1.0);
-                            set_f32(setter, &b.dyn_src_full, 1.0);
-                        }
-                        _ => {}
-                    }
+                    new_source = value;
                 }
             }
         });
         if new_source != source {
-            self.sidechain_custom[i] = new_source == 3;
+            self.sidechain_custom[i] = new_source == ScSourcePreset::Custom;
+            b.set_sc_preset(new_source);
         }
-        if source == 3 {
+        let source = if new_source != source { new_source } else { source };
+        let amount_tip = "How strongly the relative sources influence detection.";
+
+        match source {
+            ScSourcePreset::Band | ScSourcePreset::Full | ScSourcePreset::Ext => {
+                let (section, src, label) = match source {
+                    ScSourcePreset::Band => {
+                        (ScSection::Additive, SC_SRC_OWN, "Band (additive)")
+                    }
+                    ScSourcePreset::Full => {
+                        (ScSection::Additive, SC_SRC_FULL, "Fullband (additive)")
+                    }
+                    _ => (ScSection::Additive, SC_SRC_EXT, "External sidechain (additive)"),
+                };
+                ui.add_space(3.0);
+                ui.label(egui::RichText::new(label).color(COL_TEXT));
+                Self::draw_contributor_settings(ui, b, section, src, false);
+            }
+            ScSourcePreset::Rel | ScSourcePreset::RelExt => {
+                let (rel_src, rel_label) = if source == ScSourcePreset::Rel {
+                    (SC_SRC_FULL, "Wideband (relative to)")
+                } else {
+                    (SC_SRC_EXT, "External sidechain (relative to)")
+                };
+                ui.add_space(3.0);
+                ui.label(egui::RichText::new("Band (additive)").color(COL_TEXT));
+                Self::draw_contributor_settings(ui, b, ScSection::Additive, SC_SRC_OWN, false);
+                ui.add_space(3.0);
+                ui.label(egui::RichText::new(rel_label).color(COL_TEXT));
+                Self::draw_contributor_settings(ui, b, ScSection::Relative, rel_src, false);
+            }
+            ScSourcePreset::Custom => {
+                ui.add_space(4.0);
+                Self::draw_sc_section(
+                    ui,
+                    b,
+                    ScSection::Additive,
+                    "Additive",
+                    band_labels,
+                    available_bands,
+                );
+                ui.add_space(4.0);
+                Self::draw_sc_section(
+                    ui,
+                    b,
+                    ScSection::Relative,
+                    "Relative to",
+                    band_labels,
+                    available_bands,
+                );
+            }
+        }
+        if b.has_active_relative() {
+            ui.add_space(4.0);
             slider_row(
                 ui,
-                "Own band ×",
-                "",
-                Precision::General,
-                "dB-level weight of the band's own signal in the sidechain sum.",
+                "Amount",
+                " %",
+                Precision::Percent,
+                amount_tip,
                 setter,
-                &b.dyn_src_own,
+                &b.dyn_amount,
             );
             slider_row(
                 ui,
-                "Fullband in ×",
-                "",
+                "Offset",
+                " dB",
                 Precision::General,
-                "dB-level weight of the fullband input in the sidechain sum.",
+                "Centre of the relative difference in dB; equal additive and relative levels sit here.",
                 setter,
-                &b.dyn_src_full,
+                &b.dyn_offset,
             );
-            ui.small("Sidechain level = own·L(own) + full·L(full) + offset.");
         }
-        slider_row(
-            ui,
-            "Offset",
-            " dB",
-            Precision::General,
-            "Offset added to the sidechain level sum, in dB.",
-            setter,
-            &b.dyn_offset,
-        );
     }
 
     // -----------------------------------------------------------------------------------------

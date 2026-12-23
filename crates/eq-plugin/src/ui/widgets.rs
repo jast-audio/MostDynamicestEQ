@@ -22,6 +22,8 @@ pub(super) enum Precision {
     General,
     /// Q: 0.001 below 1, 0.01 above.
     Q,
+    /// Whole percentages (relative Amount).
+    Percent,
 }
 
 fn display_decimals(precision: Precision, value: f32) -> usize {
@@ -43,6 +45,7 @@ fn display_decimals(precision: Precision, value: f32) -> usize {
                 2
             }
         }
+        Precision::Percent => 0,
     }
 }
 
@@ -109,11 +112,13 @@ pub(super) fn choice_row<T: Copy + PartialEq>(
         compact_button_spacing(ui);
         for &(value, short, tip) in options {
             let selected = value == current;
-            if toggle_button(ui, selected, short)
-                .on_hover_text(tip)
-                .clicked()
-                && !selected
-            {
+            let resp = toggle_button(ui, selected, short);
+            let resp = if tip != short {
+                resp.on_hover_text(tip)
+            } else {
+                resp
+            };
+            if resp.clicked() && !selected {
                 picked = Some(value);
             }
         }
@@ -494,19 +499,21 @@ pub(super) fn reset_band(setter: &ParamSetter, b: &BandParamSet, index: usize) {
         bool [enabled, dyn_on];
         f32 [
             freq, gain, q,
-            dyn_rms_ms, dyn_threshold, dyn_ratio, dyn_knee, dyn_attack, dyn_release, dyn_range,
-            dyn_src_own, dyn_src_full, dyn_offset,
+            dyn_threshold, dyn_ratio, dyn_knee, dyn_attack, dyn_release, dyn_range,
+            dyn_amount, dyn_offset,
             sat_pre_drive, sat_pre_mix, sat_pre_trim, sat_post_drive, sat_post_mix, sat_post_trim,
         ];
         i32 [order];
-        enum [kind, dyn_mode, dyn_detector, dyn_weighting, dyn_shape]
+        enum [kind, dyn_mode, dyn_shape]
     );
     // Persisted (non-parameter) mode settings live outside the host parameter list.
     b.set_phase(d.phase());
     b.set_kernel(d.kernel());
     b.set_sat_pre_type(d.sat_pre_type());
     b.set_sat_post_type(d.sat_post_type());
-    b.set_sat_os(d.sat_os());
+    b.set_sat_pre_os(d.sat_pre_os());
+    b.set_sat_post_os(d.sat_post_os());
+    b.reset_sc_matrix();
     b.set_used(false);
 }
 
@@ -514,8 +521,7 @@ pub(super) fn reset_band(setter: &ParamSetter, b: &BandParamSet, index: usize) {
 mod tests {
     use super::*;
     use crate::params::{
-        DetectorParam, DynamicsModeParam, KernelPresetParam, OversampleParam, PhaseModeParam,
-        SaturationKindParam, WeightingParam,
+        DynamicsModeParam, KernelPresetParam, OversampleParam, PhaseModeParam, SaturationKindParam,
     };
     use eq_core::BandKind;
     #[test]
@@ -559,14 +565,13 @@ mod tests {
         b.set_kernel(KernelPresetParam::Long);
         b.dyn_on = BoolParam::new("Dynamics on", true);
         b.dyn_mode = EnumParam::new("Mode", DynamicsModeParam::UpwardCompression);
-        b.dyn_detector = EnumParam::new("Detector", DetectorParam::Peak);
-        b.dyn_weighting = EnumParam::new("Detector weighting", WeightingParam::K);
         b.dyn_attack = FloatParam::new("Attack", 42.0, defaults.dyn_attack.range());
         b.dyn_range = FloatParam::new("Max range", 30.0, defaults.dyn_range.range());
         b.set_sat_pre_type(SaturationKindParam::Tape);
         b.sat_pre_drive = FloatParam::new("Pre drive", 12.0, defaults.sat_pre_drive.range());
         b.set_sat_post_type(SaturationKindParam::Tube);
-        b.set_sat_os(OversampleParam::X8);
+        b.set_sat_pre_os(OversampleParam::X8);
+        b.set_sat_post_os(OversampleParam::Off);
         b.set_used(true);
 
         let ctx = MockCtx {
@@ -597,9 +602,6 @@ mod tests {
             order,
             dyn_on,
             dyn_mode,
-            dyn_detector,
-            dyn_rms_ms,
-            dyn_weighting,
             dyn_threshold,
             dyn_ratio,
             dyn_knee,
@@ -607,8 +609,7 @@ mod tests {
             dyn_release,
             dyn_shape,
             dyn_range,
-            dyn_src_own,
-            dyn_src_full,
+            dyn_amount,
             dyn_offset,
             sat_pre_drive,
             sat_pre_mix,
@@ -619,7 +620,7 @@ mod tests {
         );
         assert_eq!(
             ctx.writes.lock().unwrap().len(),
-            27,
+            23,
             "every host parameter must be written"
         );
         // Persisted (non-parameter) mode settings are reset directly too.
@@ -627,7 +628,8 @@ mod tests {
         assert_eq!(b.kernel(), KernelPresetParam::Balanced);
         assert_eq!(b.sat_pre_type(), SaturationKindParam::Off);
         assert_eq!(b.sat_post_type(), SaturationKindParam::Off);
-        assert_eq!(b.sat_os(), OversampleParam::X2);
+        assert_eq!(b.sat_pre_os(), OversampleParam::X2);
+        assert_eq!(b.sat_post_os(), OversampleParam::X2);
         assert!(!b.is_used(), "removing a band clears its used flag");
     }
 

@@ -24,7 +24,8 @@ use eq_core::saturate::{SatSlot, SaturatorParams};
 use eq_core::{design_band, dry_effect_sum, BandDesign};
 
 use crate::dynamics_slot::DynamicsSlot;
-use crate::params::{DynSnap, NUM_BANDS};
+use crate::params::{DynSnap, NUM_BANDS, NUM_SC_SOURCES, SC_SRC_FULL, SC_SRC_OWN};
+use crate::sidechain::SidechainSourceBank;
 
 /// Per-band saturation snapshot (pre-filter and post-filter slots).
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -516,13 +517,21 @@ impl LinearEngine {
     /// minimum-phase chain; `full` is the plugin input sample for the fullband detector source.
     /// The returned sample is delayed by `latency_samples()`.
     #[inline]
-    pub fn process_sample(&mut self, ch: usize, mut x: f64, mut full: f64) -> f64 {
+    pub fn process_sample(
+        &mut self,
+        ch: usize,
+        mut x: f64,
+        mut full: f64,
+        bank: Option<&SidechainSourceBank>,
+        mut source_delay: usize,
+    ) -> f64 {
         let ch = ch & 1;
         let states = &mut self.states;
         for stage in &mut self.stages {
             // Every stage delays the fullband source by its output latency so downstream
             // detectors stay aligned with the delayed audio timeline.
             full = stage.delay_full[ch].process(full);
+            source_delay += stage.delay_len;
             match stage.kind {
                 StageKind::Static => {
                     x = stage.conv.process(ch, x);
@@ -546,7 +555,13 @@ impl LinearEngine {
                     let x_del = stage.delay_x[ch].process(x);
                     let kind = state.core.kind;
                     let static_value = state.core.gain_db;
-                    let r = state.dynamics.process(ch, &[conv, full]);
+                    let mut src = [0.0; NUM_SC_SOURCES];
+                    match bank {
+                        Some(bank) => bank.fill_sources(ch, source_delay, &mut src),
+                        None => src[SC_SRC_FULL] = full,
+                    }
+                    src[SC_SRC_OWN] = conv;
+                    let r = state.dynamics.process(ch, &src);
                     let value_eff = if kind == BandKind::Tilt {
                         effective_tilt_db_oct(static_value, r)
                     } else {
@@ -564,7 +579,13 @@ impl LinearEngine {
                     let u_del = stage.delay_u[ch].process(u);
                     let effect = conv - u_del;
                     let x_del = stage.delay_x[ch].process(x);
-                    let r = state.dynamics.process(ch, &[effect, full]);
+                    let mut src = [0.0; NUM_SC_SOURCES];
+                    match bank {
+                        Some(bank) => bank.fill_sources(ch, source_delay, &mut src),
+                        None => src[SC_SRC_FULL] = full,
+                    }
+                    src[SC_SRC_OWN] = effect;
+                    let r = state.dynamics.process(ch, &src);
                     let depth = depth_from_reduction(r, state.snap.params.max_range_db);
                     x = dry_effect_sum(x_del, depth * effect, &mut state.post_sat[ch], &post);
                 }
@@ -626,7 +647,7 @@ fn build_gain_kernel(key: &BandKey, fs: f64, half: usize) -> Vec<f64> {
 mod tests {
     use super::*;
     use core::f64::consts::PI;
-    use eq_core::dynamics::{DetectorMode, DynamicsParams};
+    use eq_core::dynamics::DynamicsParams;
 
     const FS: f64 = 48_000.0;
 
@@ -654,14 +675,13 @@ mod tests {
     }
 
     fn dyn_snap(on: bool, params: DynamicsParams) -> DynSnap {
-        DynSnap {
+        let mut snap = DynSnap {
             on,
             params,
-            detector: DetectorMode::Peak,
-            own: 1.0,
-            full: 0.0,
-            offset: 0.0,
-        }
+            ..DynSnap::default()
+        };
+        snap.add[0].detector = crate::params::DetectorParam::Peak;
+        snap
     }
 
     fn rms(xs: &[f64]) -> f64 {
@@ -673,7 +693,7 @@ mod tests {
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
             let x = amp * (2.0 * PI * freq * i as f64 / FS).sin();
-            out.push(engine.process_sample(0, x, x));
+            out.push(engine.process_sample(0, x, x, None, 0));
         }
         (out, latency)
     }
@@ -778,8 +798,8 @@ mod tests {
         let mut worst = 0.0f64;
         for i in 0..n {
             let x = 1e-4 * ((2.0 * PI * 1000.0 * i as f64 / FS).sin() + 0.3 * (2.0 * PI * 2500.0 * i as f64 / FS).sin());
-            let ys = e_static.process_sample(0, x, x);
-            let yd = e_dyn.process_sample(0, x, x);
+            let ys = e_static.process_sample(0, x, x, None, 0);
+            let yd = e_dyn.process_sample(0, x, x, None, 0);
             worst = worst.max((ys - yd).abs());
         }
         assert!(worst < 1e-7, "dynamic gain at rest differs from static by {worst}");

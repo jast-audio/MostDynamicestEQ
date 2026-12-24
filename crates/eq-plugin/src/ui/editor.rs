@@ -16,9 +16,10 @@ use super::widgets::{
 };
 use super::EqUi;
 use crate::params::{
-    sc_band_source, BandKindParam, BandParamSet, DetectorParam, DynamicsModeParam, KernelPresetParam,
-    OversampleParam, PhaseModeParam, SaturationKindParam, ScEntry, ScSection, ScSourcePreset, ShapeParam,
-    WeightingParam, NUM_BANDS, NUM_SC_SOURCES, SC_SRC_EXT, SC_SRC_FULL, SC_SRC_FULL_EQ, SC_SRC_OWN,
+    sc_band_source, BandKindParam, BandParamSet, DetectorParam, DynamicsModeParam,
+    KernelPresetParam, OversampleParam, PhaseModeParam, SaturationKindParam, ScEntry, ScSection,
+    ScSourcePreset, ShapeParam, WeightingParam, NUM_BANDS, NUM_SC_SOURCES, SC_SRC_EXT, SC_SRC_FULL,
+    SC_SRC_FULL_EQ, SC_SRC_OWN,
 };
 
 fn fmt_freq(f: f64) -> String {
@@ -38,12 +39,7 @@ fn sat_summary(b: &BandParamSet, pre: bool) -> String {
     if kind == SaturationKindParam::Off {
         "Off".to_owned()
     } else {
-        format!(
-            "{} · {:+.1} dB · {}",
-            kind.label(),
-            drive,
-            os.short_label()
-        )
+        format!("{} · {:+.1} dB · {}", kind.label(), drive, os.short_label())
     }
 }
 /// Whether the Filter tab shows the Q slider: order-1 LP/HP and shelves are a single real pole
@@ -145,13 +141,43 @@ impl EqUi {
             let ms = latency as f64 * 1000.0 / self.sample_rate();
             ui.label(egui::RichText::new(format!("Latency: {latency} samples ({ms:.2} ms)")).small().color(COL_TEXT));
             ui.separator();
-            if toggle_button(ui, self.analyzer_on, "Analyzer")
-                .on_hover_text("Show the spectrum analyzer")
-                .clicked()
-            {
-                self.analyzer_on = !self.analyzer_on;
-                self.analyzer.enabled.store(self.analyzer_on, Ordering::Relaxed);
-            }
+            let visualizer_on = self.analyzer_on || self.phase_view;
+            let visualizer = toggle_button(ui, visualizer_on, "Visualizer")
+                .on_hover_text("Graph overlays and phase display options");
+            egui::Popup::menu(&visualizer)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    ui.set_min_width(300.0);
+                    ui.label(egui::RichText::new("Visualizer").strong());
+                    let analyzer_changed = ui
+                        .checkbox(&mut self.analyzer_on, "Analyzer")
+                        .on_hover_text("Show the input/output spectrum analyzer")
+                        .changed();
+                    if analyzer_changed {
+                        self.analyzer
+                            .enabled
+                            .store(self.analyzer_on, Ordering::Relaxed);
+                    }
+                    // Sidebar-style button row instead of a ComboBox: a nested popup would close
+                    // this one on the first click. Range is shown in dB below 0 dBFS.
+                    let range = choice_row(
+                        ui,
+                        "Range",
+                        self.analyzer_range_db,
+                        &[
+                            (40.0, "40", "0 dBFS to −40 dBFS"),
+                            (60.0, "60", "0 dBFS to −60 dBFS"),
+                            (80.0, "80", "0 dBFS to −80 dBFS"),
+                            (100.0, "100", "0 dBFS to −100 dBFS"),
+                            (120.0, "120", "0 dBFS to −120 dBFS"),
+                        ],
+                    );
+                    if let Some(range) = range {
+                        self.analyzer_range_db = range;
+                    }
+                    ui.checkbox(&mut self.phase_view, "Phase response")
+                        .on_hover_text("Overlay the combined wrapped phase response on the lower half of the graph");
+                });
         });
         ui.add_space(2.0);
     }
@@ -641,7 +667,13 @@ impl EqUi {
         for s in sources {
             let mut e = b.sc_entry(section, s);
             let label = if s < 4 {
-                ["This band", "Fullband", "Sum of bands", "External sidechain"][s].to_owned()
+                [
+                    "This band",
+                    "Fullband",
+                    "Sum of bands",
+                    "External sidechain",
+                ][s]
+                    .to_owned()
             } else {
                 band_labels[s - 4].clone()
             };
@@ -660,7 +692,10 @@ impl EqUi {
                     ui.small("off");
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if trash_button(ui).on_hover_text("Remove contributor").clicked() {
+                    if trash_button(ui)
+                        .on_hover_text("Remove contributor")
+                        .clicked()
+                    {
                         let mut removed = b.sc_entry(section, s);
                         removed.present = false;
                         removed.enabled = false;
@@ -867,8 +902,16 @@ impl EqUi {
             label_cell(ui, "Source");
             compact_button_spacing(ui);
             for (value, label, tip) in [
-                (ScSourcePreset::Band, "Band", "Detect from this band's own signal"),
-                (ScSourcePreset::Full, "Full", "Detect from the fullband input"),
+                (
+                    ScSourcePreset::Band,
+                    "Band",
+                    "Detect from this band's own signal",
+                ),
+                (
+                    ScSourcePreset::Full,
+                    "Full",
+                    "Detect from the fullband input",
+                ),
                 (
                     ScSourcePreset::Ext,
                     "Ext",
@@ -903,19 +946,25 @@ impl EqUi {
             self.sidechain_custom[i] = new_source == ScSourcePreset::Custom;
             b.set_sc_preset(new_source);
         }
-        let source = if new_source != source { new_source } else { source };
+        let source = if new_source != source {
+            new_source
+        } else {
+            source
+        };
         let amount_tip = "How strongly the relative sources influence detection.";
 
         match source {
             ScSourcePreset::Band | ScSourcePreset::Full | ScSourcePreset::Ext => {
                 let (section, src, label) = match source {
-                    ScSourcePreset::Band => {
-                        (ScSection::Additive, SC_SRC_OWN, "Band (additive)")
-                    }
+                    ScSourcePreset::Band => (ScSection::Additive, SC_SRC_OWN, "Band (additive)"),
                     ScSourcePreset::Full => {
                         (ScSection::Additive, SC_SRC_FULL, "Fullband (additive)")
                     }
-                    _ => (ScSection::Additive, SC_SRC_EXT, "External sidechain (additive)"),
+                    _ => (
+                        ScSection::Additive,
+                        SC_SRC_EXT,
+                        "External sidechain (additive)",
+                    ),
                 };
                 ui.add_space(3.0);
                 ui.label(egui::RichText::new(label).color(COL_TEXT));

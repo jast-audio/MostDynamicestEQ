@@ -14,6 +14,27 @@ use crate::analyzer::{spectrum_db, ANALYZER_FFT_SIZE};
 const ANALYSIS_SMOOTH_RADIUS_PX: f32 = 2.0;
 /// Subdivision length for cubic interpolation along the pixel x axis.
 const CUBIC_SAMPLE_STEP_PX: f32 = 1.5;
+/// Selectable analyzer vertical ranges in dB below 0 dBFS (the floor is minus the value).
+pub(super) const ANALYZER_RANGE_OPTIONS_DB: [f32; 6] = [40.0, 60.0, 80.0, 100.0, 120.0, 140.0];
+/// Default analyzer range/floor: 0 dBFS down to −80 dBFS.
+pub(super) const ANALYZER_DEFAULT_RANGE_DB: f32 = 80.0;
+/// Tick step of the analyzer's right-hand dB axis.
+const ANALYZER_TICK_STEP_DB: f32 = 20.0;
+
+/// Analyzer axis ticks from 0 dBFS down to the configured floor, inclusive.
+fn analyzer_ticks_db(range_db: f32) -> Vec<f32> {
+    let floor_db = -range_db.clamp(
+        ANALYZER_RANGE_OPTIONS_DB[0],
+        ANALYZER_RANGE_OPTIONS_DB[ANALYZER_RANGE_OPTIONS_DB.len() - 1],
+    );
+    let mut ticks = Vec::new();
+    let mut db = 0.0f32;
+    while db >= floor_db - 0.01 {
+        ticks.push(db);
+        db -= ANALYZER_TICK_STEP_DB;
+    }
+    ticks
+}
 
 /// Box-average `values` over nearby points in pixel x (inclusive radius) into `out`.
 /// `xs` must be sorted ascending and have the same length as `values`/`out`. The window slides
@@ -121,10 +142,14 @@ fn fill_to_floor(painter: &egui::Painter, pts: &[Pos2], floor_y: f32, color: Col
 }
 
 impl EqUi {
-    /// Overlay the input and output FFT spectra on the graph. Vertical scale is dBFS from
-    /// −96 dB (bottom) to 0 dB (top), independent of the EQ's ±dB axis.
+    /// Overlay the input and output FFT spectra on the graph. Vertical scale is dBFS from the
+    /// configured floor (`-analyzer_range_db`) to 0 dBFS, independent of the EQ's ±dB axis.
+    /// When shown, a dBFS axis is drawn inside the right edge of the graph.
     pub(super) fn draw_analyzer(&mut self, painter: &egui::Painter, rect: Rect, fs: f64) {
-        const FLOOR_DB: f32 = -96.0;
+        let floor_db = -self.analyzer_range_db.clamp(
+            ANALYZER_RANGE_OPTIONS_DB[0],
+            ANALYZER_RANGE_OPTIONS_DB[ANALYZER_RANGE_OPTIONS_DB.len() - 1],
+        );
         let n = ANALYZER_FFT_SIZE;
         let bins = n / 2 + 1;
         self.analyzer.input.latest_into(&mut self.an_raw_in);
@@ -132,8 +157,8 @@ impl EqUi {
         spectrum_db(&self.an_raw_in, &mut self.an_fft, &mut self.an_db_in);
         spectrum_db(&self.an_raw_out, &mut self.an_fft, &mut self.an_db_out);
         for k in 0..bins {
-            let raw_in = self.an_db_in[k].clamp(FLOOR_DB, 6.0);
-            let raw_out = self.an_db_out[k].clamp(FLOOR_DB, 6.0);
+            let raw_in = self.an_db_in[k].clamp(floor_db, 6.0);
+            let raw_out = self.an_db_out[k].clamp(floor_db, 6.0);
             let si = &mut self.an_smooth_in[k];
             if raw_in >= *si {
                 *si = raw_in;
@@ -150,7 +175,7 @@ impl EqUi {
         let k_start = ((F_MIN * n as f64 / fs).ceil() as usize).clamp(1, bins - 1);
         let k_end = (((F_MAX * n as f64 / fs).floor() as usize).clamp(k_start, bins - 1)).min(bins - 1);
         let to_y = |db: f32| -> f32 {
-            let t = ((db - FLOOR_DB) / (0.0 - FLOOR_DB)).clamp(0.0, 1.0);
+            let t = ((db - floor_db) / (0.0 - floor_db)).clamp(0.0, 1.0);
             rect.bottom() - t * rect.height()
         };
         for (k, x) in self.an_x.iter_mut().enumerate().take(k_end + 1).skip(k_start) {
@@ -187,14 +212,31 @@ impl EqUi {
             painter.add(Shape::line(in_pts, Stroke::new(1.0, Color32::from_rgba_unmultiplied(130, 145, 170, 120))));
             painter.add(Shape::line(out_pts, Stroke::new(1.4, Color32::from_rgba_unmultiplied(110, 210, 255, 128))));
         }
-        // Top-right: the top-left corner is occupied by the range dropdown.
+        // Top-right, shifted left to leave room for the analyzer's right-hand dBFS axis.
         painter.text(
-            Pos2::new(rect.right() - 6.0, rect.top() + 5.0),
+            Pos2::new(rect.right() - 54.0, rect.top() + 5.0),
             Align2::RIGHT_TOP,
-            "FFT  in (dim) / out (bright)  ·  −96 dBFS…0 dBFS",
+            "FFT  in (dim) / out (bright)",
             FontId::proportional(9.0),
             COL_TEXT,
         );
+        // Right-hand analyzer axis: 0 dBFS at the top down to the configured floor in 20 dB steps.
+        let axis_font = FontId::proportional(10.0);
+        for db in analyzer_ticks_db(self.analyzer_range_db) {
+            let top_tick = db.abs() < 0.01;
+            let (pos, align) = if top_tick {
+                // Keep the top label inside the graph rather than above the top edge.
+                (Pos2::new(rect.right() - 4.0, rect.top() + 2.0), Align2::RIGHT_TOP)
+            } else {
+                (Pos2::new(rect.right() - 4.0, to_y(db) - 1.0), Align2::RIGHT_BOTTOM)
+            };
+            let label = if top_tick {
+                "0 dBFS".to_owned()
+            } else {
+                format!("{db:.0}")
+            };
+            painter.text(pos, align, label, axis_font.clone(), COL_TEXT);
+        }
     }
 }
 
@@ -217,6 +259,21 @@ mod tests {
         presmooth_px(&xs, &vals, 2.0, &mut out);
         assert!((out[2] - 10.0).abs() < 1e-5, "dense window avg {}", out[2]);
         assert_eq!(out[5], 7.0);
+    }
+
+    #[test]
+    fn analyzer_axis_ticks_cover_the_configured_floor_in_20_db_steps() {
+        assert_eq!(
+            analyzer_ticks_db(ANALYZER_DEFAULT_RANGE_DB),
+            vec![0.0, -20.0, -40.0, -60.0, -80.0]
+        );
+        assert_eq!(analyzer_ticks_db(40.0), vec![0.0, -20.0, -40.0]);
+        let full = analyzer_ticks_db(140.0);
+        assert_eq!(full.len(), 8);
+        assert_eq!(full.last().copied(), Some(-140.0));
+        // Values outside the option list clamp to the nearest supported floor.
+        assert_eq!(analyzer_ticks_db(10.0), analyzer_ticks_db(40.0));
+        assert_eq!(analyzer_ticks_db(999.0), analyzer_ticks_db(140.0));
     }
 
     #[test]

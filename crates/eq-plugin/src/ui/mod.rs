@@ -23,6 +23,7 @@ use eq_core::{BandKind, BandParams as CoreBandParams};
 use nice_plug::context::gui::{GuiContext, ParamSetter};
 use nice_plug_egui::{Frame, NiceEguiApp};
 
+use analyzer_view::ANALYZER_DEFAULT_RANGE_DB;
 use crate::analyzer::{AnalyzerShared, AuditionState, ListenMode, ANALYZER_FFT_SIZE};
 use crate::params::{EqParams, NUM_BANDS};
 use widgets::{apply_core, release_transient_focus, reset_band, set_bool};
@@ -51,8 +52,12 @@ pub struct EqUi {
     analyzer: Arc<AnalyzerShared>,
     /// Shared transient solo/delta state (UI → audio).
     audition: Arc<AuditionState>,
-    /// UI-local toggle: draw the input/output FFT overlay.
+    /// UI-local toggle: draw the input/output FFT overlay. Defaults on with a fresh editor.
     analyzer_on: bool,
+    /// Analyzer vertical range in dB below 0 dBFS (the floor is minus this value).
+    analyzer_range_db: f32,
+    /// UI-local toggle: overlay the combined wrapped EQ phase on the lower half of the graph.
+    phase_view: bool,
     /// Delta listening toggle: processed − dry; with Solo active it is the focused band's added
     /// signal. Mutually exclusive with Audition.
     delta: bool,
@@ -90,8 +95,8 @@ impl EqUi {
         audition: Arc<AuditionState>,
     ) -> Self {
         let bins = ANALYZER_FFT_SIZE / 2 + 1;
-        // Fresh editor: listening modes always start off.
-        analyzer.enabled.store(false, Ordering::Relaxed);
+        // Fresh editor: listening modes always start off; the analyzer starts on.
+        analyzer.enabled.store(true, Ordering::Relaxed);
         audition.clear();
         Self {
             params,
@@ -107,7 +112,9 @@ impl EqUi {
             graph_rect: None,
             analyzer,
             audition,
-            analyzer_on: false,
+            analyzer_on: true,
+            analyzer_range_db: ANALYZER_DEFAULT_RANGE_DB,
+            phase_view: false,
             delta: false,
             solo_on: false,
             audition_on: false,
@@ -118,8 +125,8 @@ impl EqUi {
             an_fft: vec![eq_core::C::ZERO; ANALYZER_FFT_SIZE],
             an_db_in: vec![-120.0; bins],
             an_db_out: vec![-120.0; bins],
-            an_smooth_in: vec![-96.0; bins],
-            an_smooth_out: vec![-96.0; bins],
+            an_smooth_in: vec![-ANALYZER_DEFAULT_RANGE_DB; bins],
+            an_smooth_out: vec![-ANALYZER_DEFAULT_RANGE_DB; bins],
             an_x: vec![0.0; bins],
             an_px_in: vec![0.0; bins],
             an_px_out: vec![0.0; bins],
@@ -481,5 +488,30 @@ mod tests {
         ui1.sync_listening_state();
         assert!(!ui1.solo_on, "solo clears when only one band is active");
         assert_eq!(audition1.get(), ListenMode::Off);
+    }
+
+    #[test]
+    fn visualizer_defaults_to_analyzer_on_and_phase_off() {
+        let analyzer = Arc::new(AnalyzerShared::new());
+        let ui = EqUi::new(
+            Arc::new(EqParams::default()),
+            Arc::new(AtomicU32::new(48_000.0f32.to_bits())),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new((0..NUM_BANDS).map(|_| AtomicU32::new(0)).collect()),
+            analyzer.clone(),
+            Arc::new(AuditionState::new()),
+        );
+        assert!(ui.analyzer_on, "analyzer starts enabled");
+        assert_eq!(ui.analyzer_range_db, 80.0, "default analyzer floor is −80 dBFS");
+        assert!(!ui.phase_view, "phase overlay starts hidden");
+        assert!(
+            analyzer.enabled.load(Ordering::Relaxed),
+            "audio-thread analyzer capture starts enabled too"
+        );
+        drop(ui);
+        assert!(
+            !analyzer.enabled.load(Ordering::Relaxed),
+            "closing the editor turns analyzer capture off"
+        );
     }
 }

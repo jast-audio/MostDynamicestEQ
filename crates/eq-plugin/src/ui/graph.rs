@@ -5,11 +5,13 @@ use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Shape, Stroke
 use eq_core::params::{F_MAX, F_MIN, GAIN_MAX_DB, Q_MAX, Q_MIN, TILT_MAX_GAIN_DB};
 use eq_core::{
     audition_design, depth_from_reduction, design_band, effective_tilt_db_oct, effective_value_db,
-    BandKind, BandParams as CoreBandParams, NEUTRAL_Q,
+    BandDesign, BandKind, BandParams as CoreBandParams, NEUTRAL_Q,
 };
 use nice_plug::context::gui::GuiContext;
 
-use super::theme::{band_color, COL_BG, COL_GRID, COL_GRID_STRONG, COL_OVERALL, COL_TEXT};
+use super::theme::{
+    band_color, COL_BG, COL_GRID, COL_GRID_STRONG, COL_OVERALL, COL_PHASE, COL_TEXT,
+};
 use super::widgets::set_f32;
 use super::EqUi;
 use crate::params::{PhaseModeParam, NUM_BANDS};
@@ -71,6 +73,10 @@ impl Zone {
 /// Selectable graph dB ranges (symmetric around 0 dB).
 const DB_RANGES: [f32; 5] = [6.0, 12.0, 18.0, 24.0, 36.0];
 
+/// Phase overlay is wrapped to ±180°. Adjacent samples that jump by more than this are branch
+/// cuts: the line is broken there instead of drawing a misleading vertical stroke.
+const PHASE_BREAK_DEG: f32 = 180.0;
+
 // Graph coordinate mapping
 // ---------------------------------------------------------------------------------------------
 
@@ -91,6 +97,53 @@ fn y_to_db(y: f32, rect: Rect, range: f32) -> f32 {
 
 fn db_to_y(db: f32, rect: Rect, range: f32) -> f32 {
     rect.top() + rect.height() * (0.5 - 0.5 * db / range)
+}
+
+/// Map a phase in degrees into the lower-half phase overlay rectangle.
+fn phase_to_y(deg: f32, rect: Rect) -> f32 {
+    rect.top() + rect.height() * (0.5 - 0.5 * deg / PHASE_BREAK_DEG)
+}
+
+/// Wrap an angle in degrees to the principal range `(-180, 180]`.
+fn wrap_phase_deg(deg: f32) -> f32 {
+    let wrapped = (deg + PHASE_BREAK_DEG).rem_euclid(2.0 * PHASE_BREAK_DEG) - PHASE_BREAK_DEG;
+    if wrapped <= -PHASE_BREAK_DEG {
+        PHASE_BREAK_DEG
+    } else {
+        wrapped
+    }
+}
+
+/// Lower-half overlay rectangle for the phase graph. The magnitude graph keeps the full
+/// rectangle, so enabling phase displaces nothing.
+fn phase_overlay_rect(rect: Rect, show_phase: bool) -> Option<Rect> {
+    show_phase.then(|| {
+        Rect::from_min_max(Pos2::new(rect.left(), rect.center().y), rect.max)
+    })
+}
+
+/// Split a combined wrapped phase curve into polylines, breaking wherever adjacent samples jump
+/// by more than 180° (a branch cut). `n` is the number of frequency intervals (samples − 1).
+fn phase_curve_segments(phases: &[f32], rect: Rect, n: usize) -> Vec<Vec<Pos2>> {
+    let mut segments: Vec<Vec<Pos2>> = Vec::new();
+    let mut current: Vec<Pos2> = Vec::new();
+    let mut previous: Option<f32> = None;
+    let denom = n.max(1) as f32;
+    for (k, &raw_deg) in phases.iter().enumerate() {
+        let deg = wrap_phase_deg(raw_deg);
+        if let Some(prev) = previous {
+            if (deg - prev).abs() > PHASE_BREAK_DEG && !current.is_empty() {
+                segments.push(std::mem::take(&mut current));
+            }
+        }
+        let x = rect.left() + rect.width() * k as f32 / denom;
+        current.push(Pos2::new(x, phase_to_y(deg, rect)));
+        previous = Some(deg);
+    }
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    segments
 }
 
 fn zone_at(pos: Pos2, rect: Rect) -> Zone {
@@ -127,13 +180,18 @@ struct CurveKey {
     live_r_bits: Option<u64>,
     /// Dynamics max-range bits (used by depth curves when live dynamics are drawn).
     max_range_bits: u64,
+    /// Linear-phase bands have the same magnitude target but zero residual phase, so a phase-mode
+    /// switch must invalidate the cached curves.
+    linear_phase: bool,
 }
 
-/// One cached curve: the key it was computed for, the dB samples and the live dynamics label.
+/// One cached curve: the key it was computed for, the dB samples, the wrapped phase samples
+/// (degrees, zero for linear-phase bands) and the live dynamics label.
 #[derive(Clone)]
 struct CachedCurve {
     key: CurveKey,
     curve: Vec<f32>,
+    phase: Vec<f32>,
     dyn_label: Option<String>,
 }
 
@@ -149,18 +207,51 @@ impl CurveCache {
         self.entries[band].as_ref().filter(|entry| entry.key == key)
     }
 
-    fn insert(&mut self, band: usize, key: CurveKey, curve: Vec<f32>, dyn_label: Option<String>) {
+    fn insert(
+        &mut self,
+        band: usize,
+        key: CurveKey,
+        curve: Vec<f32>,
+        phase: Vec<f32>,
+        dyn_label: Option<String>,
+    ) {
         self.entries[band] = Some(CachedCurve {
             key,
             curve,
+            phase,
             dyn_label,
         });
     }
 }
 
-/// Curve samples (dB at each frequency in `freqs`) and the live dynamics label for one band.
-/// `dyn_active` selects the live-dynamics rendering (signed reduction `r_db` dB, depth range
-/// `max_range_db`) instead of the static response.
+/// Magnitude (dB) and wrapped residual phase (degrees) of a band design at every frequency in
+/// `freqs`. Linear-phase bands are represented by their zero-phase target design, so their
+/// residual phase is zero; only their fixed latency is omitted.
+fn response_curves(
+    design: &BandDesign,
+    fs: f64,
+    freqs: &[f64],
+    linear_phase: bool,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut curve = Vec::with_capacity(freqs.len());
+    let mut phase = Vec::with_capacity(freqs.len());
+    for &f in freqs {
+        let h = design.response(f, fs);
+        curve.push(h.db() as f32);
+        phase.push(if linear_phase {
+            0.0
+        } else {
+            h.arg().to_degrees() as f32
+        });
+    }
+    (curve, phase)
+}
+
+/// Curve samples (dB magnitude and wrapped phase in degrees at each frequency in `freqs`) and
+/// the live dynamics label for one band. `dyn_active` selects the live-dynamics rendering
+/// (signed reduction `r_db` dB, depth range `max_range_db`) instead of the static response.
+/// `linear_phase` forces zero residual phase while keeping the same magnitude target.
+#[allow(clippy::too_many_arguments)]
 fn band_curve(
     core: &CoreBandParams,
     fs: f64,
@@ -168,16 +259,12 @@ fn band_curve(
     dyn_active: bool,
     r_db: f64,
     max_range_db: f64,
-) -> (Vec<f32>, Option<String>) {
+    linear_phase: bool,
+) -> (Vec<f32>, Vec<f32>, Option<String>) {
     if !dyn_active {
         let design = design_band(core, fs);
-        return (
-            freqs
-                .iter()
-                .map(|&f| design.response_db(f, fs) as f32)
-                .collect(),
-            None,
-        );
+        let (curve, phase) = response_curves(&design, fs, freqs, linear_phase);
+        return (curve, phase, None);
     }
     match core.kind {
         BandKind::LowPass | BandKind::HighPass => {
@@ -192,6 +279,8 @@ fn band_curve(
                     (20.0 * eff.max(1e-12).log10()) as f32
                 })
                 .collect();
+            // The depth mix is real-valued and zero-phase, so the residual phase stays flat.
+            let phase = vec![0.0; freqs.len()];
             // Show the dB attenuation at the filter floor (H → 0 gives 1 − d).
             let floor_db = 20.0 * (1.0 - depth).max(1e-12).log10();
             let label = if floor_db.abs() >= 0.05 {
@@ -199,7 +288,7 @@ fn band_curve(
             } else {
                 None
             };
-            (curve, label)
+            (curve, phase, label)
         }
         _ => {
             let eff_value = if core.kind == BandKind::Tilt {
@@ -213,17 +302,14 @@ fn band_curve(
             }
             .clamped();
             let design = design_band(&live_core, fs);
-            let curve: Vec<f32> = freqs
-                .iter()
-                .map(|&f| design.response_db(f, fs) as f32)
-                .collect();
+            let (curve, phase) = response_curves(&design, fs, freqs, linear_phase);
             let delta = eff_value - core.gain_db;
             let label = if delta.abs() >= 0.05 {
                 Some(format!("Δ {:+.1} dB", delta))
             } else {
                 None
             };
-            (curve, label)
+            (curve, phase, label)
         }
     }
 }
@@ -261,12 +347,18 @@ impl EqUi {
         let rect = response.rect;
         self.graph_rect = Some(rect);
         let painter = painter.with_clip_rect(rect);
+        let phase_rect = phase_overlay_rect(rect, self.phase_view);
 
-        // Background.
+        // Background and the existing full-height magnitude/FX graph.
         painter.rect_filled(rect, 0.0, COL_BG);
         self.draw_grid(&painter, rect, range);
         if self.analyzer_on {
             self.draw_analyzer(&painter, rect, fs);
+        }
+        // Phase guides sit above the analyzer; the phase curve is drawn below before the EQ
+        // curves, which keep the highest data-layer priority.
+        if let Some(pr) = phase_rect {
+            self.draw_phase_grid(&painter, pr);
         }
 
         // Frequency sample grid (about one point every 2 px).
@@ -324,6 +416,9 @@ impl EqUi {
         // disables dynamics in the visualisation so the curves stop moving.
         let mut views: Vec<BandView> = Vec::new();
         let mut overall = vec![0.0f32; freqs.len()];
+        // Sum of the active bands' wrapped phase samples. Wrapped once more at draw time, which
+        // gives the phase of the serial product H = Π H_i.
+        let mut overall_phase = vec![0.0f32; freqs.len()];
         for i in 0..NUM_BANDS {
             let b = &self.params.bands[i];
             let enabled = b.enabled.value();
@@ -342,9 +437,10 @@ impl EqUi {
                     BandKind::LowPass | BandKind::HighPass => b.phase() == PhaseModeParam::Linear,
                     _ => true,
                 };
-            // Curves are cached per band and recomputed only when the band parameters, sample
-            // rate, graph resolution or live reduction change (not on every repaint).
+            // Curves are cached per band and recomputed only when the band parameters, phase mode,
+            // sample rate, graph resolution or live reduction change (not on every repaint).
             let max_range_db = b.dyn_range.value() as f64;
+            let linear_phase = b.phase() == PhaseModeParam::Linear;
             let key = CurveKey {
                 core,
                 fs_bits: fs.to_bits(),
@@ -355,25 +451,33 @@ impl EqUi {
                 } else {
                     0
                 },
+                linear_phase,
             };
-            let (curve, dyn_label) = match self.curves.get(i, key) {
-                Some(cached) => (cached.curve.clone(), cached.dyn_label.clone()),
+            let (curve, phase, dyn_label) = match self.curves.get(i, key) {
+                Some(cached) => (
+                    cached.curve.clone(),
+                    cached.phase.clone(),
+                    cached.dyn_label.clone(),
+                ),
                 None => {
-                    let (curve, dyn_label) = band_curve(
+                    let (curve, phase, dyn_label) = band_curve(
                         &core,
                         fs,
                         &freqs,
                         dyn_active,
                         self.live_reduction(i),
                         max_range_db,
+                        linear_phase,
                     );
-                    self.curves.insert(i, key, curve.clone(), dyn_label.clone());
-                    (curve, dyn_label)
+                    self.curves
+                        .insert(i, key, curve.clone(), phase.clone(), dyn_label.clone());
+                    (curve, phase, dyn_label)
                 }
             };
             if !inactive {
-                for (sum, v) in overall.iter_mut().zip(curve.iter()) {
-                    *sum += *v;
+                for k in 0..overall.len() {
+                    overall[k] += curve[k];
+                    overall_phase[k] += phase[k];
                 }
             }
             views.push(BandView {
@@ -450,8 +554,8 @@ impl EqUi {
             if let Some(pos) = response.interact_pointer_pos() {
                 if hit(pos).is_none() && rect.contains(pos) {
                     let zone = zone_at(pos, rect);
-                    let core =
-                        zone.params(x_to_freq(pos.x, rect), y_to_db(pos.y, rect, range) as f64);
+                    let core = zone
+                        .params(x_to_freq(pos.x, rect), y_to_db(pos.y, rect, range) as f64);
                     if self.create_band(&core, &setter) {
                         created_here = true;
                     }
@@ -508,7 +612,10 @@ impl EqUi {
                 Some((
                     pos,
                     zone,
-                    zone.params(x_to_freq(pos.x, rect), y_to_db(pos.y, rect, range) as f64),
+                    zone.params(
+                        x_to_freq(pos.x, rect),
+                        y_to_db(pos.y, rect, range) as f64,
+                    ),
                 ))
             }
             _ => None,
@@ -528,7 +635,20 @@ impl EqUi {
         }
 
         // --- Drawing ------------------------------------------------------------------------
-        // Per-band curves (switched-off and Solo-bypassed bands are greyed out).
+        // Combined wrapped phase curve overlaid on the lower half. It sits above the analyzer
+        // (drawn earlier) but below every EQ curve. Branch-cut jumps break the polyline so wraps
+        // do not draw misleading vertical strokes.
+        if let Some(pr) = phase_rect {
+            let stroke = Stroke::new(2.0, COL_PHASE);
+            for segment in phase_curve_segments(&overall_phase, pr, n) {
+                if segment.len() >= 2 {
+                    painter.add(Shape::line(segment, stroke));
+                }
+            }
+        }
+
+        // Per-band curves (switched-off and Solo-bypassed bands are greyed out). These and the
+        // overall curve are drawn after the phase overlay so EQ curves stay on top.
         for v in &views {
             let selected = self.selected == Some(v.index);
             let color = if v.inactive {
@@ -563,7 +683,7 @@ impl EqUi {
             painter.add(Shape::line(pts, Stroke::new(width, color)));
         }
 
-        // Overall curve.
+        // Overall magnitude curve.
         let pts: Vec<Pos2> = overall
             .iter()
             .enumerate()
@@ -620,7 +740,11 @@ impl EqUi {
                     r,
                     Color32::from_rgba_unmultiplied(22, 24, 28, 190),
                 );
-                painter.circle_stroke(v.handle, r, Stroke::new(1.6, v.color.gamma_multiply(0.5)));
+                painter.circle_stroke(
+                    v.handle,
+                    r,
+                    Stroke::new(1.6, v.color.gamma_multiply(0.5)),
+                );
                 painter.text(
                     v.handle,
                     Align2::CENTER_CENTER,
@@ -681,7 +805,7 @@ impl EqUi {
             painter.text(pos, align, label, FontId::proportional(10.0), v.color);
         }
 
-        // Border.
+        // Outer graph border.
         painter.rect_stroke(
             rect,
             0.0,
@@ -721,6 +845,7 @@ impl EqUi {
         self.db_range = new_range;
     }
 
+    /// Full-height magnitude graph grid: frequency and dB lines, with labels.
     fn draw_grid(&self, painter: &egui::Painter, rect: Rect, range: f32) {
         let font = FontId::proportional(10.0);
         // Frequency lines and labels.
@@ -778,6 +903,38 @@ impl EqUi {
             db += step;
         }
     }
+
+    /// Phase overlay guides: only horizontal ±180° / ±90° / 0° lines over the lower half; the
+    /// existing magnitude grid already supplies the frequency lines and labels. Degree labels are
+    /// centered horizontally at the graph midpoint, clear of the dB labels on the left.
+    fn draw_phase_grid(&self, painter: &egui::Painter, rect: Rect) {
+        let font = FontId::proportional(10.0);
+        for deg in [-180.0f32, -90.0, 0.0, 90.0, 180.0] {
+            let y = phase_to_y(deg, rect);
+            let strong = deg == 0.0;
+            painter.line_segment(
+                [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+                Stroke::new(
+                    if strong { 1.4 } else { 1.0 },
+                    if strong { COL_GRID_STRONG } else { COL_GRID },
+                ),
+            );
+            if deg.abs() < PHASE_BREAK_DEG {
+                let label = if strong {
+                    "0°".to_owned()
+                } else {
+                    format!("{deg:+.0}°")
+                };
+                painter.text(
+                    Pos2::new(rect.center().x, y - 1.0),
+                    Align2::CENTER_BOTTOM,
+                    label,
+                    font.clone(),
+                    COL_TEXT,
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -819,6 +976,126 @@ mod tests {
         }
         // Out-of-range values are clamped by the inverse mapping.
         assert_eq!(y_to_db(r.top() - 50.0, r, 18.0), 18.0);
+    }
+
+    #[test]
+    fn phase_overlay_covers_the_lower_half_without_moving_the_magnitude_axis() {
+        let r = graph_rect();
+        assert_eq!(phase_overlay_rect(r, false), None);
+        let phase = phase_overlay_rect(r, true).expect("phase overlay");
+        // The overlay occupies the lower half of the existing graph, full width.
+        assert!((phase.height() - 200.0).abs() < 1e-4);
+        assert!((phase.top() - r.center().y).abs() < 1e-4);
+        assert_eq!(phase.left(), r.left());
+        assert_eq!(phase.right(), r.right());
+        assert_eq!(phase.bottom(), r.bottom());
+        // The magnitude dB axis still spans the whole graph.
+        assert!((db_to_y(0.0, r, 18.0) - r.center().y).abs() < 1e-4);
+        assert!((db_to_y(18.0, r, 18.0) - r.top()).abs() < 1e-4);
+        assert!((db_to_y(-18.0, r, 18.0) - r.bottom()).abs() < 1e-4);
+        // Phase maps +180° to the graph centre, 0° to the overlay centre (75% height), and
+        // -180° to the graph bottom.
+        assert!((phase_to_y(180.0, phase) - phase.top()).abs() < 1e-4);
+        assert!((phase_to_y(0.0, phase) - phase.center().y).abs() < 1e-4);
+        assert!((phase_to_y(-180.0, phase) - phase.bottom()).abs() < 1e-4);
+    }
+
+    #[test]
+    fn wrapped_phase_is_principal_and_breaks_at_branch_cuts() {
+        for (input, expected) in [
+            (0.0f32, 0.0),
+            (180.0, 180.0),
+            (-180.0, 180.0),
+            (181.0, -179.0),
+            (-181.0, 179.0),
+            (540.0, 180.0),
+            (-540.0, 180.0),
+            (720.0, 0.0),
+        ] {
+            assert!(
+                (wrap_phase_deg(input) - expected).abs() < 1e-3,
+                "wrap({input}) = {}, expected {expected}",
+                wrap_phase_deg(input)
+            );
+        }
+        let r = graph_rect();
+        let phase = phase_overlay_rect(r, true).unwrap();
+        // A continuous stretch stays one polyline.
+        let continuous = phase_curve_segments(&[-60.0, -20.0, 30.0, 80.0], phase, 3);
+        assert_eq!(continuous.len(), 1);
+        assert_eq!(continuous[0].len(), 4);
+        // Crossing +180° → −180° breaks the line instead of drawing a vertical stroke.
+        let wrapped = phase_curve_segments(&[170.0, 175.0, -175.0, -170.0], phase, 3);
+        assert_eq!(wrapped.len(), 2);
+        assert_eq!(wrapped[0].len(), 2);
+        assert_eq!(wrapped[1].len(), 2);
+        assert!(wrapped[0].last().unwrap().y < phase.center().y);
+        assert!(wrapped[1].first().unwrap().y > phase.center().y);
+    }
+
+    #[test]
+    fn combined_phase_equals_the_product_response_and_skips_linear_phase() {
+        let fs = 48_000.0;
+        let freqs = [50.0, 200.0, 1000.0, 4000.0, 12000.0];
+        let a = CoreBandParams {
+            kind: BandKind::Bell,
+            freq: 1000.0,
+            gain_db: 12.0,
+            q: 2.0,
+            slope_db_oct: 6.0,
+        };
+        let b = CoreBandParams {
+            kind: BandKind::LowShelf,
+            freq: 120.0,
+            gain_db: -9.0,
+            q: 0.707,
+            slope_db_oct: 12.0,
+        };
+        let da = design_band(&a, fs);
+        let db = design_band(&b, fs);
+        let (_, pa, _) = band_curve(&a, fs, &freqs, false, 0.0, 0.0, false);
+        let (_, pb, _) = band_curve(&b, fs, &freqs, false, 0.0, 0.0, false);
+        for (k, &f) in freqs.iter().enumerate() {
+            let expected = (da.response(f, fs) * db.response(f, fs))
+                .arg()
+                .to_degrees() as f32;
+            let got = wrap_phase_deg(pa[k] + pb[k]);
+            let diff = (got - expected + 180.0).rem_euclid(360.0) - 180.0;
+            assert!(diff.abs() < 1e-2, "phase mismatch at {f} Hz: {got} vs {expected}");
+        }
+        // A linear-phase band has the same magnitude target but zero residual phase.
+        let (mag_min, phase_min, _) = band_curve(&a, fs, &freqs, false, 0.0, 0.0, false);
+        let (mag_lin, phase_lin, _) = band_curve(&a, fs, &freqs, false, 0.0, 0.0, true);
+        assert!(phase_min.iter().any(|&p| p.abs() > 1.0));
+        assert!(phase_lin.iter().all(|&p| p == 0.0));
+        for k in 0..freqs.len() {
+            assert!((mag_min[k] - mag_lin[k]).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn live_phase_follows_frozen_dynamics_for_minimum_phase_only() {
+        let fs = 48_000.0;
+        let freqs = [50.0, 500.0, 1000.0, 2000.0, 8000.0];
+        let bell = CoreBandParams {
+            kind: BandKind::Bell,
+            freq: 1000.0,
+            gain_db: 18.0,
+            q: 2.0,
+            slope_db_oct: 6.0,
+        };
+        let (_, static_phase, _) = band_curve(&bell, fs, &freqs, false, 0.0, 0.0, false);
+        // Frozen live reduction of 8 dB lowers the effective gain from 18 to 10 dB.
+        let (_, live_phase, label) =
+            band_curve(&bell, fs, &freqs, true, 8.0, 36.0, false);
+        assert!(live_phase
+            .iter()
+            .zip(static_phase.iter())
+            .any(|(live, stat)| (live - stat).abs() > 0.1));
+        assert!(label.is_some());
+        // Linear-phase dynamics still render zero residual phase.
+        let (_, live_lin_phase, _) = band_curve(&bell, fs, &freqs, true, 8.0, 36.0, true);
+        assert!(live_lin_phase.iter().all(|&p| p == 0.0));
     }
 
     #[test]

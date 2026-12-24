@@ -3,11 +3,11 @@
 use std::collections::HashSet;
 
 use eq_core::dynamics::{DetectorMode, DynamicsMode, Weighting};
-use eq_core::params::{TILT_MAX_GAIN_DB, GAIN_MAX_DB};
+use eq_core::params::{GAIN_MAX_DB, TILT_MAX_GAIN_DB};
 use eq_core::{BandKind, NEUTRAL_Q};
 use eq_plugin::{
-    BandKindParam, BandParamSet, DetectorParam, DynamicsModeParam, EqParams, KernelPresetParam, PhaseModeParam,
-    ScEntry, ScSection, WeightingParam, NUM_BANDS, SC_SRC_FULL, SC_SRC_OWN,
+    BandKindParam, BandParamSet, DetectorParam, DynamicsModeParam, EqParams, KernelPresetParam,
+    PhaseModeParam, ScEntry, ScSection, WeightingParam, NUM_BANDS, SC_SRC_FULL, SC_SRC_OWN,
 };
 use nice_plug::prelude::*;
 
@@ -56,9 +56,20 @@ fn param_map_lists_every_band_parameter_with_unique_ids() {
     // Mode/topology settings are persisted state, not host parameters: they must not appear in
     // the host's parameter list at all (so hosts cannot automate or show them).
     for band in 1..=NUM_BANDS {
-        for name in ["band_phase", "band_kernel", "sat_pre_type", "sat_post_type", "sat_pre_os", "sat_post_os", "sc_matrix"] {
+        for name in [
+            "band_phase",
+            "band_kernel",
+            "sat_pre_type",
+            "sat_post_type",
+            "sat_pre_os",
+            "sat_post_os",
+            "sc_matrix",
+        ] {
             let id = format!("{name}_{band}");
-            assert!(!ids.contains(&id), "non-parameter setting leaked into param map: {id}");
+            assert!(
+                !ids.contains(&id),
+                "non-parameter setting leaked into param map: {id}"
+            );
         }
     }
 
@@ -66,7 +77,11 @@ fn param_map_lists_every_band_parameter_with_unique_ids() {
     // accidental renames (which would break host automation/preset compatibility) are noticed.
     let ids: HashSet<&str> = map.iter().map(|(id, _, _)| id.as_str()).collect();
     for band in 1..=NUM_BANDS {
-        for name in FILTER_IDS.iter().chain(DYNAMICS_IDS.iter()).chain(SAT_IDS.iter()) {
+        for name in FILTER_IDS
+            .iter()
+            .chain(DYNAMICS_IDS.iter())
+            .chain(SAT_IDS.iter())
+        {
             let id = format!("{name}_{band}");
             assert!(ids.contains(id.as_str()), "missing parameter ID {id}");
         }
@@ -105,10 +120,26 @@ fn parameter_names_include_the_band_prefix() {
     let params = EqParams::default();
     for (i, band) in params.bands.iter().enumerate() {
         let prefix = format!("B{}: ", i + 1);
-        assert!(band.enabled.name().starts_with(&prefix), "{}", band.enabled.name());
-        assert!(band.freq.name().starts_with(&prefix), "{}", band.freq.name());
-        assert!(band.dyn_threshold.name().starts_with(&prefix), "{}", band.dyn_threshold.name());
-        assert!(band.sat_post_drive.name().starts_with(&prefix), "{}", band.sat_post_drive.name());
+        assert!(
+            band.enabled.name().starts_with(&prefix),
+            "{}",
+            band.enabled.name()
+        );
+        assert!(
+            band.freq.name().starts_with(&prefix),
+            "{}",
+            band.freq.name()
+        );
+        assert!(
+            band.dyn_threshold.name().starts_with(&prefix),
+            "{}",
+            band.dyn_threshold.name()
+        );
+        assert!(
+            band.sat_post_drive.name().starts_with(&prefix),
+            "{}",
+            band.sat_post_drive.name()
+        );
     }
     assert_eq!(params.bands[0].freq.name(), "B1: Frequency");
     assert_eq!(params.bands[23].freq.name(), "B24: Frequency");
@@ -131,7 +162,11 @@ fn persisted_mode_settings_survive_state_round_trip() {
     // One persisted key per non-parameter setting per band (phase, kernel, sat pre/post type,
     // sat pre/post OS, used flag, sidechain matrix), uniquely suffixed.
     assert_eq!(fields.len(), NUM_BANDS * 8);
-    assert!(fields.keys().any(|k| k.contains("phase")), "missing phase key: {:?}", fields.keys().take(6).collect::<Vec<_>>());
+    assert!(
+        fields.keys().any(|k| k.contains("phase")),
+        "missing phase key: {:?}",
+        fields.keys().take(6).collect::<Vec<_>>()
+    );
 
     let restored = EqParams::default();
     restored.deserialize_fields(&fields);
@@ -175,12 +210,26 @@ fn persisted_sidechain_matrix_survives_state_round_trip() {
     let restored = EqParams::default();
     restored.deserialize_fields(&fields);
     let rb = &restored.bands[5];
-    assert_eq!(rb.sc_entry(ScSection::Additive, SC_SRC_OWN), b.sc_entry(ScSection::Additive, SC_SRC_OWN));
-    assert_eq!(rb.sc_entry(ScSection::Relative, SC_SRC_OWN), b.sc_entry(ScSection::Relative, SC_SRC_OWN));
+    assert_eq!(
+        rb.sc_entry(ScSection::Additive, SC_SRC_OWN),
+        b.sc_entry(ScSection::Additive, SC_SRC_OWN)
+    );
+    assert_eq!(
+        rb.sc_entry(ScSection::Relative, SC_SRC_OWN),
+        b.sc_entry(ScSection::Relative, SC_SRC_OWN)
+    );
     assert_eq!(rb.sc_entry(ScSection::Relative, SC_SRC_FULL), disabled);
     assert!(!rb.sc_entry(ScSection::Additive, SC_SRC_FULL).present);
-    assert!(restored.bands[4].sc_entry(ScSection::Additive, SC_SRC_OWN).present);
-    assert!(!restored.bands[4].sc_entry(ScSection::Relative, SC_SRC_FULL).present);
+    assert!(
+        restored.bands[4]
+            .sc_entry(ScSection::Additive, SC_SRC_OWN)
+            .present
+    );
+    assert!(
+        !restored.bands[4]
+            .sc_entry(ScSection::Relative, SC_SRC_FULL)
+            .present
+    );
 }
 
 #[test]
@@ -191,7 +240,15 @@ fn mode_settings_are_not_host_parameters() {
     let params = EqParams::default();
     let map = params.param_map();
     for (id, _, _) in &map {
-        for needle in ["phase", "kernel", "sat_pre_type", "sat_post_type", "sat_pre_os", "sat_post_os", "sc_matrix"] {
+        for needle in [
+            "phase",
+            "kernel",
+            "sat_pre_type",
+            "sat_post_type",
+            "sat_pre_os",
+            "sat_post_os",
+            "sc_matrix",
+        ] {
             assert!(!id.contains(needle), "unexpected host parameter {id}");
         }
     }
@@ -211,11 +268,26 @@ fn persisted_enum_discriminants_match_all_indices_and_round_trip() {
     macro_rules! check {
         ($ty:ty, $default:expr) => {
             for (i, &v) in <$ty>::ALL.iter().enumerate() {
-                assert_eq!(v as u32, i as u32, "{}: discriminant must equal ALL index", stringify!($ty));
-                assert_eq!(<$ty>::from_u32(i as u32), v, "{}: from_u32 round trip", stringify!($ty));
+                assert_eq!(
+                    v as u32,
+                    i as u32,
+                    "{}: discriminant must equal ALL index",
+                    stringify!($ty)
+                );
+                assert_eq!(
+                    <$ty>::from_u32(i as u32),
+                    v,
+                    "{}: from_u32 round trip",
+                    stringify!($ty)
+                );
             }
             // Out-of-range persisted values fall back to the documented default.
-            assert_eq!(<$ty>::from_u32(u32::MAX), $default, "{}: fallback", stringify!($ty));
+            assert_eq!(
+                <$ty>::from_u32(u32::MAX),
+                $default,
+                "{}: fallback",
+                stringify!($ty)
+            );
         };
     }
 
@@ -237,9 +309,15 @@ fn compact_button_labels_are_short_unique_and_keep_the_full_tooltip() {
                 short.chars().count() <= max_len,
                 "{control}: button label {short:?} is longer than {max_len} chars"
             );
-            assert!(seen.insert(short), "{control}: duplicate button label {short:?}");
+            assert!(
+                seen.insert(short),
+                "{control}: duplicate button label {short:?}"
+            );
             // The tooltip always carries the full label that the dropdown used to show.
-            assert!(!full.is_empty(), "{control}: missing tooltip label for {short:?}");
+            assert!(
+                !full.is_empty(),
+                "{control}: missing tooltip label for {short:?}"
+            );
         }
     }
 
@@ -284,7 +362,11 @@ fn compact_button_labels_are_short_unique_and_keep_the_full_tooltip() {
         5,
         &WeightingParam::ALL.map(|v| (v.short_label(), v.label())),
     );
-    check("ballistics", 5, &ShapeParam::ALL.map(|v| (v.short_label(), v.label())));
+    check(
+        "ballistics",
+        5,
+        &ShapeParam::ALL.map(|v| (v.short_label(), v.label())),
+    );
 
     // Kernel quality presets: Fast / Balanced / High / Higher / Highest, each twice as long.
     assert_eq!(KernelPresetParam::ALL.len(), 5);
@@ -305,7 +387,10 @@ fn compact_button_labels_are_short_unique_and_keep_the_full_tooltip() {
     assert_eq!(BandKindParam::LowShelf.short_label(), "LS");
     assert_eq!(BandKindParam::LowShelf.label(), "Low shelf");
     assert_eq!(DynamicsModeParam::DownwardCompression.short_label(), "DnC");
-    assert_eq!(DynamicsModeParam::DownwardCompression.label(), "Downward compression");
+    assert_eq!(
+        DynamicsModeParam::DownwardCompression.label(),
+        "Downward compression"
+    );
     assert_eq!(WeightingParam::K.short_label(), "K");
     assert_eq!(WeightingParam::K.label(), "K-weighting");
 }
@@ -316,9 +401,30 @@ fn band_with(kind: BandKindParam, freq: f32, gain: f32, q: f32, order: i32) -> B
     let mut b = BandParamSet::new(0);
     b.enabled = BoolParam::new("On", true);
     b.kind = EnumParam::new("Type", kind);
-    b.freq = FloatParam::new("Frequency", freq, FloatRange::Linear { min: 20.0, max: 20_000.0 });
-    b.gain = FloatParam::new("Gain", gain, FloatRange::Linear { min: -36.0, max: 36.0 });
-    b.q = FloatParam::new("Q", q, FloatRange::Linear { min: 0.1, max: 30.0 });
+    b.freq = FloatParam::new(
+        "Frequency",
+        freq,
+        FloatRange::Linear {
+            min: 20.0,
+            max: 20_000.0,
+        },
+    );
+    b.gain = FloatParam::new(
+        "Gain",
+        gain,
+        FloatRange::Linear {
+            min: -36.0,
+            max: 36.0,
+        },
+    );
+    b.q = FloatParam::new(
+        "Q",
+        q,
+        FloatRange::Linear {
+            min: 0.1,
+            max: 30.0,
+        },
+    );
     b.order = IntParam::new("Order", order, IntRange::Linear { min: 1, max: 16 });
     b
 }
@@ -363,24 +469,52 @@ fn dynamics_defaults_and_snapshot_mapping() {
     let s0 = snap.structure();
     let mut changed = snap;
     changed.params.threshold_db = -12.0;
-    assert_eq!(changed.structure(), s0, "threshold must not rebuild the unit");
+    assert_eq!(
+        changed.structure(),
+        s0,
+        "threshold must not rebuild the unit"
+    );
     changed.params.mode = DynamicsMode::UpwardCompression;
-    assert_eq!(changed.structure(), s0, "mode change must not rebuild the unit");
+    assert_eq!(
+        changed.structure(),
+        s0,
+        "mode change must not rebuild the unit"
+    );
     changed.add[SC_SRC_OWN].detector = DetectorParam::Peak;
     changed.add[SC_SRC_OWN].weighting = WeightingParam::K;
     changed.offset = -18.0;
     changed.amount = 0.5;
-    assert_eq!(changed.structure(), s0, "per-contributor settings update in place");
+    assert_eq!(
+        changed.structure(),
+        s0,
+        "per-contributor settings update in place"
+    );
     let mut topology = snap;
     topology.rel[SC_SRC_FULL] = ScEntry::new(DetectorParam::Peak, 10.0, WeightingParam::None);
-    assert_ne!(topology.structure(), s0, "additive topology change rebuilds");
+    assert_ne!(
+        topology.structure(),
+        s0,
+        "additive topology change rebuilds"
+    );
 
     // Parameter enums map to the core enums.
     for (p, c) in [
-        (DynamicsModeParam::DownwardCompression, DynamicsMode::DownwardCompression),
-        (DynamicsModeParam::UpwardCompression, DynamicsMode::UpwardCompression),
-        (DynamicsModeParam::DownwardExpansion, DynamicsMode::DownwardExpansion),
-        (DynamicsModeParam::UpwardExpansion, DynamicsMode::UpwardExpansion),
+        (
+            DynamicsModeParam::DownwardCompression,
+            DynamicsMode::DownwardCompression,
+        ),
+        (
+            DynamicsModeParam::UpwardCompression,
+            DynamicsMode::UpwardCompression,
+        ),
+        (
+            DynamicsModeParam::DownwardExpansion,
+            DynamicsMode::DownwardExpansion,
+        ),
+        (
+            DynamicsModeParam::UpwardExpansion,
+            DynamicsMode::UpwardExpansion,
+        ),
     ] {
         assert_eq!(p.to_core(), c);
     }
@@ -425,7 +559,14 @@ fn dynamics_defaults_and_snapshot_mapping() {
         SC_SRC_OWN,
         ScEntry::new(DetectorParam::Rms, 25.0, WeightingParam::A),
     );
-    peak.dyn_threshold = FloatParam::new("Threshold", -18.0, FloatRange::Linear { min: -80.0, max: 0.0 });
+    peak.dyn_threshold = FloatParam::new(
+        "Threshold",
+        -18.0,
+        FloatRange::Linear {
+            min: -80.0,
+            max: 0.0,
+        },
+    );
     peak.dyn_on = BoolParam::new("Dynamics on", true);
     let snap = peak.dynamics_snapshot();
     assert!(snap.on);
@@ -436,7 +577,10 @@ fn dynamics_defaults_and_snapshot_mapping() {
     assert_eq!(m.contributors()[0].detector, DetectorMode::Peak);
     assert_eq!(m.contributors()[0].weighting, Weighting::K);
     assert_eq!(m.contributors()[1].role, SidechainRole::Relative);
-    assert_eq!(m.contributors()[1].detector, DetectorMode::Rms { window_ms: 25.0 });
+    assert_eq!(
+        m.contributors()[1].detector,
+        DetectorMode::Rms { window_ms: 25.0 }
+    );
     assert_eq!(m.contributors()[1].weighting, Weighting::A);
 }
 

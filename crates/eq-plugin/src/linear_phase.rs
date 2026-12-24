@@ -19,7 +19,9 @@
 
 use eq_core::dynamics::{depth_from_reduction, effective_tilt_db_oct, effective_value_db};
 use eq_core::linear::{design_zero_phase_fir, gain_control_unit, DelayLine, StereoConvolver, HOP};
-use eq_core::params::{BandKind, BandParams as CoreBandParams, KernelPreset, PhaseMode, GAIN_MAX_DB};
+use eq_core::params::{
+    BandKind, BandParams as CoreBandParams, KernelPreset, PhaseMode, GAIN_MAX_DB,
+};
 use eq_core::saturate::{SatSlot, SaturatorParams};
 use eq_core::{design_band, dry_effect_sum, BandDesign};
 
@@ -187,13 +189,18 @@ pub fn plan_stages(inputs: &[BandInput; NUM_BANDS], fs: f64) -> StagePlan {
             } else {
                 StageKind::Gain(band)
             };
-            stages[len] = StageDesc { kind, sat_latency: 0 };
+            stages[len] = StageDesc {
+                kind,
+                sat_latency: 0,
+            };
             len += 1;
         }
     }
     plan.stages = stages;
     plan.len = len;
-    plan.latency = (0..len).map(|k| plan.base_delay + plan.stages[k].sat_latency).sum();
+    plan.latency = (0..len)
+        .map(|k| plan.base_delay + plan.stages[k].sat_latency)
+        .sum();
     plan
 }
 
@@ -457,7 +464,12 @@ impl LinearEngine {
         let mut static_kernel = if any_sat {
             None
         } else {
-            let static_keys: Vec<BandKey> = self.scratch_keys.iter().copied().filter(|k| !k.dynamic).collect();
+            let static_keys: Vec<BandKey> = self
+                .scratch_keys
+                .iter()
+                .copied()
+                .filter(|k| !k.dynamic)
+                .collect();
             (!static_keys.is_empty()).then(|| build_static_kernel(&static_keys, fs, global_half))
         };
 
@@ -466,7 +478,9 @@ impl LinearEngine {
         let mut kernels: Vec<Vec<f64>> = Vec::with_capacity(plan.len);
         for desc in &plan.stages[..plan.len] {
             let kernel = match desc.kind {
-                StageKind::Static => static_kernel.take().expect("static stage implies static bands"),
+                StageKind::Static => static_kernel
+                    .take()
+                    .expect("static stage implies static bands"),
                 StageKind::StaticBand(band) | StageKind::Depth(band) => {
                     build_band_kernel(&self.key_of(band), fs, global_half)
                 }
@@ -655,7 +669,13 @@ mod tests {
 
     const FS: f64 = 48_000.0;
 
-    fn core_band(kind: BandKind, freq: f64, gain_db: f64, q: f64, slope_db_oct: f64) -> CoreBandParams {
+    fn core_band(
+        kind: BandKind,
+        freq: f64,
+        gain_db: f64,
+        q: f64,
+        slope_db_oct: f64,
+    ) -> CoreBandParams {
         CoreBandParams {
             kind,
             freq,
@@ -692,7 +712,13 @@ mod tests {
         (xs.iter().map(|x| x * x).sum::<f64>() / xs.len().max(1) as f64).sqrt()
     }
 
-    fn render(mut engine: LinearEngine, inputs: &[BandInput; NUM_BANDS], freq: f64, amp: f64, n: usize) -> (Vec<f64>, usize) {
+    fn render(
+        mut engine: LinearEngine,
+        inputs: &[BandInput; NUM_BANDS],
+        freq: f64,
+        amp: f64,
+        n: usize,
+    ) -> (Vec<f64>, usize) {
         let latency = engine.sync(inputs);
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
@@ -720,8 +746,14 @@ mod tests {
         assert_eq!(plan_stages(&inputs, FS).latency, 0);
 
         // Two static bands share one kernel.
-        inputs[0] = linear_input(core_band(BandKind::Bell, 500.0, 3.0, 1.0, 12.0), KernelPreset::Short);
-        inputs[1] = linear_input(core_band(BandKind::HighShelf, 4000.0, -4.0, eq_core::NEUTRAL_Q, 12.0), KernelPreset::Short);
+        inputs[0] = linear_input(
+            core_band(BandKind::Bell, 500.0, 3.0, 1.0, 12.0),
+            KernelPreset::Short,
+        );
+        inputs[1] = linear_input(
+            core_band(BandKind::HighShelf, 4000.0, -4.0, eq_core::NEUTRAL_Q, 12.0),
+            KernelPreset::Short,
+        );
         let mut engine = LinearEngine::new(FS);
         assert_eq!(plan_stages(&inputs, FS).latency, engine.sync(&inputs));
 
@@ -733,7 +765,10 @@ mod tests {
         inputs[2] = BandInput {
             dyn_on: true,
             snap: dyn_snap(true, DynamicsParams::default()),
-            ..linear_input(core_band(BandKind::LowPass, 1000.0, 0.0, eq_core::NEUTRAL_Q, 12.0), KernelPreset::Short)
+            ..linear_input(
+                core_band(BandKind::LowPass, 1000.0, 0.0, eq_core::NEUTRAL_Q, 12.0),
+                KernelPreset::Short,
+            )
         };
         assert_eq!(plan_stages(&inputs, FS).latency, engine.sync(&inputs));
 
@@ -759,26 +794,46 @@ mod tests {
         let out_rms = rms(&out[start..]);
         let in_rms = 0.5 / 2f64.sqrt();
         let gain_db = 20.0 * (out_rms / in_rms).log10();
-        assert!((gain_db - 6.0).abs() < 0.5, "static linear bell gain {gain_db:.2} dB");
+        assert!(
+            (gain_db - 6.0).abs() < 0.5,
+            "static linear bell gain {gain_db:.2} dB"
+        );
     }
 
     #[test]
     fn static_bands_share_one_kernel_and_dynamic_bands_add_one_each() {
         let mut inputs = [BandInput::default(); NUM_BANDS];
-        inputs[0] = linear_input(core_band(BandKind::Bell, 500.0, 3.0, 1.0, 12.0), KernelPreset::Short);
-        inputs[1] = linear_input(core_band(BandKind::HighShelf, 4000.0, -4.0, eq_core::NEUTRAL_Q, 12.0), KernelPreset::Short);
+        inputs[0] = linear_input(
+            core_band(BandKind::Bell, 500.0, 3.0, 1.0, 12.0),
+            KernelPreset::Short,
+        );
+        inputs[1] = linear_input(
+            core_band(BandKind::HighShelf, 4000.0, -4.0, eq_core::NEUTRAL_Q, 12.0),
+            KernelPreset::Short,
+        );
         let mut engine = LinearEngine::new(FS);
         let d = KernelPreset::Short.half_length() + HOP;
-        assert_eq!(engine.sync(&inputs), d, "two static linear bands share one kernel");
+        assert_eq!(
+            engine.sync(&inputs),
+            d,
+            "two static linear bands share one kernel"
+        );
 
         // Make band 1 a dynamic LP (needs its own depth kernel).
         inputs[1] = BandInput {
             core: core_band(BandKind::LowPass, 1000.0, 0.0, eq_core::NEUTRAL_Q, 12.0),
             dyn_on: true,
             snap: dyn_snap(true, DynamicsParams::default()),
-            ..linear_input(core_band(BandKind::LowPass, 1000.0, 0.0, eq_core::NEUTRAL_Q, 12.0), KernelPreset::Short)
+            ..linear_input(
+                core_band(BandKind::LowPass, 1000.0, 0.0, eq_core::NEUTRAL_Q, 12.0),
+                KernelPreset::Short,
+            )
         };
-        assert_eq!(engine.sync(&inputs), 2 * d, "one static + one dynamic stage");
+        assert_eq!(
+            engine.sync(&inputs),
+            2 * d,
+            "one static + one dynamic stage"
+        );
     }
 
     #[test]
@@ -801,12 +856,17 @@ mod tests {
         assert_eq!(lat_s, lat_d);
         let mut worst = 0.0f64;
         for i in 0..n {
-            let x = 1e-4 * ((2.0 * PI * 1000.0 * i as f64 / FS).sin() + 0.3 * (2.0 * PI * 2500.0 * i as f64 / FS).sin());
+            let x = 1e-4
+                * ((2.0 * PI * 1000.0 * i as f64 / FS).sin()
+                    + 0.3 * (2.0 * PI * 2500.0 * i as f64 / FS).sin());
             let ys = e_static.process_sample(0, x, x, None, 0);
             let yd = e_dyn.process_sample(0, x, x, None, 0);
             worst = worst.max((ys - yd).abs());
         }
-        assert!(worst < 1e-7, "dynamic gain at rest differs from static by {worst}");
+        assert!(
+            worst < 1e-7,
+            "dynamic gain at rest differs from static by {worst}"
+        );
     }
 
     #[test]
@@ -861,7 +921,10 @@ mod tests {
             let x_del = 1e-4 * (2.0 * PI * 8000.0 * (i - latency) as f64 / FS).sin();
             worst = worst.max((out_i - x_del).abs());
         }
-        assert!(worst < 1e-7, "depth 0 should be bit-transparently dry, worst {worst}");
+        assert!(
+            worst < 1e-7,
+            "depth 0 should be bit-transparently dry, worst {worst}"
+        );
 
         // Loud 8 kHz tone: compression engages and the LP depth attenuates the highs.
         let mut loud_inputs = quiet_inputs;
@@ -885,7 +948,10 @@ mod tests {
             out_rms < 0.25 * in_rms,
             "loud highs should be attenuated by depth dynamics: out {out_rms:.4}, in {in_rms:.4}"
         );
-        assert!(out_rms <= in_rms * 1.01, "depth dynamics never boost above flat");
+        assert!(
+            out_rms <= in_rms * 1.01,
+            "depth dynamics never boost above flat"
+        );
     }
 
     #[test]
@@ -911,7 +977,11 @@ mod tests {
         };
         let mut engine = LinearEngine::new(FS);
         let lat = engine.sync(&sat_inputs);
-        assert_eq!(lat, base_latency + eq_core::OS_LATENCY, "saturated band adds its own stage + OS latency");
+        assert_eq!(
+            lat,
+            base_latency + eq_core::OS_LATENCY,
+            "saturated band adds its own stage + OS latency"
+        );
 
         // Very quiet input: saturation is nearly linear and output is finite.
         let n = 4000;

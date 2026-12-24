@@ -7,11 +7,12 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use eq_core::dynamics::{
-    BallisticsShape, DetectorMode, DynamicsMode, DynamicsParams, SidechainContributor, SidechainMatrix, SidechainRole,
-    Weighting,
+    BallisticsShape, DetectorMode, DynamicsMode, DynamicsParams, SidechainContributor,
+    SidechainMatrix, SidechainRole, Weighting,
 };
 use eq_core::params::{
-    F_MAX, F_MIN, GAIN_MAX_DB, KernelPreset, ORDER_MAX, ORDER_MIN, PhaseMode, Q_MAX, Q_MIN, SLOPE_STEP_DB_OCT,
+    KernelPreset, PhaseMode, F_MAX, F_MIN, GAIN_MAX_DB, ORDER_MAX, ORDER_MIN, Q_MAX, Q_MIN,
+    SLOPE_STEP_DB_OCT,
 };
 use eq_core::saturate::{OversampleFactor, SaturationKind, SaturatorParams};
 use eq_core::{BandKind, BandParams as CoreBandParams, NEUTRAL_Q};
@@ -180,7 +181,10 @@ impl PhaseModeParam {
 
     /// Decode a persisted discriminant. Out-of-range values fall back to `Minimum`.
     pub fn from_u32(v: u32) -> Self {
-        Self::ALL.get(v as usize).copied().unwrap_or(PhaseModeParam::Minimum)
+        Self::ALL
+            .get(v as usize)
+            .copied()
+            .unwrap_or(PhaseModeParam::Minimum)
     }
 
     pub fn to_core(self) -> PhaseMode {
@@ -224,7 +228,10 @@ impl KernelPresetParam {
 
     /// Decode a persisted discriminant. Out-of-range values fall back to `Balanced`.
     pub fn from_u32(v: u32) -> Self {
-        Self::ALL.get(v as usize).copied().unwrap_or(KernelPresetParam::Balanced)
+        Self::ALL
+            .get(v as usize)
+            .copied()
+            .unwrap_or(KernelPresetParam::Balanced)
     }
 
     pub fn to_core(self) -> KernelPreset {
@@ -268,7 +275,10 @@ impl SaturationKindParam {
 
     /// Decode a persisted discriminant. Out-of-range values fall back to `Off`.
     pub fn from_u32(v: u32) -> Self {
-        Self::ALL.get(v as usize).copied().unwrap_or(SaturationKindParam::Off)
+        Self::ALL
+            .get(v as usize)
+            .copied()
+            .unwrap_or(SaturationKindParam::Off)
     }
 
     pub fn to_core(self) -> SaturationKind {
@@ -316,7 +326,10 @@ impl OversampleParam {
 
     /// Decode a persisted discriminant. Out-of-range values fall back to `X2`.
     pub fn from_u32(v: u32) -> Self {
-        Self::ALL.get(v as usize).copied().unwrap_or(OversampleParam::X2)
+        Self::ALL
+            .get(v as usize)
+            .copied()
+            .unwrap_or(OversampleParam::X2)
     }
 
     pub fn to_core(self) -> OversampleFactor {
@@ -384,12 +397,18 @@ impl DynamicsModeParam {
 
     /// True for the expansion modes (Expand), false for compression (Compress).
     pub fn is_expansion(self) -> bool {
-        matches!(self, DynamicsModeParam::DownwardExpansion | DynamicsModeParam::UpwardExpansion)
+        matches!(
+            self,
+            DynamicsModeParam::DownwardExpansion | DynamicsModeParam::UpwardExpansion
+        )
     }
 
     /// True for the upward variants (Upwards toggle).
     pub fn is_upward(self) -> bool {
-        matches!(self, DynamicsModeParam::UpwardCompression | DynamicsModeParam::UpwardExpansion)
+        matches!(
+            self,
+            DynamicsModeParam::UpwardCompression | DynamicsModeParam::UpwardExpansion
+        )
     }
 
     /// Build a mode from the redesigned Compress/Expand + Upwards controls.
@@ -434,7 +453,12 @@ pub enum WeightingParam {
 }
 
 impl WeightingParam {
-    pub const ALL: [WeightingParam; 4] = [WeightingParam::None, WeightingParam::K, WeightingParam::A, WeightingParam::C];
+    pub const ALL: [WeightingParam; 4] = [
+        WeightingParam::None,
+        WeightingParam::K,
+        WeightingParam::A,
+        WeightingParam::C,
+    ];
 
     pub fn to_core(self) -> Weighting {
         match self {
@@ -576,7 +600,10 @@ fn weighting_to_u32(w: WeightingParam) -> u32 {
 }
 
 fn weighting_from_u32(v: u32) -> WeightingParam {
-    WeightingParam::ALL.get(v as usize).copied().unwrap_or(WeightingParam::None)
+    WeightingParam::ALL
+        .get(v as usize)
+        .copied()
+        .unwrap_or(WeightingParam::None)
 }
 
 /// Number of persisted matrix sections (additive, relative).
@@ -631,8 +658,16 @@ impl PersistedSidechain {
         let rms_ms = f32::from_bits(rms_bits);
         if !present {
             // Fresh cells are all zero: return canonical empty defaults.
-            let weight = if weight.is_finite() && weight > 0.0 { weight.clamp(0.1, 5.0) } else { 1.0 };
-            let rms_ms = if rms_ms.is_finite() && rms_ms > 0.0 { rms_ms } else { 5.0 };
+            let weight = if weight.is_finite() && weight > 0.0 {
+                weight.clamp(0.1, 5.0)
+            } else {
+                1.0
+            };
+            let rms_ms = if rms_ms.is_finite() && rms_ms > 0.0 {
+                rms_ms
+            } else {
+                5.0
+            };
             return ScEntry {
                 present: false,
                 enabled: false,
@@ -645,7 +680,11 @@ impl PersistedSidechain {
         ScEntry {
             present: true,
             enabled,
-            weight: if weight.is_finite() { weight.clamp(0.1, 5.0) } else { 1.0 },
+            weight: if weight.is_finite() {
+                weight.clamp(0.1, 5.0)
+            } else {
+                1.0
+            },
             detector,
             rms_ms: if rms_ms.is_finite() { rms_ms } else { 5.0 },
             weighting,
@@ -797,15 +836,45 @@ impl BandParamSet {
         Self {
             enabled: BoolParam::new(name("On"), false),
             kind: EnumParam::new(name("Type"), BandKindParam::from_core(kind)),
-            freq: FloatParam::new(name("Frequency"), default_freq, FloatRange::Skewed { min: F_MIN as f32, max: F_MAX as f32, factor: FloatRange::skew_factor(-2.0) })
-                .with_unit(" Hz")
-                .with_step_size(0.01),
-            gain: FloatParam::new(name("Gain"), 0.0, FloatRange::Linear { min: -(GAIN_MAX_DB as f32), max: GAIN_MAX_DB as f32 })
-                .with_unit(" dB")
-                .with_step_size(0.01),
-            q: FloatParam::new(name("Q"), NEUTRAL_Q as f32, FloatRange::Skewed { min: Q_MIN as f32, max: Q_MAX as f32, factor: FloatRange::skew_factor(-2.0) })
-                .with_step_size(0.001),
-            order: IntParam::new(name("Order"), 1, IntRange::Linear { min: ORDER_MIN as i32, max: ORDER_MAX as i32 }),
+            freq: FloatParam::new(
+                name("Frequency"),
+                default_freq,
+                FloatRange::Skewed {
+                    min: F_MIN as f32,
+                    max: F_MAX as f32,
+                    factor: FloatRange::skew_factor(-2.0),
+                },
+            )
+            .with_unit(" Hz")
+            .with_step_size(0.01),
+            gain: FloatParam::new(
+                name("Gain"),
+                0.0,
+                FloatRange::Linear {
+                    min: -(GAIN_MAX_DB as f32),
+                    max: GAIN_MAX_DB as f32,
+                },
+            )
+            .with_unit(" dB")
+            .with_step_size(0.01),
+            q: FloatParam::new(
+                name("Q"),
+                NEUTRAL_Q as f32,
+                FloatRange::Skewed {
+                    min: Q_MIN as f32,
+                    max: Q_MAX as f32,
+                    factor: FloatRange::skew_factor(-2.0),
+                },
+            )
+            .with_step_size(0.001),
+            order: IntParam::new(
+                name("Order"),
+                1,
+                IntRange::Linear {
+                    min: ORDER_MIN as i32,
+                    max: ORDER_MAX as i32,
+                },
+            ),
             phase: Persisted::new(PhaseModeParam::Minimum),
             kernel: Persisted::new(KernelPresetParam::Balanced),
             sat_pre_kind: Persisted::new(SaturationKindParam::Off),
@@ -817,45 +886,142 @@ impl BandParamSet {
 
             dyn_on: BoolParam::new(name("Dynamics on"), false),
             dyn_mode: EnumParam::new(name("Mode"), DynamicsModeParam::DownwardCompression),
-            dyn_threshold: FloatParam::new(name("Threshold"), d.threshold_db as f32, FloatRange::Linear { min: -80.0, max: 0.0 })
-                .with_unit(" dB")
-                .with_step_size(0.01),
-            dyn_ratio: FloatParam::new(name("Ratio"), d.ratio as f32, FloatRange::Skewed { min: 1.0, max: 20.0, factor: FloatRange::skew_factor(-1.5) })
-                .with_step_size(0.01),
-            dyn_knee: FloatParam::new(name("Knee"), d.knee_db as f32, FloatRange::Linear { min: 0.0, max: 24.0 })
-                .with_unit(" dB")
-                .with_step_size(0.01),
-            dyn_attack: FloatParam::new(name("Attack"), d.attack_ms as f32, FloatRange::Skewed { min: 0.02, max: 500.0, factor: FloatRange::skew_factor(-2.0) })
-                .with_unit(" ms")
-                .with_step_size(0.01),
-            dyn_release: FloatParam::new(name("Release"), d.release_ms as f32, FloatRange::Skewed { min: 1.0, max: 5000.0, factor: FloatRange::skew_factor(-2.0) })
-                .with_unit(" ms")
-                .with_step_size(0.01),
+            dyn_threshold: FloatParam::new(
+                name("Threshold"),
+                d.threshold_db as f32,
+                FloatRange::Linear {
+                    min: -80.0,
+                    max: 0.0,
+                },
+            )
+            .with_unit(" dB")
+            .with_step_size(0.01),
+            dyn_ratio: FloatParam::new(
+                name("Ratio"),
+                d.ratio as f32,
+                FloatRange::Skewed {
+                    min: 1.0,
+                    max: 20.0,
+                    factor: FloatRange::skew_factor(-1.5),
+                },
+            )
+            .with_step_size(0.01),
+            dyn_knee: FloatParam::new(
+                name("Knee"),
+                d.knee_db as f32,
+                FloatRange::Linear {
+                    min: 0.0,
+                    max: 24.0,
+                },
+            )
+            .with_unit(" dB")
+            .with_step_size(0.01),
+            dyn_attack: FloatParam::new(
+                name("Attack"),
+                d.attack_ms as f32,
+                FloatRange::Skewed {
+                    min: 0.02,
+                    max: 500.0,
+                    factor: FloatRange::skew_factor(-2.0),
+                },
+            )
+            .with_unit(" ms")
+            .with_step_size(0.01),
+            dyn_release: FloatParam::new(
+                name("Release"),
+                d.release_ms as f32,
+                FloatRange::Skewed {
+                    min: 1.0,
+                    max: 5000.0,
+                    factor: FloatRange::skew_factor(-2.0),
+                },
+            )
+            .with_unit(" ms")
+            .with_step_size(0.01),
             dyn_shape: EnumParam::new(name("Ballistics"), ShapeParam::Exponential),
-            dyn_range: FloatParam::new(name("Max range"), d.max_range_db as f32, FloatRange::Linear { min: 0.0, max: 36.0 })
-                .with_unit(" dB")
-                .with_step_size(0.01),
-            dyn_amount: FloatParam::new(name("Relative amount"), 100.0, FloatRange::Linear { min: 0.0, max: 100.0 })
-                .with_unit("%")
-                .with_step_size(1.0),
-            dyn_offset: FloatParam::new(name("Sidechain offset"), -24.0, FloatRange::Linear { min: -60.0, max: 0.0 })
-                .with_unit(" dB")
-                .with_step_size(0.01),
+            dyn_range: FloatParam::new(
+                name("Max range"),
+                d.max_range_db as f32,
+                FloatRange::Linear {
+                    min: 0.0,
+                    max: 36.0,
+                },
+            )
+            .with_unit(" dB")
+            .with_step_size(0.01),
+            dyn_amount: FloatParam::new(
+                name("Relative amount"),
+                100.0,
+                FloatRange::Linear {
+                    min: 0.0,
+                    max: 100.0,
+                },
+            )
+            .with_unit("%")
+            .with_step_size(1.0),
+            dyn_offset: FloatParam::new(
+                name("Sidechain offset"),
+                -24.0,
+                FloatRange::Linear {
+                    min: -60.0,
+                    max: 0.0,
+                },
+            )
+            .with_unit(" dB")
+            .with_step_size(0.01),
 
-            sat_pre_drive: FloatParam::new(name("Pre drive"), 0.0, FloatRange::Linear { min: -24.0, max: 36.0 })
-                .with_unit(" dB")
-                .with_step_size(0.01),
-            sat_pre_mix: FloatParam::new(name("Pre mix"), 1.0, FloatRange::Linear { min: 0.0, max: 1.0 }).with_step_size(0.01),
-            sat_pre_trim: FloatParam::new(name("Pre output trim"), 0.0, FloatRange::Linear { min: -24.0, max: 24.0 })
-                .with_unit(" dB")
-                .with_step_size(0.01),
-            sat_post_drive: FloatParam::new(name("Post drive"), 0.0, FloatRange::Linear { min: -24.0, max: 36.0 })
-                .with_unit(" dB")
-                .with_step_size(0.01),
-            sat_post_mix: FloatParam::new(name("Post mix"), 1.0, FloatRange::Linear { min: 0.0, max: 1.0 }).with_step_size(0.01),
-            sat_post_trim: FloatParam::new(name("Post output trim"), 0.0, FloatRange::Linear { min: -24.0, max: 24.0 })
-                .with_unit(" dB")
-                .with_step_size(0.01),
+            sat_pre_drive: FloatParam::new(
+                name("Pre drive"),
+                0.0,
+                FloatRange::Linear {
+                    min: -24.0,
+                    max: 36.0,
+                },
+            )
+            .with_unit(" dB")
+            .with_step_size(0.01),
+            sat_pre_mix: FloatParam::new(
+                name("Pre mix"),
+                1.0,
+                FloatRange::Linear { min: 0.0, max: 1.0 },
+            )
+            .with_step_size(0.01),
+            sat_pre_trim: FloatParam::new(
+                name("Pre output trim"),
+                0.0,
+                FloatRange::Linear {
+                    min: -24.0,
+                    max: 24.0,
+                },
+            )
+            .with_unit(" dB")
+            .with_step_size(0.01),
+            sat_post_drive: FloatParam::new(
+                name("Post drive"),
+                0.0,
+                FloatRange::Linear {
+                    min: -24.0,
+                    max: 36.0,
+                },
+            )
+            .with_unit(" dB")
+            .with_step_size(0.01),
+            sat_post_mix: FloatParam::new(
+                name("Post mix"),
+                1.0,
+                FloatRange::Linear { min: 0.0, max: 1.0 },
+            )
+            .with_step_size(0.01),
+            sat_post_trim: FloatParam::new(
+                name("Post output trim"),
+                0.0,
+                FloatRange::Linear {
+                    min: -24.0,
+                    max: 24.0,
+                },
+            )
+            .with_unit(" dB")
+            .with_step_size(0.01),
         }
     }
 

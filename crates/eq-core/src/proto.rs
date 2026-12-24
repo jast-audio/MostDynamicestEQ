@@ -70,7 +70,16 @@ fn design_single(
     correction: Correction,
 ) -> Vec<Stage> {
     let mut stages = [Stage::IDENTITY; MAX_STAGES];
-    let n = ivantsov::stages_into(kind, order, sample_rate, freq, q, gain_db, correction, &mut stages);
+    let n = ivantsov::stages_into(
+        kind,
+        order,
+        sample_rate,
+        freq,
+        q,
+        gain_db,
+        correction,
+        &mut stages,
+    );
     stages[..n].to_vec()
 }
 
@@ -113,18 +122,54 @@ pub fn design_band(params: &BandParams, sample_rate: f64) -> BandDesign {
     let freq = p.freq.min(0.49 * fs);
     let order = p.order();
     let stages = match p.kind {
-        BandKind::LowPass => design_single(FilterKind::LowPass, order, fs, freq, p.q, 0.0, Correction::Omega),
-        BandKind::HighPass => design_single(FilterKind::HighPass, order, fs, freq, p.q, 0.0, Correction::Sigma),
-        BandKind::LowShelf => {
-            design_single(FilterKind::LowShelf, order, fs, freq, p.q, p.gain_db, Correction::Omega)
-        }
-        BandKind::HighShelf => {
-            design_single(FilterKind::HighShelf, order, fs, freq, p.q, p.gain_db, Correction::Omega)
-        }
+        BandKind::LowPass => design_single(
+            FilterKind::LowPass,
+            order,
+            fs,
+            freq,
+            p.q,
+            0.0,
+            Correction::Omega,
+        ),
+        BandKind::HighPass => design_single(
+            FilterKind::HighPass,
+            order,
+            fs,
+            freq,
+            p.q,
+            0.0,
+            Correction::Sigma,
+        ),
+        BandKind::LowShelf => design_single(
+            FilterKind::LowShelf,
+            order,
+            fs,
+            freq,
+            p.q,
+            p.gain_db,
+            Correction::Omega,
+        ),
+        BandKind::HighShelf => design_single(
+            FilterKind::HighShelf,
+            order,
+            fs,
+            freq,
+            p.q,
+            p.gain_db,
+            Correction::Omega,
+        ),
         BandKind::Bell => {
             // Our bell order N is N biquads = physical degree 2N; Ivantsov's BandShelf counts
             // physical degree.
-            design_single(FilterKind::BandShelf, 2 * order, fs, freq, p.q, p.gain_db, Correction::Omega)
+            design_single(
+                FilterKind::BandShelf,
+                2 * order,
+                fs,
+                freq,
+                p.q,
+                p.gain_db,
+                Correction::Omega,
+            )
         }
         BandKind::Tilt => design_tilt(order, fs, freq, p.q, p.gain_db),
     };
@@ -158,7 +203,11 @@ pub fn audition_design(params: &BandParams, sample_rate: f64) -> Option<BandDesi
         BandKind::Bell | BandKind::LowShelf | BandKind::HighShelf => {
             let mut gain_db = p.gain_db;
             if gain_db.abs() < AUDITION_MIN_GAIN_DB {
-                gain_db = if gain_db < 0.0 { -AUDITION_MIN_GAIN_DB } else { AUDITION_MIN_GAIN_DB };
+                gain_db = if gain_db < 0.0 {
+                    -AUDITION_MIN_GAIN_DB
+                } else {
+                    AUDITION_MIN_GAIN_DB
+                };
             }
             let core = BandParams { gain_db, ..p }.clamped();
             let h = design_band(&core, sample_rate);
@@ -252,7 +301,10 @@ impl GainBandFilter {
 
     #[inline]
     fn design_value(&mut self, value: f64) {
-        if self.last_value.is_some_and(|v| (value - v).abs() < GAIN_DEADBAND_DB) {
+        if self
+            .last_value
+            .is_some_and(|v| (value - v).abs() < GAIN_DEADBAND_DB)
+        {
             return;
         }
         self.last_value = Some(value);
@@ -339,4 +391,3 @@ impl GainBandFilter {
         v
     }
 }
-

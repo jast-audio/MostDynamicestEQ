@@ -105,7 +105,10 @@ const LS_MAX_ITERS: usize = 24;
 /// the gradient-sized result into `out`.
 fn zero_phase_normal_apply(h: &[f64], w: &[f64], buf: &mut [C], out: &mut [f64]) {
     let n_fft = buf.len();
-    assert!(n_fft > 2 * (h.len() - 1), "FFT grid must not alias the kernel support");
+    assert!(
+        n_fft > 2 * (h.len() - 1),
+        "FFT grid must not alias the kernel support"
+    );
     buf.fill(C::ZERO);
     buf[0] = C::new(h[0], 0.0);
     for (j, &tap) in h.iter().enumerate().skip(1) {
@@ -133,7 +136,11 @@ fn zero_phase_normal_apply(h: &[f64], w: &[f64], buf: &mut [C], out: &mut [f64])
 /// low-frequency and gently sloping targets accurate (the old Blackman–Harris window smeared
 /// them heavily in frequency) while still controlling ripple at steep transitions and in deep
 /// stopbands. A flat target of 1 yields a unit impulse at the centre tap.
-pub fn design_zero_phase_fir(half: usize, sample_rate: f64, target: impl Fn(f64) -> f64) -> Vec<f64> {
+pub fn design_zero_phase_fir(
+    half: usize,
+    sample_rate: f64,
+    target: impl Fn(f64) -> f64,
+) -> Vec<f64> {
     let m = 2 * half + 1;
     // N > 2·half keeps the cosine basis over ±half unaliased on the FFT grid.
     let n_fft = next_power_of_two((2 * half + 2).max(1024));
@@ -243,7 +250,10 @@ pub fn zero_phase_response(kernel: &[f64], freq_hz: f64, sample_rate: f64) -> f6
 
 /// Zero-phase magnitude in dB of `kernel` at `freq_hz`.
 pub fn zero_phase_response_db(kernel: &[f64], freq_hz: f64, sample_rate: f64) -> f64 {
-    20.0 * zero_phase_response(kernel, freq_hz, sample_rate).abs().max(1e-300).log10()
+    20.0 * zero_phase_response(kernel, freq_hz, sample_rate)
+        .abs()
+        .max(1e-300)
+        .log10()
 }
 
 /// Delay line used to align dry/fullband references with the convolver output.

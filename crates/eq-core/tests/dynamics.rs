@@ -14,7 +14,10 @@ fn gc(mode: DynamicsMode, threshold_db: f64, ratio: f64, knee_db: f64) -> GainCo
 }
 
 fn approx(a: f64, b: f64, tol: f64, what: &str) {
-    assert!((a - b).abs() <= tol, "{what}: got {a:.4}, want {b:.4} ± {tol}");
+    assert!(
+        (a - b).abs() <= tol,
+        "{what}: got {a:.4}, want {b:.4} ± {tol}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -92,18 +95,39 @@ fn soft_knee_is_continuous_and_monotonic() {
                         || (mode == DynamicsMode::UpwardExpansion && v <= prev + 1e-12)
                         || (mode == DynamicsMode::UpwardCompression && v >= prev - 1e-12)
                         || (mode == DynamicsMode::DownwardExpansion && v <= prev + 1e-12);
-                    assert!(rising, "{mode:?} knee={knee_db} not monotonic at {level}: {v} after {prev}");
-                    assert!((v - prev).abs() < 2.0, "{mode:?} jump at {level}: {v} after {prev}");
+                    assert!(
+                        rising,
+                        "{mode:?} knee={knee_db} not monotonic at {level}: {v} after {prev}"
+                    );
+                    assert!(
+                        (v - prev).abs() < 2.0,
+                        "{mode:?} jump at {level}: {v} after {prev}"
+                    );
                     prev = v;
                 }
                 if knee_db > 0.0 {
                     // At the threshold the soft knee gives (T... ) slope · knee / 8.
                     let dc = gc(DynamicsMode::DownwardCompression, -20.0, ratio, knee_db);
                     let slope = 1.0 - 1.0 / ratio;
-                    approx(dc.compute(-20.0), slope * knee_db / 8.0, 1e-12, "dc knee midpoint");
+                    approx(
+                        dc.compute(-20.0),
+                        slope * knee_db / 8.0,
+                        1e-12,
+                        "dc knee midpoint",
+                    );
                     // At the knee edges the soft curve meets the hard-knee lines.
-                    approx(dc.compute(-20.0 + knee_db / 2.0), slope * knee_db / 2.0, 1e-12, "dc upper knee edge");
-                    approx(dc.compute(-20.0 - knee_db / 2.0), 0.0, 1e-12, "dc lower knee edge");
+                    approx(
+                        dc.compute(-20.0 + knee_db / 2.0),
+                        slope * knee_db / 2.0,
+                        1e-12,
+                        "dc upper knee edge",
+                    );
+                    approx(
+                        dc.compute(-20.0 - knee_db / 2.0),
+                        0.0,
+                        1e-12,
+                        "dc lower knee edge",
+                    );
                 }
             }
         }
@@ -142,11 +166,19 @@ fn ballistics_step_response_times() {
             let (t10, t90, over) = step_metrics(shape, time_ms, 12.0);
             let t = t90 - t10;
             // All shapes are tuned for a 10–90 % time of roughly the requested time.
-            assert!((t - time_ms).abs() < 0.35 * time_ms + 1.0, "{shape:?} {time_ms} ms: 10–90 % took {t:.2} ms");
+            assert!(
+                (t - time_ms).abs() < 0.35 * time_ms + 1.0,
+                "{shape:?} {time_ms} ms: 10–90 % took {t:.2} ms"
+            );
             match shape {
-                BallisticsShape::Exponential => assert!(over.abs() < 0.01, "exponential overshoot {over}%"),
+                BallisticsShape::Exponential => {
+                    assert!(over.abs() < 0.01, "exponential overshoot {over}%")
+                }
                 BallisticsShape::Opto => assert!(over < 0.01, "opto should not overshoot: {over}%"),
-                BallisticsShape::Vca => assert!(over > 1.0 && over < 25.0, "VCA should overshoot slightly: {over}%"),
+                BallisticsShape::Vca => assert!(
+                    over > 1.0 && over < 25.0,
+                    "VCA should overshoot slightly: {over}%"
+                ),
             }
         }
     }
@@ -157,7 +189,12 @@ fn ballistics_step_response_times() {
         e.process(12.0);
         o.process(12.0);
     }
-    assert!(o.value() < e.value() - 0.2, "opto should lag at the start: {} vs {}", o.value(), e.value());
+    assert!(
+        o.value() < e.value() - 0.2,
+        "opto should lag at the start: {} vs {}",
+        o.value(),
+        e.value()
+    );
     let _ = PI;
 }
 
@@ -173,7 +210,12 @@ fn vca_ballistics_is_stable_at_every_sample_rate_and_fast_time() {
                     "VCA ballistics unstable at fs={fs}, t={time_ms} ms: {y}"
                 );
             }
-            approx(b.value(), 12.0, 0.1, &format!("VCA settled at fs={fs}, t={time_ms} ms"));
+            approx(
+                b.value(),
+                12.0,
+                0.1,
+                &format!("VCA settled at fs={fs}, t={time_ms} ms"),
+            );
         }
     }
 }
@@ -205,7 +247,11 @@ fn vca_compressor_with_peak_detector_does_not_pump_or_boost() {
     }
     // Downward compression may only cut; a small undershoot is allowed but it must not approach
     // the +36 dB clamp or even the 12 dB max range.
-    assert!(min_r > -1.0, "downward compression boosted by {} dB", -min_r);
+    assert!(
+        min_r > -1.0,
+        "downward compression boosted by {} dB",
+        -min_r
+    );
     assert!(max_r < 12.0 + 1e-9, "reduction exceeded max range: {max_r}");
     // The signal is well above the -3 dB threshold, so compression must actually be engaged.
     assert!(max_r > 0.3, "compressor disengaged: max reduction {max_r}");
@@ -224,7 +270,12 @@ fn ballistics_attack_release_direction_and_reset() {
     for _ in 0..(FS * 0.2) as usize {
         b.process(0.0);
     }
-    approx(b.value(), 10.0 / 9.0, 0.06, "release after one 10–90 % time");
+    approx(
+        b.value(),
+        10.0 / 9.0,
+        0.06,
+        "release after one 10–90 % time",
+    );
 
     // Negative targets (boosts) behave symmetrically: moving more negative is the "attack" side.
     let mut b = Ballistics::new(5.0, 200.0, BallisticsShape::Exponential, FS);
@@ -247,7 +298,12 @@ fn peak_and_rms_detectors() {
     let mut peak = Detector::new(DetectorMode::Peak, FS);
     approx(peak.process(0.5), 20.0 * 0.5f64.log10(), 1e-9, "peak 0.5");
     approx(peak.process(-1.0), 0.0, 1e-9, "peak full scale");
-    approx(peak.process(0.0), LEVEL_FLOOR_DB, 1e-9, "peak silence floor");
+    approx(
+        peak.process(0.0),
+        LEVEL_FLOOR_DB,
+        1e-9,
+        "peak silence floor",
+    );
 
     // RMS of a unit sine is 1/√2 → −3.01 dB.
     let mut rms = Detector::new(DetectorMode::Rms { window_ms: 10.0 }, FS);
@@ -257,7 +313,12 @@ fn peak_and_rms_detectors() {
     }
     approx(last, -3.0103, 0.02, "RMS of unit sine");
     rms.reset();
-    approx(rms.process(0.0), LEVEL_FLOOR_DB, 1e-9, "RMS silence floor after reset");
+    approx(
+        rms.process(0.0),
+        LEVEL_FLOOR_DB,
+        1e-9,
+        "RMS silence floor after reset",
+    );
 
     // A longer RMS window reacts more slowly to a step in level.
     let mut fast = Detector::new(DetectorMode::Rms { window_ms: 5.0 }, FS);
@@ -266,7 +327,10 @@ fn peak_and_rms_detectors() {
         fast.process(1.0);
         slow.process(1.0);
     }
-    assert!(fast.process(1.0) > slow.process(1.0) + 3.0, "shorter window must react faster");
+    assert!(
+        fast.process(1.0) > slow.process(1.0) + 3.0,
+        "shorter window must react faster"
+    );
 }
 
 #[test]
@@ -280,10 +344,20 @@ fn weighting_curves_match_the_standards() {
     approx(a.response_db(100.0, fs_hi), -19.1, 0.2, "A @ 100 Hz");
     approx(a.response_db(10_000.0, fs_hi), -2.5, 0.2, "A @ 10 kHz");
     for f in [20.0, 50.0, 100.0, 500.0, 1000.0, 2000.0, 5000.0, 10_000.0] {
-        approx(a.response_db(f, fs_hi), a_weight_db(f), 0.05, &format!("A @ {f} Hz vs closed form"));
+        approx(
+            a.response_db(f, fs_hi),
+            a_weight_db(f),
+            0.05,
+            &format!("A @ {f} Hz vs closed form"),
+        );
     }
     for f in [20.0, 100.0, 1000.0, 10_000.0] {
-        approx(a.response_db(f, fs_hi), a_weight_db(f), 0.15, &format!("A @ {f} Hz"));
+        approx(
+            a.response_db(f, fs_hi),
+            a_weight_db(f),
+            0.15,
+            &format!("A @ {f} Hz"),
+        );
     }
     // At 48 kHz the digital A-weighting still has the right shape at low/mid frequencies.
     let a48 = WeightingFilter::new(Weighting::A, FS);
@@ -294,14 +368,27 @@ fn weighting_curves_match_the_standards() {
     approx(c.response_db(1000.0, fs_hi), 0.0, 1e-9, "C @ 1 kHz");
     approx(c.response_db(100.0, fs_hi), -0.3, 0.05, "C @ 100 Hz");
     for f in [20.0, 50.0, 100.0, 500.0, 1000.0, 2000.0, 5000.0, 10_000.0] {
-        approx(c.response_db(f, fs_hi), c_weight_db(f), 0.05, &format!("C @ {f} Hz vs closed form"));
+        approx(
+            c.response_db(f, fs_hi),
+            c_weight_db(f),
+            0.05,
+            &format!("C @ {f} Hz vs closed form"),
+        );
     }
 
     // K-weighting: normalized at 1 kHz, boosts the high end relative to 1 kHz, tapers the lows.
     let k = WeightingFilter::new(Weighting::K, FS);
     approx(k.response_db(1000.0, FS), 0.0, 1e-9, "K @ 1 kHz");
-    assert!(k.response_db(10_000.0, FS) > 2.0, "K @ 10 kHz: {}", k.response_db(10_000.0, FS));
-    assert!(k.response_db(100.0, FS) < -0.3, "K @ 100 Hz: {}", k.response_db(100.0, FS));
+    assert!(
+        k.response_db(10_000.0, FS) > 2.0,
+        "K @ 10 kHz: {}",
+        k.response_db(10_000.0, FS)
+    );
+    assert!(
+        k.response_db(100.0, FS) < -0.3,
+        "K @ 100 Hz: {}",
+        k.response_db(100.0, FS)
+    );
 
     // None is flat.
     let n = WeightingFilter::new(Weighting::None, FS);
@@ -325,9 +412,15 @@ fn weighting_curves_match_the_standards() {
                 count += 1;
             }
         }
-        let measured = 20.0 * ((acc / count as f64).sqrt() / core::f64::consts::FRAC_1_SQRT_2).log10();
+        let measured =
+            20.0 * ((acc / count as f64).sqrt() / core::f64::consts::FRAC_1_SQRT_2).log10();
         let analytic = WeightingFilter::new(w, FS).response_db(probe, FS);
-        approx(measured, analytic, 0.05, &format!("{w:?} rendered vs analytic @ {probe} Hz"));
+        approx(
+            measured,
+            analytic,
+            0.05,
+            &format!("{w:?} rendered vs analytic @ {probe} Hz"),
+        );
     }
 }
 
@@ -363,7 +456,13 @@ fn run_constant(unit: &mut DynamicsUnit, sources: &[f64], samples: usize) -> f64
 /// Peak penalty for peak-detector tests on sines: a peak detector followed by ballistics ripples
 /// between half-cycles, so the tests use very fast attack/release times and read the largest
 /// reduction over the last cycle. `freq` is rounded to a whole number of samples per cycle.
-fn sine_peak<F: FnMut(f64) -> Vec<f64>>(unit: &mut DynamicsUnit, freq: f64, fs: f64, settle_cycles: usize, mut make: F) -> f64 {
+fn sine_peak<F: FnMut(f64) -> Vec<f64>>(
+    unit: &mut DynamicsUnit,
+    freq: f64,
+    fs: f64,
+    settle_cycles: usize,
+    mut make: F,
+) -> f64 {
     let period = (fs / freq).round().max(8.0) as usize;
     let total = period * (settle_cycles + 1);
     let mut best = f64::NEG_INFINITY;
@@ -426,15 +525,50 @@ fn upward_modes_boost_and_map_to_gain_like_bands_only() {
     approx(r, -15.0, 0.05, "upward compression boost");
 
     // Gain-like band: effective gain rises by 15 dB (static 0 dB bell → +15 dB), clamped to ±36.
-    approx(effective_value_db(0.0, r, 36.0), 15.0, 1e-9, "bell boost from upward compression");
-    approx(effective_value_db(-6.0, 9.0, 36.0), -15.0, 1e-9, "downward compression deepens a cut");
-    approx(effective_value_db(6.0, 9.0, 36.0), -3.0, 1e-9, "downward compression tames a boost");
-    approx(effective_value_db(34.0, -10.0, 36.0), 36.0, 1e-9, "clamped at the gain limit");
+    approx(
+        effective_value_db(0.0, r, 36.0),
+        15.0,
+        1e-9,
+        "bell boost from upward compression",
+    );
+    approx(
+        effective_value_db(-6.0, 9.0, 36.0),
+        -15.0,
+        1e-9,
+        "downward compression deepens a cut",
+    );
+    approx(
+        effective_value_db(6.0, 9.0, 36.0),
+        -3.0,
+        1e-9,
+        "downward compression tames a boost",
+    );
+    approx(
+        effective_value_db(34.0, -10.0, 36.0),
+        36.0,
+        1e-9,
+        "clamped at the gain limit",
+    );
 
     // Tilt: S_eff = S_static − R, clamped to ±12 dB/oct. Compression rotates negative.
-    approx(effective_tilt_db_oct(6.0, 9.0), -3.0, 1e-9, "tilt tamed through flat");
-    approx(effective_tilt_db_oct(-4.0, 3.0), -7.0, 1e-9, "negative tilt steepens");
-    approx(effective_tilt_db_oct(6.0, 30.0), -12.0, 1e-9, "tilt clamped");
+    approx(
+        effective_tilt_db_oct(6.0, 9.0),
+        -3.0,
+        1e-9,
+        "tilt tamed through flat",
+    );
+    approx(
+        effective_tilt_db_oct(-4.0, 3.0),
+        -7.0,
+        1e-9,
+        "negative tilt steepens",
+    );
+    approx(
+        effective_tilt_db_oct(6.0, 30.0),
+        -12.0,
+        1e-9,
+        "tilt clamped",
+    );
 
     // Cut-only bands ignore boosts: depth stays 0 for negative R.
     assert_eq!(depth_from_reduction(-15.0, 24.0), 0.0);
@@ -538,7 +672,12 @@ fn normalized_additive_and_relative_sections() {
     p2.knee_db = 0.0;
     let mut unit = DynamicsUnit::new(p2, &m_eq, FS);
     let r = run_constant(&mut unit, &[0.5, 0.5], (FS * 0.5) as usize);
-    approx(r, 24.0 * 0.5, 0.12, "equal levels at offset 0 sit 24 dB over threshold");
+    approx(
+        r,
+        24.0 * 0.5,
+        0.12,
+        "equal levels at offset 0 sit 24 dB over threshold",
+    );
 }
 
 #[test]
@@ -611,7 +750,12 @@ fn final_sidechain_clamp_and_no_silence_gate() {
         FS,
     );
     let r = run_constant(&mut unit, &[1e6], (FS * 0.2) as usize);
-    approx(r, 36.0, 0.05, "extreme additive level saturates at max range");
+    approx(
+        r,
+        36.0,
+        0.05,
+        "extreme additive level saturates at max range",
+    );
 }
 /// IEC 61672 A-weighting magnitude in dB from the standard closed-form expression, normalized
 /// to 0 dB at 1 kHz.
@@ -662,7 +806,10 @@ fn weighting_scales_the_detected_level() {
     approx(hi, expect_hi, 0.35, "K-weighted 10 kHz reduction");
     // At 100 Hz the K-weighted level is below the −20 dB threshold → no reduction.
     approx(lo, 0.0, 1e-6, "K-weighted 100 Hz is below threshold");
-    assert!(hi > lo + 1.0, "K-weighting should favour the highs: {hi} vs {lo}");
+    assert!(
+        hi > lo + 1.0,
+        "K-weighting should favour the highs: {hi} vs {lo}"
+    );
 
     // Changing the weighting at runtime updates the contributor in place and still works.
     let mut unweighted = fast_params(DynamicsMode::DownwardCompression);
@@ -673,11 +820,19 @@ fn weighting_scales_the_detected_level() {
     let unweighted_matrix = SidechainMatrix::single(0, DetectorMode::Peak, Weighting::None);
     let mut unit = DynamicsUnit::new(unweighted, &unweighted_matrix, FS);
     let before = sine_peak(&mut unit, hi_freq, FS, 6, |x| vec![0.1 * x]);
-    approx(before, 0.0, 0.3, "unweighted −20 dB peak sits at (or just under) the −20 dB threshold");
+    approx(
+        before,
+        0.0,
+        0.3,
+        "unweighted −20 dB peak sits at (or just under) the −20 dB threshold",
+    );
     unit.set_sidechain(&matrix);
     let after = sine_peak(&mut unit, hi_freq, FS, 6, |x| vec![0.1 * x]);
     approx(after, expect_hi, 0.35, "after switching to K-weighting");
-    assert!(after > before + 1.0, "switching to K-weighting raises the reduction at 9.6 kHz");
+    assert!(
+        after > before + 1.0,
+        "switching to K-weighting raises the reduction at 9.6 kHz"
+    );
 }
 
 #[test]
@@ -685,7 +840,8 @@ fn silence_and_reset_are_safe() {
     for mode in DynamicsMode::ALL {
         for weighting in [Weighting::None, Weighting::K, Weighting::A, Weighting::C] {
             let p = fast_params(mode);
-            let matrix = SidechainMatrix::single(0, DetectorMode::Rms { window_ms: 10.0 }, weighting);
+            let matrix =
+                SidechainMatrix::single(0, DetectorMode::Rms { window_ms: 10.0 }, weighting);
             let mut unit = DynamicsUnit::new(p, &matrix, FS);
             let mut last = 0.0;
             for _ in 0..2000 {
@@ -693,20 +849,35 @@ fn silence_and_reset_are_safe() {
             }
             assert!(last.is_finite(), "{mode:?} {weighting:?} produced {last}");
             let range = p.max_range_db;
-            assert!(last.abs() <= range + 1e-9, "{mode:?} {weighting:?} out of range: {last}");
+            assert!(
+                last.abs() <= range + 1e-9,
+                "{mode:?} {weighting:?} out of range: {last}"
+            );
             // Silence: compression leaves it alone, expansion gates it (cut), upward modes boost.
             match mode {
                 // Above-threshold modes ignore silence.
                 DynamicsMode::DownwardCompression | DynamicsMode::UpwardExpansion => {
                     approx(last, 0.0, 1e-9, "above-threshold mode on silence")
                 }
-                DynamicsMode::DownwardExpansion => assert!(last > 0.5 * range, "downward expansion should gate silence: {last}"),
-                DynamicsMode::UpwardCompression => assert!(last < -0.5 * range, "upward compression should boost silence: {last}"),
+                DynamicsMode::DownwardExpansion => assert!(
+                    last > 0.5 * range,
+                    "downward expansion should gate silence: {last}"
+                ),
+                DynamicsMode::UpwardCompression => assert!(
+                    last < -0.5 * range,
+                    "upward compression should boost silence: {last}"
+                ),
             }
             unit.reset();
             let y = unit.process(&[0.0]);
-            assert!(y.is_finite() && y.abs() <= range + 1e-9, "{mode:?} {weighting:?} after reset: {y}");
-            if matches!(mode, DynamicsMode::DownwardCompression | DynamicsMode::UpwardExpansion) {
+            assert!(
+                y.is_finite() && y.abs() <= range + 1e-9,
+                "{mode:?} {weighting:?} after reset: {y}"
+            );
+            if matches!(
+                mode,
+                DynamicsMode::DownwardCompression | DynamicsMode::UpwardExpansion
+            ) {
                 assert_eq!(y, 0.0);
             }
         }
@@ -729,7 +900,10 @@ fn shape_and_times_apply_to_the_smoothed_reduction() {
         let after_burst = run_constant(&mut unit, &[1.0], (FS * 0.03) as usize);
         // 10 ms of silence: still releasing, reduction is lower but clearly positive.
         let after_10ms = run_constant(&mut unit, &[0.0], (FS * 0.01) as usize);
-        assert!(after_burst > 10.0, "{shape:?}: attack too slow ({after_burst} dB after 30 ms)");
+        assert!(
+            after_burst > 10.0,
+            "{shape:?}: attack too slow ({after_burst} dB after 30 ms)"
+        );
         assert!(
             after_10ms > 2.0 && after_10ms < after_burst,
             "{shape:?}: release too fast/slow ({after_10ms} dB, after burst {after_burst} dB)"

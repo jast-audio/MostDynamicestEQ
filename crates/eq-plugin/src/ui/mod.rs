@@ -23,9 +23,9 @@ use eq_core::{BandKind, BandParams as CoreBandParams};
 use nice_plug::context::gui::{GuiContext, ParamSetter};
 use nice_plug_egui::{Frame, NiceEguiApp};
 
-use analyzer_view::ANALYZER_DEFAULT_RANGE_DB;
 use crate::analyzer::{AnalyzerShared, AuditionState, ListenMode, ANALYZER_FFT_SIZE};
 use crate::params::{EqParams, NUM_BANDS};
+use analyzer_view::ANALYZER_DEFAULT_RANGE_DB;
 use widgets::{apply_core, release_transient_focus, reset_band, set_bool};
 pub struct EqUi {
     params: Arc<EqParams>,
@@ -395,7 +395,10 @@ mod tests {
         assert!(!params.bands[0].is_used(), "remove clears the used flag");
         // End-of-frame sync must not mistake the stale `enabled == true` for host automation.
         ui.sync_listening_state();
-        assert!(!params.bands[0].is_used(), "removed band stayed marked used");
+        assert!(
+            !params.bands[0].is_used(),
+            "removed band stayed marked used"
+        );
 
         // Once the host applies the queued disable the band is off and unused; reconcile leaves it
         // hidden, while a band enabled from outside the UI (host automation) is still picked up.
@@ -502,7 +505,10 @@ mod tests {
             Arc::new(AuditionState::new()),
         );
         assert!(ui.analyzer_on, "analyzer starts enabled");
-        assert_eq!(ui.analyzer_range_db, 80.0, "default analyzer floor is −80 dBFS");
+        assert_eq!(
+            ui.analyzer_range_db, 80.0,
+            "default analyzer floor is −80 dBFS"
+        );
         assert!(!ui.phase_view, "phase overlay starts hidden");
         assert!(
             analyzer.enabled.load(Ordering::Relaxed),

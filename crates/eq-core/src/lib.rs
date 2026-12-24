@@ -23,17 +23,19 @@ pub mod proto;
 pub mod saturate;
 
 pub use complex::C;
-pub use dynamics::{
-    depth_from_reduction, effective_tilt_db_oct, effective_value_db, BallisticsShape, DetectorMode, DynamicsMode,
-    DynamicsParams, DynamicsUnit, SidechainContributor, SidechainMatrix, SidechainRole, Weighting, LEVEL_FLOOR_DB,
-    SC_MAX_DB,
-};
 pub use design::{bilinear_stage, AnalogStage, BandDesign, Branch, Stage, StageState};
+pub use dynamics::{
+    depth_from_reduction, effective_tilt_db_oct, effective_value_db, BallisticsShape, DetectorMode,
+    DynamicsMode, DynamicsParams, DynamicsUnit, SidechainContributor, SidechainMatrix,
+    SidechainRole, Weighting, LEVEL_FLOOR_DB, SC_MAX_DB,
+};
 pub use linear::{
-    depth_delta_mix, design_zero_phase_fir, fft, gain_control_unit, gain_delta_mix, zero_phase_response, zero_phase_response_db,
-    DelayLine, FirConvolver, StereoConvolver, HOP,
+    depth_delta_mix, design_zero_phase_fir, fft, gain_control_unit, gain_delta_mix,
+    zero_phase_response, zero_phase_response_db, DelayLine, FirConvolver, StereoConvolver, HOP,
 };
 pub use params::{BandKind, BandParams, KernelPreset, PhaseMode, F_MAX, F_MIN, NEUTRAL_Q};
 pub use process::{dry_effect_sum, BandProcessor};
 pub use proto::{audition_design, design_band, preview_db, GainBandFilter, AUDITION_MIN_GAIN_DB};
-pub use saturate::{OversampleFactor, SatSlot, SaturationKind, Saturator, SaturatorParams, OS_LATENCY};
+pub use saturate::{
+    OversampleFactor, SatSlot, SaturationKind, Saturator, SaturatorParams, OS_LATENCY,
+};

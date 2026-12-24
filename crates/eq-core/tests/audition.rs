@@ -33,8 +33,14 @@ fn bell_audition_matches_the_band_gain_in_the_band_and_is_silent_outside() {
         // The audition is band-limited: far outside the bell it is strongly attenuated.
         let far_low = mag_db(&design, 50.0);
         let far_high = mag_db(&design, 15_000.0);
-        assert!(far_low < -15.0, "bell {gain_db:+} dB: low skirt {far_low:.1} dB");
-        assert!(far_high < -15.0, "bell {gain_db:+} dB: high skirt {far_high:.1} dB");
+        assert!(
+            far_low < -15.0,
+            "bell {gain_db:+} dB: low skirt {far_low:.1} dB"
+        );
+        assert!(
+            far_high < -15.0,
+            "bell {gain_db:+} dB: high skirt {far_high:.1} dB"
+        );
         assert!(design.is_stable());
     }
 }
@@ -50,7 +56,10 @@ fn high_order_bell_audition_stays_stable_and_keeps_the_centre_gain() {
                 (at_centre - gain_db).abs() < 0.25,
                 "bell {gain_db:+} dB @ {slope} dB/oct: centre {at_centre:.2} dB"
             );
-            assert!(design.is_stable(), "bell audition unstable at {slope} dB/oct");
+            assert!(
+                design.is_stable(),
+                "bell audition unstable at {slope} dB/oct"
+            );
             assert!(mag_db(&design, 40.0) < -20.0);
         }
     }
@@ -68,7 +77,11 @@ fn near_zero_db_bell_auditions_as_a_normalized_band_shape() {
         let design = audition_design(&p, FS).unwrap();
         let centre = design.response(1000.0, FS).norm();
         // The clamped audition gain keeps the sign of the band gain.
-        let expected_db = if gain_db < 0.0 { -AUDITION_MIN_GAIN_DB } else { AUDITION_MIN_GAIN_DB };
+        let expected_db = if gain_db < 0.0 {
+            -AUDITION_MIN_GAIN_DB
+        } else {
+            AUDITION_MIN_GAIN_DB
+        };
         assert!(
             (20.0 * centre.log10() - expected_db).abs() < 0.02,
             "gain {gain_db}: centre {centre} should be {expected_db:+.2} dB"
@@ -100,7 +113,10 @@ fn shelf_audition_matches_the_gain_in_the_shelf_region_and_cuts_the_rest() {
             "low shelf {gain_db:+}: low-region gain {low_db:.2} dB"
         );
         let high_db = mag_db(&design, 12_000.0);
-        assert!(high_db < -25.0, "low shelf {gain_db:+}: highs should be removed, got {high_db:.1} dB");
+        assert!(
+            high_db < -25.0,
+            "low shelf {gain_db:+}: highs should be removed, got {high_db:.1} dB"
+        );
 
         let high = params(BandKind::HighShelf, 3000.0, gain_db, NEUTRAL_Q, 12.0);
         let design = audition_design(&high, FS).unwrap();
@@ -110,7 +126,10 @@ fn shelf_audition_matches_the_gain_in_the_shelf_region_and_cuts_the_rest() {
             "high shelf {gain_db:+}: high-region gain {high_db:.2} dB"
         );
         let low_db = mag_db(&design, 50.0);
-        assert!(low_db < -25.0, "high shelf {gain_db:+}: lows should be removed, got {low_db:.1} dB");
+        assert!(
+            low_db < -25.0,
+            "high shelf {gain_db:+}: lows should be removed, got {low_db:.1} dB"
+        );
     }
 }
 
@@ -123,7 +142,10 @@ fn lp_hp_audition_is_the_complementary_filter() {
     for f in [100.0, 500.0, 1000.0, 2000.0, 8000.0] {
         let a = mag_db(&lp_audition, f);
         let b = hp_design.response_db(f, FS);
-        assert!((a - b).abs() < 1e-9, "LP audition at {f} Hz ({a:.2}) must equal HP ({b:.2})");
+        assert!(
+            (a - b).abs() < 1e-9,
+            "LP audition at {f} Hz ({a:.2}) must equal HP ({b:.2})"
+        );
     }
     // The auditioned side is the loud one for the cut band.
     assert!(mag_db(&lp_audition, 8000.0) > -0.5);

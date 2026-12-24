@@ -45,7 +45,10 @@ pub(crate) enum FilterKind {
 
 impl FilterKind {
     fn is_shelf(self) -> bool {
-        matches!(self, FilterKind::LowShelf | FilterKind::HighShelf | FilterKind::BandShelf)
+        matches!(
+            self,
+            FilterKind::LowShelf | FilterKind::HighShelf | FilterKind::BandShelf
+        )
     }
 }
 
@@ -69,12 +72,20 @@ fn section(kind: FilterKind, order: usize, w: f64, n: usize, x: f64) -> (f64, f6
         let inner = (d * d - 4.0 * s * s).max(0.0);
         let u = ((d + inner.sqrt()) * 0.5).sqrt();
         let radius = u + (u * u - 1.0).max(0.0).sqrt();
-        let wn = if n < order / 4 { w / radius } else { w * radius };
+        let wn = if n < order / 4 {
+            w / radius
+        } else {
+            w * radius
+        };
         return (wn, s / u);
     }
     // Non-band odd-aware Butterworth section (order 2 is handled above).
     let zeta_n = (PI * (2 * n + 1 - order % 2) as f64 / (2 * order) as f64).cos();
-    let scale = if n + 1 == order.div_ceil(2) { x * SQRT2 } else { 1.0 };
+    let scale = if n + 1 == order.div_ceil(2) {
+        x * SQRT2
+    } else {
+        1.0
+    };
     (w, zeta_n * scale)
 }
 
@@ -125,7 +136,11 @@ fn biquad_stage(kind: FilterKind, b0: f64, b1: f64, b2: f64, b3: f64, gain: f64)
 fn first_order_stage(kind: FilterKind, b0: f64, b1: f64, gain: f64) -> Stage {
     let a = 1.0 - b0;
     let bv = b0;
-    let mut c = if kind == FilterKind::HighPass { 0.0 } else { 1.0 } - b1 * b0;
+    let mut c = if kind == FilterKind::HighPass {
+        0.0
+    } else {
+        1.0
+    } - b1 * b0;
     let mut d = b1 * b0;
     if kind == FilterKind::LowShelf {
         c *= gain;
@@ -204,7 +219,11 @@ pub(crate) fn stages_into(
     let first_section = order % 2;
     let n_sections = order.div_ceil(2);
     for n in first_section..n_sections {
-        let x_param = if kind == FilterKind::BandShelf { zeta / gain } else { zeta };
+        let x_param = if kind == FilterKind::BandShelf {
+            zeta / gain
+        } else {
+            zeta
+        };
         let (wn, zn) = section(kind, order, w, n, x_param);
         let w_sq = wn * wn;
         let sigma_sq = sigma * sigma;
@@ -242,4 +261,3 @@ pub(crate) fn stages_into(
     }
     count
 }
-

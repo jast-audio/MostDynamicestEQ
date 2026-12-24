@@ -117,9 +117,7 @@ fn wrap_phase_deg(deg: f32) -> f32 {
 /// Lower-half overlay rectangle for the phase graph. The magnitude graph keeps the full
 /// rectangle, so enabling phase displaces nothing.
 fn phase_overlay_rect(rect: Rect, show_phase: bool) -> Option<Rect> {
-    show_phase.then(|| {
-        Rect::from_min_max(Pos2::new(rect.left(), rect.center().y), rect.max)
-    })
+    show_phase.then(|| Rect::from_min_max(Pos2::new(rect.left(), rect.center().y), rect.max))
 }
 
 /// Split a combined wrapped phase curve into polylines, breaking wherever adjacent samples jump
@@ -554,8 +552,8 @@ impl EqUi {
             if let Some(pos) = response.interact_pointer_pos() {
                 if hit(pos).is_none() && rect.contains(pos) {
                     let zone = zone_at(pos, rect);
-                    let core = zone
-                        .params(x_to_freq(pos.x, rect), y_to_db(pos.y, rect, range) as f64);
+                    let core =
+                        zone.params(x_to_freq(pos.x, rect), y_to_db(pos.y, rect, range) as f64);
                     if self.create_band(&core, &setter) {
                         created_here = true;
                     }
@@ -612,10 +610,7 @@ impl EqUi {
                 Some((
                     pos,
                     zone,
-                    zone.params(
-                        x_to_freq(pos.x, rect),
-                        y_to_db(pos.y, rect, range) as f64,
-                    ),
+                    zone.params(x_to_freq(pos.x, rect), y_to_db(pos.y, rect, range) as f64),
                 ))
             }
             _ => None,
@@ -740,11 +735,7 @@ impl EqUi {
                     r,
                     Color32::from_rgba_unmultiplied(22, 24, 28, 190),
                 );
-                painter.circle_stroke(
-                    v.handle,
-                    r,
-                    Stroke::new(1.6, v.color.gamma_multiply(0.5)),
-                );
+                painter.circle_stroke(v.handle, r, Stroke::new(1.6, v.color.gamma_multiply(0.5)));
                 painter.text(
                     v.handle,
                     Align2::CENTER_CENTER,
@@ -1056,12 +1047,13 @@ mod tests {
         let (_, pa, _) = band_curve(&a, fs, &freqs, false, 0.0, 0.0, false);
         let (_, pb, _) = band_curve(&b, fs, &freqs, false, 0.0, 0.0, false);
         for (k, &f) in freqs.iter().enumerate() {
-            let expected = (da.response(f, fs) * db.response(f, fs))
-                .arg()
-                .to_degrees() as f32;
+            let expected = (da.response(f, fs) * db.response(f, fs)).arg().to_degrees() as f32;
             let got = wrap_phase_deg(pa[k] + pb[k]);
             let diff = (got - expected + 180.0).rem_euclid(360.0) - 180.0;
-            assert!(diff.abs() < 1e-2, "phase mismatch at {f} Hz: {got} vs {expected}");
+            assert!(
+                diff.abs() < 1e-2,
+                "phase mismatch at {f} Hz: {got} vs {expected}"
+            );
         }
         // A linear-phase band has the same magnitude target but zero residual phase.
         let (mag_min, phase_min, _) = band_curve(&a, fs, &freqs, false, 0.0, 0.0, false);
@@ -1086,8 +1078,7 @@ mod tests {
         };
         let (_, static_phase, _) = band_curve(&bell, fs, &freqs, false, 0.0, 0.0, false);
         // Frozen live reduction of 8 dB lowers the effective gain from 18 to 10 dB.
-        let (_, live_phase, label) =
-            band_curve(&bell, fs, &freqs, true, 8.0, 36.0, false);
+        let (_, live_phase, label) = band_curve(&bell, fs, &freqs, true, 8.0, 36.0, false);
         assert!(live_phase
             .iter()
             .zip(static_phase.iter())

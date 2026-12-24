@@ -58,19 +58,17 @@ fn presmooth_px(xs: &[f32], values: &[f32], radius: f32, out: &mut [f32]) {
             sum -= values[left];
             left += 1;
         }
-        out[i] = if right > left { sum / (right - left) as f32 } else { values[i] };
+        out[i] = if right > left {
+            sum / (right - left) as f32
+        } else {
+            values[i]
+        };
     }
 }
 
 /// Append a cubic Hermite/Catmull-Rom polyline through `(xs, yvals)` to `out`, subdividing
 /// segments longer than [`CUBIC_SAMPLE_STEP_PX`] and clamping screen y to `[y_min, y_max]`.
-fn append_cubic_curve(
-    xs: &[f32],
-    yvals: &[f32],
-    y_min: f32,
-    y_max: f32,
-    out: &mut Vec<Pos2>,
-) {
+fn append_cubic_curve(xs: &[f32], yvals: &[f32], y_min: f32, y_max: f32, out: &mut Vec<Pos2>) {
     let n = xs.len().min(yvals.len());
     if n == 0 {
         return;
@@ -117,7 +115,6 @@ fn append_cubic_curve(
         }
     }
 }
-
 
 /// Fill the area between a screen-space polyline and a horizontal floor line using a triangle
 /// strip (the spectrum curve is generally concave, so convex-polygon shapes are unsuitable).
@@ -173,12 +170,19 @@ impl EqUi {
             }
         }
         let k_start = ((F_MIN * n as f64 / fs).ceil() as usize).clamp(1, bins - 1);
-        let k_end = (((F_MAX * n as f64 / fs).floor() as usize).clamp(k_start, bins - 1)).min(bins - 1);
+        let k_end =
+            (((F_MAX * n as f64 / fs).floor() as usize).clamp(k_start, bins - 1)).min(bins - 1);
         let to_y = |db: f32| -> f32 {
             let t = ((db - floor_db) / (0.0 - floor_db)).clamp(0.0, 1.0);
             rect.bottom() - t * rect.height()
         };
-        for (k, x) in self.an_x.iter_mut().enumerate().take(k_end + 1).skip(k_start) {
+        for (k, x) in self
+            .an_x
+            .iter_mut()
+            .enumerate()
+            .take(k_end + 1)
+            .skip(k_start)
+        {
             *x = freq_to_x(k as f64 * fs / n as f64, rect);
         }
         let xs = &self.an_x[k_start..=k_end];
@@ -200,17 +204,34 @@ impl EqUi {
         let mut out_pts = Vec::with_capacity((k_end - k_start + 1).max(1));
         // Convert to screen-y before Hermite interpolation so the spline is defined in pixel
         // space (y decreases as dB increases).
-        let in_y: Vec<f32> = self.an_px_in[k_start..=k_end].iter().map(|&v| to_y(v)).collect();
-        let out_y: Vec<f32> = self.an_px_out[k_start..=k_end].iter().map(|&v| to_y(v)).collect();
+        let in_y: Vec<f32> = self.an_px_in[k_start..=k_end]
+            .iter()
+            .map(|&v| to_y(v))
+            .collect();
+        let out_y: Vec<f32> = self.an_px_out[k_start..=k_end]
+            .iter()
+            .map(|&v| to_y(v))
+            .collect();
         append_cubic_curve(xs, &in_y, y_min, y_max, &mut in_pts);
         append_cubic_curve(xs, &out_y, y_min, y_max, &mut out_pts);
         if out_pts.len() >= 2 {
             // 25% opacity floor fill under the output curve, drawn before the curves themselves.
-            fill_to_floor(painter, &out_pts, rect.bottom(), Color32::from_rgba_unmultiplied(110, 210, 255, 64));
+            fill_to_floor(
+                painter,
+                &out_pts,
+                rect.bottom(),
+                Color32::from_rgba_unmultiplied(110, 210, 255, 64),
+            );
         }
         if in_pts.len() >= 2 {
-            painter.add(Shape::line(in_pts, Stroke::new(1.0, Color32::from_rgba_unmultiplied(130, 145, 170, 120))));
-            painter.add(Shape::line(out_pts, Stroke::new(1.4, Color32::from_rgba_unmultiplied(110, 210, 255, 128))));
+            painter.add(Shape::line(
+                in_pts,
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(130, 145, 170, 120)),
+            ));
+            painter.add(Shape::line(
+                out_pts,
+                Stroke::new(1.4, Color32::from_rgba_unmultiplied(110, 210, 255, 128)),
+            ));
         }
         // Top-right, shifted left to leave room for the analyzer's right-hand dBFS axis.
         painter.text(
@@ -226,9 +247,15 @@ impl EqUi {
             let top_tick = db.abs() < 0.01;
             let (pos, align) = if top_tick {
                 // Keep the top label inside the graph rather than above the top edge.
-                (Pos2::new(rect.right() - 4.0, rect.top() + 2.0), Align2::RIGHT_TOP)
+                (
+                    Pos2::new(rect.right() - 4.0, rect.top() + 2.0),
+                    Align2::RIGHT_TOP,
+                )
             } else {
-                (Pos2::new(rect.right() - 4.0, to_y(db) - 1.0), Align2::RIGHT_BOTTOM)
+                (
+                    Pos2::new(rect.right() - 4.0, to_y(db) - 1.0),
+                    Align2::RIGHT_BOTTOM,
+                )
             };
             let label = if top_tick {
                 "0 dBFS".to_owned()
@@ -286,7 +313,10 @@ mod tests {
         assert_eq!(pts.first().copied(), Some(Pos2::new(0.0, 5.0)));
         assert_eq!(pts.last().copied(), Some(Pos2::new(20.0, 25.0)));
         for p in &pts {
-            assert!((p.y - (p.x + 5.0)).abs() < 1e-4, "unexpected off-line spline point {p:?}");
+            assert!(
+                (p.y - (p.x + 5.0)).abs() < 1e-4,
+                "unexpected off-line spline point {p:?}"
+            );
         }
     }
 }

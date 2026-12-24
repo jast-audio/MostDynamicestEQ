@@ -92,7 +92,13 @@ impl BandProcessor {
         let ch = ch & 1;
         let mut y = 0.0;
         let mut tap = 0.0;
-        for (bi, (branch, states)) in self.design.branches.iter().zip(self.state.iter_mut()).enumerate() {
+        for (bi, (branch, states)) in self
+            .design
+            .branches
+            .iter()
+            .zip(self.state.iter_mut())
+            .enumerate()
+        {
             let mut v = x;
             for (stage, st) in branch.stages.iter().zip(states.iter_mut()) {
                 v = stage.process(&mut st[ch], v);
@@ -110,7 +116,6 @@ impl BandProcessor {
     pub fn process_stereo(&mut self, l: f64, r: f64) -> (f64, f64) {
         (self.process(0, l), self.process(1, r))
     }
-
 }
 
 /// Output of a band's dry + effect branch: the latency-aligned dry signal plus the effect signal
@@ -118,6 +123,11 @@ impl BandProcessor {
 /// (already scaled by dynamics gain/depth where applicable). Used by the minimum-phase band
 /// slots and the linear-phase stages so the branch arithmetic is defined once.
 #[inline]
-pub fn dry_effect_sum(x_delayed: f64, effect: f64, post: &mut SatSlot, post_params: &SaturatorParams) -> f64 {
+pub fn dry_effect_sum(
+    x_delayed: f64,
+    effect: f64,
+    post: &mut SatSlot,
+    post_params: &SaturatorParams,
+) -> f64 {
     x_delayed + post.process(effect, post_params)
 }

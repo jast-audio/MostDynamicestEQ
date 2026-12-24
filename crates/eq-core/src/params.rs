@@ -138,7 +138,11 @@ impl BandKind {
     /// Selectable slopes for this band type. LP/HP, shelves and bell use the full 6–96 dB/oct
     /// ladder; tilt (a low-shelf + high-shelf pair) stops at 48 dB/oct.
     pub fn slope_options(self) -> Vec<f64> {
-        let max = if matches!(self, BandKind::Tilt) { TILT_ORDER_MAX } else { ORDER_MAX };
+        let max = if matches!(self, BandKind::Tilt) {
+            TILT_ORDER_MAX
+        } else {
+            ORDER_MAX
+        };
         (ORDER_MIN..=max).map(order_to_slope).collect()
     }
 
@@ -152,7 +156,10 @@ impl BandKind {
 
     /// Whether `gain_db` is a meaningful control for this band type.
     pub fn uses_gain(self) -> bool {
-        matches!(self, BandKind::LowShelf | BandKind::HighShelf | BandKind::Bell)
+        matches!(
+            self,
+            BandKind::LowShelf | BandKind::HighShelf | BandKind::Bell
+        )
     }
 
     /// Whether `gain_db` holds a maximum tilt gain in dB instead of a band gain (dB).
@@ -173,7 +180,11 @@ impl BandKind {
 
     /// Maximum pole order supported by this kind's slope ladder.
     pub fn max_order(self) -> usize {
-        if matches!(self, BandKind::Tilt) { TILT_ORDER_MAX } else { ORDER_MAX }
+        if matches!(self, BandKind::Tilt) {
+            TILT_ORDER_MAX
+        } else {
+            ORDER_MAX
+        }
     }
 }
 

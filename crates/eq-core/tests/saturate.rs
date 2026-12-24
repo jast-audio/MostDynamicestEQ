@@ -2,7 +2,13 @@ use core::f64::consts::PI;
 
 use eq_core::saturate::*;
 
-fn params(kind: SaturationKind, drive_db: f64, mix: f64, output_db: f64, oversample: OversampleFactor) -> SaturatorParams {
+fn params(
+    kind: SaturationKind,
+    drive_db: f64,
+    mix: f64,
+    output_db: f64,
+    oversample: OversampleFactor,
+) -> SaturatorParams {
     SaturatorParams {
         kind,
         drive_db,
@@ -23,7 +29,13 @@ fn off_and_zero_mix_behave_as_expected() {
     }
 
     // Zero mix is a clean bypass with zero latency.
-    let dry = params(SaturationKind::SoftClip, 24.0, 0.0, 0.0, OversampleFactor::X4);
+    let dry = params(
+        SaturationKind::SoftClip,
+        24.0,
+        0.0,
+        0.0,
+        OversampleFactor::X4,
+    );
     assert_eq!(dry.latency_samples(), 0);
     sat.reset();
     for i in 0..100 {
@@ -34,7 +46,11 @@ fn off_and_zero_mix_behave_as_expected() {
 
 #[test]
 fn oversampling_has_constant_linear_phase_latency_and_unity_low_frequency_gain() {
-    for factor in [OversampleFactor::X2, OversampleFactor::X4, OversampleFactor::X8] {
+    for factor in [
+        OversampleFactor::X2,
+        OversampleFactor::X4,
+        OversampleFactor::X8,
+    ] {
         // Tiny signal at 0 dB drive keeps the soft clip linear for the latency / gain check.
         let p = params(SaturationKind::SoftClip, 0.0, 1.0, 0.0, factor);
         assert_eq!(p.latency_samples(), OS_LATENCY);
@@ -81,7 +97,10 @@ fn oversampling_has_constant_linear_phase_latency_and_unity_low_frequency_gain()
         }
         let _ = count;
         let gain_db = 10.0 * (acc / in_acc).log10();
-        assert!(gain_db.abs() < 0.02, "factor {factor:?}: low-freq gain {gain_db} dB");
+        assert!(
+            gain_db.abs() < 0.02,
+            "factor {factor:?}: low-freq gain {gain_db} dB"
+        );
     }
 }
 
@@ -90,7 +109,11 @@ fn oversampled_passband_stays_flat_at_20_khz() {
     // The half-band cascade must not droop in the audible band: a small 20 kHz sine at 44.1 kHz
     // (the hardest case) and 48 kHz keeps its level within 0.05 dB for every OS factor.
     for &fs in &[44_100.0, 48_000.0] {
-        for factor in [OversampleFactor::X2, OversampleFactor::X4, OversampleFactor::X8] {
+        for factor in [
+            OversampleFactor::X2,
+            OversampleFactor::X4,
+            OversampleFactor::X8,
+        ] {
             let p = params(SaturationKind::SoftClip, 0.0, 1.0, 0.0, factor);
             let mut sat = Saturator::new();
             let f = 20_000.0;
@@ -117,7 +140,11 @@ fn oversampled_passband_stays_flat_at_20_khz() {
 
 #[test]
 fn low_frequency_gain_is_unchanged_by_oversampling() {
-    for factor in [OversampleFactor::X2, OversampleFactor::X4, OversampleFactor::X8] {
+    for factor in [
+        OversampleFactor::X2,
+        OversampleFactor::X4,
+        OversampleFactor::X8,
+    ] {
         let p = params(SaturationKind::SoftClip, 0.0, 1.0, 0.0, factor);
         let mut sat = Saturator::new();
         let fs = 44_100.0;
@@ -132,7 +159,10 @@ fn low_frequency_gain_is_unchanged_by_oversampling() {
             }
         }
         let gain_db = 10.0 * (acc_out / acc_in).log10();
-        assert!(gain_db.abs() < 0.02, "factor={factor:?}: 100 Hz gain {gain_db:+.4} dB");
+        assert!(
+            gain_db.abs() < 0.02,
+            "factor={factor:?}: 100 Hz gain {gain_db:+.4} dB"
+        );
     }
 }
 
@@ -151,7 +181,8 @@ fn all_saturation_algorithms_are_stable_and_distinct() {
         let mut peak = 0.0f64;
         let mut last = Vec::new();
         for i in 0..8000 {
-            let x = 0.6 * (2.0 * PI * 220.0 * i as f64 / fs).sin() + 0.2 * (2.0 * PI * 3300.0 * i as f64 / fs).sin();
+            let x = 0.6 * (2.0 * PI * 220.0 * i as f64 / fs).sin()
+                + 0.2 * (2.0 * PI * 3300.0 * i as f64 / fs).sin();
             let y = sat.process(x, &p);
             assert!(y.is_finite(), "{kind:?} produced non-finite output");
             peak = peak.max(y.abs());
@@ -170,7 +201,10 @@ fn all_saturation_algorithms_are_stable_and_distinct() {
                 .map(|(x, y)| (x - y).abs())
                 .sum::<f64>()
                 / outputs[a].len() as f64;
-            assert!(diff > 1e-3, "algorithms {a} and {b} are suspiciously identical ({diff})");
+            assert!(
+                diff > 1e-3,
+                "algorithms {a} and {b} are suspiciously identical ({diff})"
+            );
         }
     }
 }
@@ -188,7 +222,13 @@ fn tube_dc_blocker_removes_offset() {
 
 #[test]
 fn output_trim_scales_the_mixed_output() {
-    let p0 = params(SaturationKind::SoftClip, 6.0, 1.0, 0.0, OversampleFactor::X1);
+    let p0 = params(
+        SaturationKind::SoftClip,
+        6.0,
+        1.0,
+        0.0,
+        OversampleFactor::X1,
+    );
     let p6 = SaturatorParams {
         output_db: 6.0,
         ..p0

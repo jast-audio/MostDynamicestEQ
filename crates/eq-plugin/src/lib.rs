@@ -16,11 +16,13 @@ use eq_core::dynamics::{effective_tilt_db_oct, effective_value_db};
 use eq_core::linear::{design_zero_phase_fir, DelayLine, StereoConvolver, HOP};
 use eq_core::saturate::SatSlot;
 use eq_core::{
-    audition_design, design_band, dry_effect_sum, BandKind, BandParams as CoreBandParams, BandProcessor, GainBandFilter,
-    KernelPreset, PhaseMode,
+    audition_design, design_band, dry_effect_sum, BandKind, BandParams as CoreBandParams,
+    BandProcessor, GainBandFilter, KernelPreset, PhaseMode,
 };
 use nice_plug::prelude::*;
-use nice_plug_egui::{create_egui_editor, EguiEditor, EguiEditorState, EguiNiceSettings, RepaintNotifier};
+use nice_plug_egui::{
+    create_egui_editor, EguiEditor, EguiEditorState, EguiNiceSettings, RepaintNotifier,
+};
 
 mod analyzer;
 mod dynamics_slot;
@@ -34,9 +36,10 @@ use dynamics_slot::DynamicsSlot;
 use sidechain::SidechainSourceBank;
 
 pub use params::{
-    BandKindParam, BandParamSet, DetectorParam, DynSnap, DynStructure, DynamicsModeParam, EqParams, KernelPresetParam,
-    OversampleParam, PhaseModeParam, SaturationKindParam, ScEntry, ScSection, ScSourcePreset, ShapeParam, WeightingParam,
-    NUM_BANDS, NUM_SC_SOURCES, SC_BAND_BASE, SC_SRC_EXT, SC_SRC_FULL, SC_SRC_FULL_EQ, SC_SRC_OWN, sc_band_source,
+    sc_band_source, BandKindParam, BandParamSet, DetectorParam, DynSnap, DynStructure,
+    DynamicsModeParam, EqParams, KernelPresetParam, OversampleParam, PhaseModeParam,
+    SaturationKindParam, ScEntry, ScSection, ScSourcePreset, ShapeParam, WeightingParam, NUM_BANDS,
+    NUM_SC_SOURCES, SC_BAND_BASE, SC_SRC_EXT, SC_SRC_FULL, SC_SRC_FULL_EQ, SC_SRC_OWN,
 };
 
 use linear_phase::{snapshot_latency, BandInput, LinearEngine, SatBandSnap};
@@ -251,8 +254,20 @@ impl BandSlot {
     /// Structural changes (mode, weighting, detector, weights) rebuild the unit; continuous
     /// controls are updated in place so dragging them is smooth.
     #[inline]
-    fn sync_dynamics(&mut self, active: bool, dyn_on: bool, snap: &DynSnap, core: &CoreBandParams, sample_rate: f64) -> bool {
-        let eligible = active && dyn_on && matches!(core.kind, BandKind::Bell | BandKind::LowShelf | BandKind::HighShelf | BandKind::Tilt);
+    fn sync_dynamics(
+        &mut self,
+        active: bool,
+        dyn_on: bool,
+        snap: &DynSnap,
+        core: &CoreBandParams,
+        sample_rate: f64,
+    ) -> bool {
+        let eligible = active
+            && dyn_on
+            && matches!(
+                core.kind,
+                BandKind::Bell | BandKind::LowShelf | BandKind::HighShelf | BandKind::Tilt
+            );
         if !eligible {
             if self.detector_core.is_some()
                 || self.gain_filter.is_some()
@@ -304,7 +319,10 @@ enum BandRun {
     Static,
     /// Gain dynamics: the gain-like control value becomes `static − R` and is applied by the
     /// slot's `GainBandFilter` every sample.
-    Dynamic { kind: BandKind, static_value: f64 },
+    Dynamic {
+        kind: BandKind,
+        static_value: f64,
+    },
 }
 
 pub struct EqPlugin {
@@ -369,7 +387,9 @@ impl Default for EqPlugin {
             solo_delay: DelayRing::new(),
             solo_was_on: false,
             egui_state: EguiEditorState::from_size(
-                nice_plug::editor::dpi::Size::Logical(nice_plug::editor::dpi::LogicalSize::new(1040.0, 640.0)),
+                nice_plug::editor::dpi::Size::Logical(nice_plug::editor::dpi::LogicalSize::new(
+                    1040.0, 640.0,
+                )),
                 1.0,
             ),
         }
@@ -422,7 +442,11 @@ impl EqPlugin {
             let dyn_on = b.dyn_on.value();
             // Only read the persisted dynamics/sidechain matrix when dynamics are enabled; a
             // disabled band needs none of the heavy per-contributor atomic loads.
-            let snap = if dyn_on { b.dynamics_snapshot() } else { DynSnap::default() };
+            let snap = if dyn_on {
+                b.dynamics_snapshot()
+            } else {
+                DynSnap::default()
+            };
             BandInput {
                 enabled: true,
                 phase: b.phase().to_core(),
@@ -498,7 +522,8 @@ impl Plugin for EqPlugin {
         context: &mut impl ActivateContext<Self>,
     ) -> bool {
         self.sample_rate = buffer_config.sample_rate as f64;
-        self.sample_rate_bits.store(buffer_config.sample_rate.to_bits(), Ordering::Relaxed);
+        self.sample_rate_bits
+            .store(buffer_config.sample_rate.to_bits(), Ordering::Relaxed);
         self.linear.set_sample_rate(self.sample_rate);
         for band in &mut self.bands {
             band.reset_all();
@@ -575,7 +600,8 @@ impl Plugin for EqPlugin {
             ListenMode::Audition(band) if (band as usize) < NUM_BANDS => {
                 let b = &self.params.bands[band as usize];
                 let core = b.to_core();
-                (b.enabled.value() && core.kind != BandKind::Tilt).then(|| (core, b.phase().to_core(), b.kernel().to_core()))
+                (b.enabled.value() && core.kind != BandKind::Tilt)
+                    .then(|| (core, b.phase().to_core(), b.kernel().to_core()))
             }
             _ => None,
         };
@@ -620,7 +646,9 @@ impl Plugin for EqPlugin {
                             self.audition_fir = Some((core, kernel, StereoConvolver::new(&k, HOP)));
                         }
                     }
-                    self.audition_fir.as_ref().map_or(0, |(_, _, conv)| conv.latency_samples())
+                    self.audition_fir
+                        .as_ref()
+                        .map_or(0, |(_, _, conv)| conv.latency_samples())
                 }
             };
             // Keep the reported latency at the full-chain value and pad the audition output up to
@@ -671,7 +699,10 @@ impl Plugin for EqPlugin {
             ListenMode::Solo(band) | ListenMode::SoloDelta(band) => {
                 let idx = band as usize;
                 let valid = idx < NUM_BANDS && self.params.bands[idx].enabled.value();
-                (valid.then_some(idx), matches!(listen, ListenMode::SoloDelta(_)))
+                (
+                    valid.then_some(idx),
+                    matches!(listen, ListenMode::SoloDelta(_)),
+                )
             }
             ListenMode::Delta => (None, true),
             _ => (None, false),
@@ -812,7 +843,11 @@ impl Plugin for EqPlugin {
                 if any_dynamic {
                     self.sources.push_sample(ch, full, ext);
                 }
-                let dry_delayed = if delta_on { self.delta_delay.process(ch, full) } else { 0.0 };
+                let dry_delayed = if delta_on {
+                    self.delta_delay.process(ch, full)
+                } else {
+                    0.0
+                };
                 let mut x = full;
                 for i in 0..NUM_BANDS {
                     match run[i] {
@@ -887,12 +922,17 @@ impl ClapPlugin for EqPlugin {
     const CLAP_DESCRIPTION: Option<&'static str> = Some("24-band dynamic-capable parametric EQ");
     const CLAP_MANUAL_URL: Option<&'static str> = None;
     const CLAP_SUPPORT_URL: Option<&'static str> = None;
-    const CLAP_FEATURES: &'static [ClapFeature] = &[ClapFeature::AudioEffect, ClapFeature::Equalizer, ClapFeature::Stereo];
+    const CLAP_FEATURES: &'static [ClapFeature] = &[
+        ClapFeature::AudioEffect,
+        ClapFeature::Equalizer,
+        ClapFeature::Stereo,
+    ];
 }
 
 impl Vst3Plugin for EqPlugin {
     const VST3_CLASS_ID: [u8; 16] = *b"MostDynEqPlug001";
-    const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] = &[Vst3SubCategory::Fx, Vst3SubCategory::Eq];
+    const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] =
+        &[Vst3SubCategory::Fx, Vst3SubCategory::Eq];
 }
 
 nice_plug::nice_export_clap!(EqPlugin);
@@ -933,7 +973,10 @@ mod tests {
         // left state would leak ringing into the right channel.
         for i in 0..2048 {
             let y = filters[1].process(0.0, core.gain_db);
-            assert!(y.abs() < 1e-12, "right channel leaked state at sample {i}: {y:e}");
+            assert!(
+                y.abs() < 1e-12,
+                "right channel leaked state at sample {i}: {y:e}"
+            );
         }
     }
 
@@ -977,7 +1020,11 @@ mod tests {
             last_y = slot.process_dynamic_sample(0, x, &mut src, &sat, core.kind, core.gain_db);
         }
         // With compression engaged the 1 kHz tone must be well below the 0.5 input amplitude.
-        assert!(last_y.abs() < 0.25, "no dynamics at 0 dB base gain: output amplitude {:.3}", last_y.abs());
+        assert!(
+            last_y.abs() < 0.25,
+            "no dynamics at 0 dB base gain: output amplitude {:.3}",
+            last_y.abs()
+        );
     }
 
     #[test]
@@ -999,12 +1046,16 @@ mod tests {
 
         let mut worst = 0.0f64;
         for i in 0..2000 {
-            let x = 0.4 * (2.0 * PI * 1000.0 * i as f64 / fs).sin() + 0.1 * (2.0 * PI * 2500.0 * i as f64 / fs).sin();
+            let x = 0.4 * (2.0 * PI * 1000.0 * i as f64 / fs).sin()
+                + 0.1 * (2.0 * PI * 2500.0 * i as f64 / fs).sin();
             let y_clean = clean.process(0, x);
             let y_sat = slot.process_static_sample(0, x, &sat);
             worst = worst.max((y_clean - y_sat).abs());
         }
-        assert!(worst < 1e-12, "sat-off branch differs from clean filter: {worst}");
+        assert!(
+            worst < 1e-12,
+            "sat-off branch differs from clean filter: {worst}"
+        );
 
         // Drive the post saturator hard: the band output must differ from the clean filter.
         let driven = SatBandSnap {
@@ -1031,7 +1082,10 @@ mod tests {
                 max_diff = max_diff.max((y_clean - y_sat).abs());
             }
         }
-        assert!(max_diff > 1e-3, "driven saturation should change the output (diff {max_diff})");
+        assert!(
+            max_diff > 1e-3,
+            "driven saturation should change the output (diff {max_diff})"
+        );
     }
 
     #[test]
@@ -1086,8 +1140,13 @@ mod tests {
         // 565 KB and overflowed REAPER's CLAP loader stack (__chkstk fault). Keep the plugin
         // struct small: large buffers belong behind Box/Vec.
         let size = std::mem::size_of::<EqPlugin>();
-        assert!(size < 150_000, "EqPlugin is {size} bytes; box large inline buffers");
-        assert!(std::mem::size_of::<eq_core::Saturator>() <= 64, "Saturator grew past its boxed footprint");
+        assert!(
+            size < 150_000,
+            "EqPlugin is {size} bytes; box large inline buffers"
+        );
+        assert!(
+            std::mem::size_of::<eq_core::Saturator>() <= 64,
+            "Saturator grew past its boxed footprint"
+        );
     }
-
 }

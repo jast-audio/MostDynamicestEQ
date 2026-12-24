@@ -51,6 +51,10 @@ mod tests {
             seen.insert((c.r(), c.g(), c.b()));
         }
         // Golden-angle hues: the first 24 bands should all differ (no exact RGB collisions).
-        assert!(seen.len() >= NUM_BANDS - 1, "band colours collide: {}", seen.len());
+        assert!(
+            seen.len() >= NUM_BANDS - 1,
+            "band colours collide: {}",
+            seen.len()
+        );
     }
 }

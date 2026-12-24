@@ -222,7 +222,10 @@ impl DelayRing {
 /// signal block. Applies a Hann window and writes bins `0..=n/2` into `out_db`.
 pub fn spectrum_db(signal: &[f32], scratch: &mut [C], out_db: &mut [f32]) {
     let n = signal.len();
-    assert!(n.is_power_of_two(), "spectrum length must be a power of two");
+    assert!(
+        n.is_power_of_two(),
+        "spectrum length must be a power of two"
+    );
     let bins = n / 2 + 1;
     assert!(scratch.len() >= n && out_db.len() >= bins);
     let mut wsum = 0.0f64;
@@ -276,12 +279,14 @@ mod tests {
         let mut scratch = vec![C::ZERO; n];
         let mut db = vec![0.0f32; n / 2 + 1];
         spectrum_db(&signal, &mut scratch, &mut db);
-        let peak_bin = (1..n / 2)
-            .max_by(|&a, &b| db[a].total_cmp(&db[b]))
-            .unwrap();
+        let peak_bin = (1..n / 2).max_by(|&a, &b| db[a].total_cmp(&db[b])).unwrap();
         assert_eq!(peak_bin, expected_bin);
         let want_db = 20.0 * (amp as f64).log10();
-        assert!((db[peak_bin] as f64 - want_db).abs() < 0.05, "peak {} dBFS, want {want_db}", db[peak_bin]);
+        assert!(
+            (db[peak_bin] as f64 - want_db).abs() < 0.05,
+            "peak {} dBFS, want {want_db}",
+            db[peak_bin]
+        );
         // Far-away bins are deeply below the peak.
         assert!(db[1] < -60.0, "leakage bin {}", db[1]);
     }
@@ -293,7 +298,11 @@ mod tests {
         let mut scratch = vec![C::ZERO; n];
         let mut db = vec![0.0f32; n / 2 + 1];
         spectrum_db(&signal, &mut scratch, &mut db);
-        assert!(db.iter().all(|&v| v <= -119.0), "silence spectrum not at floor: {:?}", &db[..4]);
+        assert!(
+            db.iter().all(|&v| v <= -119.0),
+            "silence spectrum not at floor: {:?}",
+            &db[..4]
+        );
     }
 
     #[test]

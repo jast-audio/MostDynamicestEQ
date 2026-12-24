@@ -10,11 +10,13 @@
 //! Each source is written into a fixed history ring so any consumer can read it delayed to its
 //! own stage timeline. Own-band sources stay local to the consuming dynamics section.
 
-use eq_core::{audition_design, design_band, BandDesign, BandParams as CoreBandParams, BandProcessor};
+use eq_core::{
+    audition_design, design_band, BandDesign, BandParams as CoreBandParams, BandProcessor,
+};
 
 use crate::linear_phase::BandInput;
 use crate::params::{
-    SC_BAND_BASE, SC_SRC_EXT, SC_SRC_FULL, SC_SRC_FULL_EQ, SC_SRC_OWN, NUM_BANDS, NUM_SC_SOURCES,
+    NUM_BANDS, NUM_SC_SOURCES, SC_BAND_BASE, SC_SRC_EXT, SC_SRC_FULL, SC_SRC_FULL_EQ, SC_SRC_OWN,
 };
 
 /// Per-channel source history ring length. Covers worst-case upstream saturation latency.
@@ -26,7 +28,10 @@ struct Tap {
 }
 
 fn make_procs(design: &BandDesign) -> [BandProcessor; 2] {
-    [BandProcessor::new(design.clone()), BandProcessor::new(design.clone())]
+    [
+        BandProcessor::new(design.clone()),
+        BandProcessor::new(design.clone()),
+    ]
 }
 
 fn update_tap(tap: &mut Option<Tap>, key: CoreBandParams, design: BandDesign) {
@@ -53,7 +58,11 @@ fn band_source_design(core: &CoreBandParams, fs: f64) -> BandDesign {
         return design;
     }
     let ref_core = CoreBandParams {
-        gain_db: if core.gain_db.abs() < 0.1 { 6.0 } else { core.gain_db },
+        gain_db: if core.gain_db.abs() < 0.1 {
+            6.0
+        } else {
+            core.gain_db
+        },
         ..*core
     }
     .clamped();
@@ -292,7 +301,8 @@ mod tests {
         inputs[0] = base_input(bell(1000.0, 0.0));
         let mut consumer = base_input(bell(2000.0, 0.0));
         consumer.dyn_on = true;
-        consumer.snap.rel[SC_BAND_BASE] = ScEntry::new(DetectorParam::Rms, 10.0, WeightingParam::None);
+        consumer.snap.rel[SC_BAND_BASE] =
+            ScEntry::new(DetectorParam::Rms, 10.0, WeightingParam::None);
         consumer.snap.add[SC_SRC_FULL_EQ] =
             ScEntry::new(DetectorParam::Rms, 10.0, WeightingParam::None);
         inputs[1] = consumer;
@@ -318,6 +328,10 @@ mod tests {
         bank.fill_sources(0, 0, &mut out);
         assert_eq!(out[SC_BAND_BASE], 0.0);
         // With no enabled bands the static EQ-only wideband path is flat (passes the input).
-        assert!((out[SC_SRC_FULL_EQ] - 1.0).abs() < 1e-12, "{}", out[SC_SRC_FULL_EQ]);
+        assert!(
+            (out[SC_SRC_FULL_EQ] - 1.0).abs() < 1e-12,
+            "{}",
+            out[SC_SRC_FULL_EQ]
+        );
     }
 }

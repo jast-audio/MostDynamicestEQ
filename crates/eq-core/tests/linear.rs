@@ -69,8 +69,13 @@ fn weighted_ls_zero_phase_fir_is_accurate_for_gentle_low_frequency_bands() {
     // Regression for the Blackman–Harris window problem: low-frequency gentle shelves were
     // smeared by several dB, with different errors for cuts and boosts. The weighted LS design
     // must track the analytic response closely for both signs and across frequency.
-    let probes: Vec<f64> = (0..=2000).map(|i| 20.0 * 1000.0f64.powf(i as f64 / 2000.0)).collect();
-    for &half in &[KernelPreset::Balanced.half_length(), KernelPreset::Long.half_length()] {
+    let probes: Vec<f64> = (0..=2000)
+        .map(|i| 20.0 * 1000.0f64.powf(i as f64 / 2000.0))
+        .collect();
+    for &half in &[
+        KernelPreset::Balanced.half_length(),
+        KernelPreset::Long.half_length(),
+    ] {
         for &(kind, gain) in &[
             (BandKind::LowShelf, -24.0),
             (BandKind::LowShelf, 24.0),
@@ -89,7 +94,10 @@ fn weighted_ls_zero_phase_fir_is_accurate_for_gentle_low_frequency_bands() {
                 let got = fir_db(&k, f);
                 worst = worst.max((got - want).abs());
             }
-            assert!(worst < 0.3, "{kind:?} {gain:+.0} dB 100 Hz 6 dB/oct half={half}: worst {worst:.3} dB");
+            assert!(
+                worst < 0.3,
+                "{kind:?} {gain:+.0} dB 100 Hz 6 dB/oct half={half}: worst {worst:.3} dB"
+            );
         }
     }
 
@@ -105,7 +113,10 @@ fn weighted_ls_zero_phase_fir_is_accurate_for_gentle_low_frequency_bands() {
         }
         worst = worst.max((fir_db(&k, f) - want).abs());
     }
-    assert!(worst < 0.4, "bell 50 Hz -24 dB 6 dB/oct: worst {worst:.3} dB");
+    assert!(
+        worst < 0.4,
+        "bell 50 Hz -24 dB 6 dB/oct: worst {worst:.3} dB"
+    );
 
     // High-pass at 80 Hz, 12 dB/oct: low-frequency slope must be exact (was ~8 dB off).
     let p = band(BandKind::HighPass, 80.0, 0.0, NEUTRAL_Q, 12.0);
@@ -145,8 +156,14 @@ fn weighted_ls_zero_phase_fir_controls_steep_stopbands() {
             worst_pass = worst_pass.max((got - want).abs());
         }
     }
-    assert!(worst_pass < 0.5, "LP 200 Hz 96 dB/oct transition error {worst_pass:.3} dB");
-    assert!(stop_floor < -58.0, "LP 200 Hz 96 dB/oct stopband floor {stop_floor:.1} dB");
+    assert!(
+        worst_pass < 0.5,
+        "LP 200 Hz 96 dB/oct transition error {worst_pass:.3} dB"
+    );
+    assert!(
+        stop_floor < -58.0,
+        "LP 200 Hz 96 dB/oct stopband floor {stop_floor:.1} dB"
+    );
 }
 
 #[test]
@@ -179,14 +196,20 @@ fn windowed_fir_matches_band_magnitudes() {
         let p = band(kind, fc, gain, q, slope);
         let d = design_band(&p, FS);
         let kernel = design_for(&d, half);
-        let probes = [20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 12000.0, 16000.0, 19000.0];
+        let probes = [
+            20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 12000.0, 16000.0,
+            19000.0,
+        ];
         for &f in &probes {
             let want = d.response_db(f, FS);
             let got = fir_db(&kernel, f);
             // Deep stopbands are negligible; only require that they stay deeply attenuated
             // (the windowed FIR has a numerical floor around −170 dB).
             if want < -80.0 {
-                assert!(got < -60.0, "{kind:?} stopband at {f} Hz: FIR {got:.1} dB, analytic {want:.1} dB");
+                assert!(
+                    got < -60.0,
+                    "{kind:?} stopband at {f} Hz: FIR {got:.1} dB, analytic {want:.1} dB"
+                );
                 continue;
             }
             // Finite Blackman-Harris kernels smooth sharp transitions; allow a relative margin.
@@ -254,7 +277,10 @@ fn convolver_output_matches_direct_fir_and_resets() {
 
     let total = 4000usize;
     let input: Vec<f64> = (0..total)
-        .map(|i| (2.0 * PI * 440.0 * i as f64 / FS).sin() + 0.3 * (2.0 * PI * 3100.0 * i as f64 / FS).cos())
+        .map(|i| {
+            (2.0 * PI * 440.0 * i as f64 / FS).sin()
+                + 0.3 * (2.0 * PI * 3100.0 * i as f64 / FS).cos()
+        })
         .collect();
     let mut output = Vec::with_capacity(total);
     for &x in &input {
@@ -275,7 +301,10 @@ fn convolver_output_matches_direct_fir_and_resets() {
         }
         worst = worst.max((out_n - exact).abs());
     }
-    assert!(worst < 1e-6, "engine vs direct causal FIR worst error {worst}");
+    assert!(
+        worst < 1e-6,
+        "engine vs direct causal FIR worst error {worst}"
+    );
 
     // Sine gain matches the FIR magnitude response around 1 kHz.
     conv.reset();
@@ -294,7 +323,10 @@ fn convolver_output_matches_direct_fir_and_resets() {
     }
     let got_db = 10.0 * (out_acc / in_acc).log10();
     let want_db = fir_db(&kernel, freq);
-    assert!((got_db - want_db).abs() < 1e-3, "sine {got_db} vs FIR {want_db}");
+    assert!(
+        (got_db - want_db).abs() < 1e-3,
+        "sine {got_db} vs FIR {want_db}"
+    );
     assert!(count > 0);
 }
 
@@ -322,9 +354,15 @@ fn kernel_swap_crossfades_without_changing_latency() {
     let mut saw_low = false;
     for _ in 0..(12 * HOP) {
         let y = conv.process(0, 1.0);
-        assert!(y <= prev + 1e-9, "crossfade should not jump upward: {prev} -> {y}");
+        assert!(
+            y <= prev + 1e-9,
+            "crossfade should not jump upward: {prev} -> {y}"
+        );
         if (y - 1.0).abs() > 1e-6 {
-            assert!((y - prev).abs() < 0.02, "crossfade step too large: {prev} -> {y}");
+            assert!(
+                (y - prev).abs() < 0.02,
+                "crossfade step too large: {prev} -> {y}"
+            );
             saw_low = true;
         }
         if y < 0.9 {
@@ -339,7 +377,12 @@ fn kernel_swap_crossfades_without_changing_latency() {
 
 #[test]
 fn gain_control_unit_maps_static_and_flat() {
-    for kind in [BandKind::Bell, BandKind::LowShelf, BandKind::HighShelf, BandKind::Tilt] {
+    for kind in [
+        BandKind::Bell,
+        BandKind::LowShelf,
+        BandKind::HighShelf,
+        BandKind::Tilt,
+    ] {
         let flat = gain_control_unit(kind, 0.0);
         assert!((flat - 1.0).abs() < 1e-12, "{kind:?} flat should map to 1");
     }
@@ -379,7 +422,10 @@ fn affine_band_unit_kernel_reproduces_static_gain_at_rest() {
             let h0 = 10f64.powf(d.response_db(f, FS) / 20.0);
             let b = (h0 - 1.0) / (u0 - 1.0);
             let h_eff = 1.0 + (u0 - 1.0) * b;
-            assert!((h_eff - h0).abs() < 1e-12, "{kind:?} at {f}: {h_eff} vs {h0}");
+            assert!(
+                (h_eff - h0).abs() < 1e-12,
+                "{kind:?} at {f}: {h_eff} vs {h0}"
+            );
         }
     }
 }

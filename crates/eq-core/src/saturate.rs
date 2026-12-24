@@ -262,7 +262,11 @@ impl OsState {
         self.dry_hist = [0.0; OS_LATENCY];
         self.dry_pos = 0;
         self.pad_hist = [0.0; MAX_PAD];
-        self.pad_len = if self.ready { OS_LATENCY - natural_latency(factor) } else { 0 };
+        self.pad_len = if self.ready {
+            OS_LATENCY - natural_latency(factor)
+        } else {
+            0
+        };
         self.pad_pos = 0;
     }
 
@@ -306,7 +310,11 @@ impl OsState {
         let mut p = (self.down_pos[stage] + 1) % ring;
         self.down_pos[stage] = p;
         self.down_hist[stage][p] = a;
-        let taps: &[f64] = if stage == 0 { &self.taps_long } else { &self.taps_short };
+        let taps: &[f64] = if stage == 0 {
+            &self.taps_long
+        } else {
+            &self.taps_short
+        };
         let hist = &self.down_hist[stage];
         let mut acc = hist[(p + ring - d) % ring];
         for k in 0..d {
@@ -417,7 +425,13 @@ impl Saturator {
     }
 
     #[inline]
-    fn nonlinear(kind: SaturationKind, v: f64, dc_x1: &mut f64, dc_y1: &mut f64, tape_mem: &mut f64) -> f64 {
+    fn nonlinear(
+        kind: SaturationKind,
+        v: f64,
+        dc_x1: &mut f64,
+        dc_y1: &mut f64,
+        tape_mem: &mut f64,
+    ) -> f64 {
         match kind {
             SaturationKind::Off => v,
             SaturationKind::SoftClip => v.tanh(),
@@ -461,7 +475,13 @@ impl Saturator {
         let factor = p.oversample.factor().clamp(1, MAX_FACTOR);
 
         if factor <= 1 {
-            let wet = Self::nonlinear(p.kind, x * drive, &mut self.dc_x1, &mut self.dc_y1, &mut self.tape_mem);
+            let wet = Self::nonlinear(
+                p.kind,
+                x * drive,
+                &mut self.dc_x1,
+                &mut self.dc_y1,
+                &mut self.tape_mem,
+            );
             let y = x * (1.0 - mix) + wet * mix;
             return y * out_gain;
         }
@@ -489,7 +509,13 @@ impl Saturator {
 
         // Nonlinearity at the oversampled rate.
         for v in buf[..factor].iter_mut() {
-            *v = Self::nonlinear(p.kind, *v * drive, &mut self.dc_x1, &mut self.dc_y1, &mut self.tape_mem);
+            *v = Self::nonlinear(
+                p.kind,
+                *v * drive,
+                &mut self.dc_x1,
+                &mut self.dc_y1,
+                &mut self.tape_mem,
+            );
         }
 
         // Decimation cascade back to the base rate.
@@ -520,7 +546,9 @@ pub struct SatSlot {
 
 impl SatSlot {
     pub fn new() -> Self {
-        Self { sat: Saturator::new() }
+        Self {
+            sat: Saturator::new(),
+        }
     }
 
     pub fn reset(&mut self) {
@@ -569,7 +597,10 @@ mod tests {
             // Centre 1.0 plus odd taps summing to 1.0: total DC gain 2.0, which compensates the
             // half-zero zero-stuffed input so the interpolated stream has unity gain.
             let sum: f64 = h.iter().sum();
-            assert!((sum - 2.0).abs() < 1e-12, "interpolation DC gain must be 2: {sum}");
+            assert!(
+                (sum - 2.0).abs() < 1e-12,
+                "interpolation DC gain must be 2: {sum}"
+            );
             // Half-band symmetry: centre 1.0, every even-offset tap zero, odd taps symmetric.
             let d = (h.len() - 1) / 2;
             assert_eq!(h[d], 1.0);
@@ -584,7 +615,10 @@ mod tests {
         // Stage 1 at 44.1 kHz: 20 kHz passband edge, images/aliases start at 24.1 kHz.
         let f20 = 20_000.0 / 88_200.0;
         let droop = response_db(&h_long, f20);
-        assert!(droop > -0.02 && droop < 0.02, "stage-1 droop at 20 kHz @ 44.1 kHz: {droop:.4} dB");
+        assert!(
+            droop > -0.02 && droop < 0.02,
+            "stage-1 droop at 20 kHz @ 44.1 kHz: {droop:.4} dB"
+        );
         let mut worst = f64::NEG_INFINITY;
         for i in 0..=2000 {
             let f = (0.5 - f20) + f20 * i as f64 / 2000.0;

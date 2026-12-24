@@ -72,12 +72,18 @@ impl DynamicsMode {
     /// True for modes that only ever reduce level (R ≥ 0). Only these can drive cut-only bands
     /// (LP/HP, later notch), whose depth is clamped to [0, 1).
     pub fn is_cut_only(self) -> bool {
-        matches!(self, DynamicsMode::DownwardCompression | DynamicsMode::DownwardExpansion)
+        matches!(
+            self,
+            DynamicsMode::DownwardCompression | DynamicsMode::DownwardExpansion
+        )
     }
 
     /// True for modes that boost (produce negative reductions).
     pub fn is_upward(self) -> bool {
-        matches!(self, DynamicsMode::UpwardCompression | DynamicsMode::UpwardExpansion)
+        matches!(
+            self,
+            DynamicsMode::UpwardCompression | DynamicsMode::UpwardExpansion
+        )
     }
 }
 
@@ -135,7 +141,11 @@ pub enum BallisticsShape {
 }
 
 impl BallisticsShape {
-    pub const ALL: [BallisticsShape; 3] = [BallisticsShape::Exponential, BallisticsShape::Opto, BallisticsShape::Vca];
+    pub const ALL: [BallisticsShape; 3] = [
+        BallisticsShape::Exponential,
+        BallisticsShape::Opto,
+        BallisticsShape::Vca,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -185,10 +195,7 @@ impl BallisticsCoeffs {
         let a = decay * cos;
         let b = decay * sin / wd;
         let zw = VCA_ZETA * w;
-        let vca = [
-            [a + b * zw, b],
-            [-b * w * w, a - b * zw],
-        ];
+        let vca = [[a + b * zw, b], [-b * w * w, a - b * zw]];
         Self {
             exp: c(1.0),
             opto_a: c(0.4),
@@ -281,14 +288,22 @@ impl Ballistics {
             }
             _ => target.abs() > self.y.abs(),
         };
-        let c = if attacking { &self.attack } else { &self.release };
+        let c = if attacking {
+            &self.attack
+        } else {
+            &self.release
+        };
         if self.shape == BallisticsShape::Vca && prev_dir != 0 && (prev_dir > 0) != attacking {
             // Switching between the fast attack and slow release oscillators changes the natural
             // frequency (and thus the scale of the velocity coordinate). Rescale the velocity so
             // it stays consistent with the new oscillator; otherwise fast-attack velocity carries
             // into a slow release and can pump the under-damped tracker (e.g. a peak detector on a
             // high-frequency signal, escalating to a clamped ±36 dB adjustment).
-            let prev_w = if prev_dir > 0 { self.attack.w } else { self.release.w };
+            let prev_w = if prev_dir > 0 {
+                self.attack.w
+            } else {
+                self.release.w
+            };
             self.vel *= c.w / prev_w;
         }
         match self.shape {
@@ -435,9 +450,17 @@ impl WeightingFilter {
             Weighting::C => c_weighting_stages(fs),
         };
         // Normalize to 0 dB at 1 kHz so thresholds mean the same thing for every weighting.
-        let gain = if stages.is_empty() { 1.0 } else { 10f64.powf(-cascade_response_db(&stages, 1000.0, fs) / 20.0) };
+        let gain = if stages.is_empty() {
+            1.0
+        } else {
+            10f64.powf(-cascade_response_db(&stages, 1000.0, fs) / 20.0)
+        };
         let state = vec![StageState::default(); stages.len()];
-        Self { stages, gain, state }
+        Self {
+            stages,
+            gain,
+            state,
+        }
     }
 
     pub fn reset(&mut self) {
@@ -723,7 +746,8 @@ impl DynamicsUnit {
     /// Update continuous dynamics parameters in place (also precomputes ballistics coeffs).
     pub fn set_params(&mut self, params: DynamicsParams) {
         self.params = params;
-        self.ballistics.set(params.attack_ms, params.release_ms, params.shape);
+        self.ballistics
+            .set(params.attack_ms, params.release_ms, params.shape);
     }
 
     /// Update the sidechain matrix. Same-topology changes (weights, Amount, Offset, per-contributor

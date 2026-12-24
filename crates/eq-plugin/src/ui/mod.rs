@@ -74,6 +74,10 @@ pub struct EqUi {
     an_db_out: Vec<f32>,
     an_smooth_in: Vec<f32>,
     an_smooth_out: Vec<f32>,
+    /// Per-bin pixel x positions and pixel-domain pre-smoothed analyser values.
+    an_x: Vec<f32>,
+    an_px_in: Vec<f32>,
+    an_px_out: Vec<f32>,
 }
 
 impl EqUi {
@@ -116,6 +120,9 @@ impl EqUi {
             an_db_out: vec![-120.0; bins],
             an_smooth_in: vec![-96.0; bins],
             an_smooth_out: vec![-96.0; bins],
+            an_x: vec![0.0; bins],
+            an_px_in: vec![0.0; bins],
+            an_px_out: vec![0.0; bins],
         }
     }
 

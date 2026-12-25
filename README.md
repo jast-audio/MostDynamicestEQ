@@ -33,10 +33,8 @@ the more difference output. This means a bell or shelf filter with 0 dB gain has
 output, whereas LP/HP filters pretty much always have difference output that covers the part
 _removed_ by the band.
 
-This difference structure leads to some obvious caveats due to phase shifts (minimum phase) or
-pre-ringing added to the non-ringing dry signal (linear phase), but in most cases these effects are
-subtle enough for it to work out just fine in practice. More interestingly, it gives us some
-interesting saturation options.
+As long as you don't use any saturation, this makes no difference at all mathematically speaking,
+in the end you'll get the exact same output. Which brings us to the next topic:
 
 ## Saturation
 
@@ -56,10 +54,10 @@ difference output. As a result:
 * So, you can drive saturation quite hard and it will still be subtle on filters that are subtle.
 
 * Minimum phase filters have a wider range of effect due to phase shifts surrounding the actual
-  centre frequency, so the effects of saturation will tend to be much more noticeable than with
-  linear phase filters. For very steep minimum phase filters there might be some noticeable
-  cancellation, so in some cases you might end up having to use a linear phase filter which will
-  also, as a side effect, make the area of effect of saturation more narrow.
+  centre frequency, so the effects of saturation will tend to be much more noticeable and broader
+  than with linear phase filters. For very steep minimum phase filters there might be some
+  noticeable cancellation, so in some cases you might end up having to use a linear phase filter
+  which will also, as a side effect, make the area of effect of saturation more narrow.
 
 Recall that each band processes the output of the previous band. Now, that means there is a
 significant difference between pre-saturation and post-saturation:

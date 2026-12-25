@@ -1,0 +1,102 @@
+# MostDynamicestEQ. I swear it's true.
+
+It's a dynamic EQ. All the standard stuff is there. What makes it different:
+
+* Each band has full dynamics processing, not just a simplified compressor. All of the standard
+  parameters are yours for the taking.
+* The dynamics processor sees a reference-level version of the band's content, not the true signal.
+  This means that it's independent of the static gain adjustment on the band.
+* You can chain multiple dynamics processors within a band.
+* Your dynamics sidechain can be an arbitrary mix of the signal from the current band, wideband,
+  other bands, external.
+* There are *relative* sidechain modes: e.g. the level difference between band and wideband signal.
+  There are a few caveats but it makes interesting things possible.
+* Each contributor in the sidechain gets its own detector parameters: peak vs RMS, frequency
+  weighting.
+* There's a global post-EQ dynamics chain that lets you process the wideband signal, but you can
+  still use all of the bands (and even the original pre-EQ signal) in its sidechain.
+
+Before I explain the other fun features, I need to introduce you to the ways in which MDEQ is
+designed a bit differently than most other plugins, because the design has a lot of interesting
+implications.
+
+First off, it processes mostly serially, that is, band 2 acts on the output of band 1 and so forth.
+The only exception is that we process all static linear-phase filters in one go at the end, for
+performance reasons.
+
+Now for the interesting part: unlike most EQs, we don't just apply the gain changes and call it a
+day. Instead, each filter produces a *difference output*: exactly what's needed to modify its input
+to achieve the desired output. Then, the filter output is just added to the input.
+
+Remember the term “difference output”, we will see that a lot in the rest of this description.
+Intuitively speaking, the more a band's curve differs from the neutral straight line in the middle,
+the more difference output. This means a bell or shelf filter with 0 dB gain has silent difference
+output, whereas LP/HP filters pretty much always have difference output that covers the part
+_removed_ by the band.
+
+This difference structure leads to some obvious caveats due to phase shifts (minimum phase) or
+pre-ringing added to the non-ringing dry signal (linear phase), but in most cases these effects are
+subtle enough for it to work out just fine in practice. More interestingly, it gives us some
+interesting saturation options.
+
+## Saturation
+
+Normally, frequency-dependent saturation requires a multiband setup with crossover filters. It can't
+deal with arbitrary bells and shelves and what not. In our design, saturation depends on the
+difference output. As a result:
+
+* Saturation scales with the amount of change in the filter. In a bell/shelf that's mostly related
+  to its gain; in a lowpass/highpass filter, the effect of saturation gets stronger the further we
+  go beyond the cutoff. This relationship also means that a shelf/bell with 0 dB gain is not
+  affected by saturation at all because there's no difference output to begin with.
+
+* As a result, in a dynamic band, saturation will be noticeably more aggressive when the band
+  applies big gain changes, _no matter if it's an up or down change_. In simple terms: the further
+  away the curve is from neutral, the more saturation.
+
+* So, you can drive saturation quite hard and it will still be subtle on filters that are subtle.
+
+* Minimum phase filters have a wider range of effect due to phase shifts surrounding the actual
+  centre frequency, so the effects of saturation will tend to be much more noticeable than with
+  linear phase filters. For very steep minimum phase filters there might be some noticeable
+  cancellation, so in some cases you might end up having to use a linear phase filter which will
+  also, as a side effect, make the area of effect of saturation more narrow.
+
+Recall that each band processes the output of the previous band. Now, that means there is a
+significant difference between pre-saturation and post-saturation:
+
+Pre-saturation sees the band's input, i.e. the wideband signal (with any previous bands already
+applied). It saturates that, and _then_ it gets filtered. Since the filter only gives difference
+output, that means that the _most different_ part of the filter keeps the most saturation harmonics.
+
+Post-saturation gets the difference output from the band and only what's in there gets saturated,
+and then no more filtering happens. Usually the input for post-saturation will be at a lower level
+than for pre-saturation, so in most cases you'll have to drive it harder to get the same level of
+saturation.
+
+In short: pre-saturation creates all saturation harmonics and keeps the ones near the filter's
+difference output, and post-saturation creates harmonics only from the difference output, leading to
+harmonics within the filter's area of effect and potentially above.
+
+A few examples for different band types:
+
+* Highpass pre-saturation: saturates everything but keeps only the extra harmonics below and near
+  the cutoff. As a result, harmonics will be mostly confined to the removed part, and its higher
+  harmonics are filtered out. This will tend to add dark-sounding saturation.
+* Highpass post-saturation: saturates only the removed part of the signal. Even darker sound
+  typically.
+* Low shelf: similar effects as in highpass. Scales with the amount of gain change, no matter if up
+  or down.
+* Bell pre-saturation: saturates everything but keeps only the harmonics within the bell's area of
+  effect, scaling with the amount of gain change, no matter if up or down.
+* Bell post-saturation: saturates the bell's difference output, i.e. only the signal within the
+  bell's area of effect. Generated harmonics may end up above the bell's range.
+* Lowpass pre-saturation: saturates everything but keeps only the extra harmonics near and above the
+  cutoff. This will tend to make the saturation sound gritty and dirty.
+* Lowpass post-saturation: saturates mostly the removed signal, resulting in an “edgy”/“harsh”
+  sound.
+* High shelf: similar effects as in lowpass, no matter if you boost or cut.
+
+It's worth keeping in mind that because we're working on differences, sometimes the harmonics are
+phase inverted which will sometimes give you an odd hollow sound. This is due to the overall design
+and it can't be avoided. I see it as a quirk that you can embrace… or not.

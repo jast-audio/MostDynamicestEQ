@@ -470,9 +470,9 @@ impl EqPlugin {
 
 impl Plugin for EqPlugin {
     const NAME: &'static str = "MostDynamicestEQ";
-    const VENDOR: &'static str = "MostDynamicestEQ";
-    const URL: &'static str = "https://example.invalid/mostdynamicesteq";
-    const EMAIL: &'static str = "";
+    const VENDOR: &'static str = "Jan Krüger";
+    const URL: &'static str = "https://github.com/jast/MostDynamicestEQ";
+    const EMAIL: &'static str = "jk@jk.gs";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
     const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[AudioIOLayout {
@@ -916,8 +916,9 @@ fn capture_mono(channels: &[&mut [f32]], num_channels: usize, samples: usize, ri
 }
 
 impl ClapPlugin for EqPlugin {
-    const CLAP_ID: &'static str = "com.mostdynamicesteq.eq";
-    const CLAP_DESCRIPTION: Option<&'static str> = Some("24-band dynamic-capable parametric EQ");
+    const CLAP_ID: &'static str = "gs.jk.audio.mostdynamicesteq";
+    const CLAP_DESCRIPTION: Option<&'static str> =
+        Some("The most dynamicest EQ, with fancy tricks");
     const CLAP_MANUAL_URL: Option<&'static str> = None;
     const CLAP_SUPPORT_URL: Option<&'static str> = None;
     const CLAP_FEATURES: &'static [ClapFeature] = &[
@@ -928,7 +929,10 @@ impl ClapPlugin for EqPlugin {
 }
 
 impl Vst3Plugin for EqPlugin {
-    const VST3_CLASS_ID: [u8; 16] = *b"MostDynEqPlug001";
+    const VST3_CLASS_ID: [u8; 16] = [
+        0x75, 0x18, 0x5c, 0xed, 0xe3, 0x8a, 0x4d, 0xb4, 0xa3, 0xe4, 0xd6, 0xa8, 0xa6, 0x1c, 0x44,
+        0x32,
+    ];
     const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] =
         &[Vst3SubCategory::Fx, Vst3SubCategory::Eq];
 }

@@ -233,14 +233,6 @@ impl EqUi {
                 Stroke::new(1.4, Color32::from_rgba_unmultiplied(110, 210, 255, 128)),
             ));
         }
-        // Top-right, shifted left to leave room for the analyzer's right-hand dBFS axis.
-        painter.text(
-            Pos2::new(rect.right() - 54.0, rect.top() + 5.0),
-            Align2::RIGHT_TOP,
-            "FFT  in (dim) / out (bright)",
-            FontId::proportional(9.0),
-            COL_TEXT,
-        );
         // Right-hand analyzer axis: 0 dBFS at the top down to the configured floor in 20 dB steps.
         let axis_font = FontId::proportional(10.0);
         for db in analyzer_ticks_db(self.analyzer_range_db) {

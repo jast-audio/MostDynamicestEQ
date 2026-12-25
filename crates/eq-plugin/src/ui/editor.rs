@@ -39,7 +39,12 @@ fn sat_summary(b: &BandParamSet, pre: bool) -> String {
     if kind == SaturationKindParam::Off {
         "Off".to_owned()
     } else {
-        format!("{} · {:+.1} dB · {}", kind.label(), drive, os.short_label())
+        format!(
+            "{} · {:+.1} dB · {}",
+            kind.short_label(),
+            drive,
+            os.short_label()
+        )
     }
 }
 /// Whether the Filter tab shows the Q slider: order-1 LP/HP and shelves are a single real pole
@@ -56,13 +61,13 @@ fn post_sat_warning(b: &BandParamSet) -> Option<&'static str> {
     match core.kind {
         BandKind::Bell => None,
         BandKind::LowPass | BandKind::HighPass => Some(
-            "Post-saturation on a minimum-phase LP/HP can sag or notch where the filter's full phase crosses 180°. Use with caution, switch to linear phase for more predictable behaviour.",
+            "Post-saturation on a minimum-phase LP/HP can sag or notch where phase wraps around 180°. Use with caution, switch to linear phase for more predictable behaviour.",
         ),
         BandKind::LowShelf | BandKind::HighShelf => {
             let risky = core.order() >= 3 || core.q > 1.0 || core.gain_db.abs() >= 6.0;
             if risky {
                 Some(
-                    "Post-saturation on a steep, high-Q or large-gain minimum-phase shelf can sag or notch at 180° phase crossing. Use with caution, switch to linear phase for more predictable behaviour.",
+                    "Post-saturation on a steep, high-Q or large-gain minimum-phase shelf can sag or notch where phase wraps around 180°. Use with caution, switch to linear phase for more predictable behaviour.",
                 )
             } else {
                 None
@@ -87,7 +92,7 @@ impl EqUi {
             ui.separator();
             let bypass = self.params.bypass.value();
             if toggle_button(ui, bypass, "Bypass")
-                .on_hover_text("Bypass the whole EQ")
+                .on_hover_text("Bypass everything, for quick comparisons to the original signal")
                 .clicked()
             {
                 set_bool(&setter, &self.params.bypass, !bypass);
@@ -114,7 +119,7 @@ impl EqUi {
                 let r = ui
                     .add_enabled_ui(enabled, |ui| {
                         headphones_button(ui, self.audition_on).on_hover_text(
-                            "Audition: listen only to the focused band's isolated output (dynamics and saturation off)",
+                            "Audition: listen to only the band's active region, without any gain, dynamics or saturation",
                         )
                     })
                     .inner;
@@ -143,7 +148,7 @@ impl EqUi {
             ui.separator();
             let visualizer_on = self.analyzer_on || self.phase_view;
             let visualizer = toggle_button(ui, visualizer_on, "Visualizer")
-                .on_hover_text("Graph overlays and phase display options");
+                .on_hover_text("Visualization options");
             egui::Popup::menu(&visualizer)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
@@ -176,10 +181,9 @@ impl EqUi {
                         self.analyzer_range_db = range;
                     }
                     ui.checkbox(&mut self.phase_view, "Phase response")
-                        .on_hover_text("Overlay the combined wrapped phase response on the lower half of the graph");
+                        .on_hover_text("Show the combined phase response of all filters in the bottom half of the graph");
                 });
         });
-        ui.add_space(2.0);
     }
 
     pub(super) fn draw_side_panel(&mut self, ui: &mut egui::Ui, gui_context: &GuiContext) {
@@ -202,7 +206,6 @@ impl EqUi {
     fn draw_band_editor(&mut self, ui: &mut egui::Ui, setter: &ParamSetter) {
         let Some(i) = self.selected else {
             ui.label("No band selected.");
-            ui.small("Double-click the graph to add a band.");
             return;
         };
         let b = &self.params.bands[i];
@@ -291,8 +294,7 @@ impl EqUi {
                         egui::RichText::new("⚠ Post-saturation warning")
                             .color(Color32::from_rgb(255, 184, 92))
                             .strong(),
-                    )
-                    .on_hover_text(msg);
+                    );
                     ui.small(msg);
                 }
             });
@@ -814,7 +816,7 @@ impl EqUi {
             "Threshold",
             " dB",
             Precision::General,
-            "Sidechain level (dB) where dynamics start.",
+            "",
             setter,
             &b.dyn_threshold,
         );
@@ -823,16 +825,16 @@ impl EqUi {
             "Ratio",
             ":1",
             Precision::General,
-            "Gain-change ratio.",
+            "",
             setter,
             &b.dyn_ratio,
         );
         slider_row(
             ui,
-            "Knee",
+            "Soft knee",
             " dB",
             Precision::General,
-            "Soft-knee width in dB.",
+            "",
             setter,
             &b.dyn_knee,
         );
@@ -841,7 +843,7 @@ impl EqUi {
             "Max range",
             " dB",
             Precision::General,
-            "Maximum gain reduction in dB.",
+            "Maximum gain change in dB.",
             setter,
             &b.dyn_range,
         );
@@ -894,7 +896,7 @@ impl EqUi {
                 (
                     ScSourcePreset::Full,
                     "Full",
-                    "Detect from the fullband input",
+                    "Detect from the original fullband input",
                 ),
                 (
                     ScSourcePreset::Ext,
@@ -935,7 +937,7 @@ impl EqUi {
         } else {
             source
         };
-        let amount_tip = "How strongly the relative sources influence detection.";
+        let amount_tip = "How strongly the relative sources influence detection";
 
         match source {
             ScSourcePreset::Band | ScSourcePreset::Full | ScSourcePreset::Ext => {
@@ -1004,7 +1006,7 @@ impl EqUi {
                 "Offset",
                 " dB",
                 Precision::General,
-                "Centre of the relative difference in dB; equal additive and relative levels sit here.",
+                "Centre of the relative difference in dB; where the detector level ends up if both are the same level",
                 setter,
                 &b.dyn_offset,
             );

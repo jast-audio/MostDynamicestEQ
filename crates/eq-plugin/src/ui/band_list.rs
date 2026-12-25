@@ -23,13 +23,13 @@ impl EqUi {
             .filter(|&i| self.params.bands[i].enabled.value() || self.disabled_band_visible(i))
             .collect();
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Active bands").strong());
+            ui.label(egui::RichText::new("Bands").strong());
             ui.label(
                 egui::RichText::new(format!("{}/{}", active_count, NUM_BANDS)).color(COL_TEXT),
             );
         });
         if listed.is_empty() {
-            ui.small("No active bands. Double-click the graph to add one.");
+            ui.small("Empty. Double-click the graph to add a band.");
             return;
         }
         // The side panel has its own outer scroll area, so the list simply flows inside it.

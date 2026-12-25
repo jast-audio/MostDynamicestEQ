@@ -385,16 +385,6 @@ impl DynamicsModeParam {
         self.to_core().label()
     }
 
-    /// Compact button label for the editor; `label()` is the tooltip / full name.
-    pub fn short_label(self) -> &'static str {
-        match self {
-            DynamicsModeParam::DownwardCompression => "DnC",
-            DynamicsModeParam::UpwardCompression => "UpC",
-            DynamicsModeParam::DownwardExpansion => "DnE",
-            DynamicsModeParam::UpwardExpansion => "UpE",
-        }
-    }
-
     /// True for the expansion modes (Expand), false for compression (Compress).
     pub fn is_expansion(self) -> bool {
         matches!(

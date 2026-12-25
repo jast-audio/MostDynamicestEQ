@@ -21,8 +21,7 @@ designed a bit differently than most other plugins, because the design has a lot
 implications.
 
 First off, it processes mostly serially, that is, band 2 acts on the output of band 1 and so forth.
-The only exception is that we process all static linear-phase filters in one go at the end, for
-performance reasons.
+There are some exceptions for linear phase filters, see the dedicated section below.
 
 Now for the interesting part: unlike most EQs, we don't just apply the gain changes and call it a
 day. Instead, each filter produces a *difference output*: exactly what's needed to modify its input
@@ -100,3 +99,26 @@ A few examples for different band types:
 It's worth keeping in mind that because we're working on differences, sometimes the harmonics are
 phase inverted which will sometimes give you an odd hollow sound. This is due to the overall design
 and it can't be avoided. I see it as a quirk that you can embrace… or not.
+
+## Caveats on linear phase filters
+
+We have these, but since they are much more expensive to compute, there are some special
+optimizations:
+
+* Linear phase filters are always applied after any minimum phase filters, no matter where in the
+  list they are.
+* If all linear phase filters are static (no dynamics and no saturation), they are all computed in
+  one go.
+* If some linear phase filters have active dynamics processing, these are done individually after
+  the combined static ones.
+* If at least one linear phase filter uses saturation, all linear phase filters are computed
+  separately, in order.
+
+The biggest reason we try to avoid computing all linear phase filters in sequence is that each layer
+of linear phase filtering adds extra latency. If you were to use 10 linear phase filters and force
+them to run in serial, you get ten times the latency of a single filter.
+
+Consequently, the best way to avoid a lot of overhead is to use linear phase filters as sparingly as
+possible, and ideally only for static adjustments. If you do need dynamics processing on linear
+phase filters, do it on as few of them as possible. If you do need saturation on a linear phase
+filter, keep the overall number of linear phase filters as low as possible.

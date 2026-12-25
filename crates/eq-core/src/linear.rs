@@ -588,10 +588,3 @@ impl StereoConvolver {
 pub fn gain_delta_mix(x_delayed: f64, bx: f64, unit_gain: f64) -> f64 {
     x_delayed + (unit_gain - 1.0) * bx
 }
-
-/// Depth-type linear-phase band output (LP/HP, later notch):
-/// `y = x_del + d·((H∗x) − x_del)`.
-#[inline]
-pub fn depth_delta_mix(x_delayed: f64, hx: f64, depth: f64) -> f64 {
-    x_delayed + depth * (hx - x_delayed)
-}

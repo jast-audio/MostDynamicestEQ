@@ -391,17 +391,11 @@ fn gain_control_unit_maps_static_and_flat() {
 }
 
 #[test]
-fn delta_mixers_reduce_to_known_cases() {
+fn gain_delta_mix_reduces_to_dry_at_unit_gain() {
     let (x_del, hx) = (0.4, 1.2);
     // Gain band: unit 1 -> dry; at unit u the delta is scaled by (u - 1).
     assert_eq!(gain_delta_mix(x_del, hx, 1.0), x_del);
     assert!((gain_delta_mix(0.0, 1.0, 2.0) - 1.0).abs() < 1e-12);
-    // Depth band: depth 0 -> dry, depth 1 -> full H.
-    assert_eq!(depth_delta_mix(x_del, hx, 0.0), x_del);
-    assert_eq!(depth_delta_mix(x_del, hx, 1.0), hx);
-    // Depth in [0, 1) stays a convex combination of dry and H.
-    let y = depth_delta_mix(x_del, hx, 0.5);
-    assert!((y - 0.5 * (x_del + hx)).abs() < 1e-12);
 }
 
 #[test]

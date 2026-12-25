@@ -120,7 +120,7 @@ impl BandProcessor {
 
 /// Output of a band's dry + effect branch: the latency-aligned dry signal plus the effect signal
 /// after optional post-saturation. `effect` is the band's filtered-minus-input difference
-/// (already scaled by dynamics gain/depth where applicable). Used by the minimum-phase band
+/// (already scaled by dynamics gain where applicable). Used by the minimum-phase band
 /// slots and the linear-phase stages so the branch arithmetic is defined once.
 #[inline]
 pub fn dry_effect_sum(

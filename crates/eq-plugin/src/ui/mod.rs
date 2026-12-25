@@ -315,7 +315,7 @@ impl NiceEguiApp for EqUi {
             .show(ui, |ui| self.draw_graph(ui, &gui_context));
         let any_dynamics = (0..NUM_BANDS).any(|i| {
             let b = &self.params.bands[i];
-            b.enabled.value() && b.dyn_on.value()
+            b.enabled.value() && b.dyn_on.value() && b.to_core().kind.supports_dynamics()
         });
         // Publish button clicks made this frame and clear modes whose target became invalid.
         self.sync_listening_state();

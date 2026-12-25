@@ -266,13 +266,16 @@ impl EqUi {
             .id_salt(("filter", i))
             .default_open(true)
             .show_unindented(ui, |ui| self.draw_filter_tab(ui, setter, i));
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(6.0);
-        egui::CollapsingHeader::new(egui::RichText::new("Dynamics").strong())
-            .id_salt(("dynamics", i))
-            .default_open(true)
-            .show_unindented(ui, |ui| self.draw_dynamics_tab(ui, setter, i));
+        // LP/HP are static bands: no dynamics section at all.
+        if self.params.bands[i].to_core().kind.supports_dynamics() {
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+            egui::CollapsingHeader::new(egui::RichText::new("Dynamics").strong())
+                .id_salt(("dynamics", i))
+                .default_open(true)
+                .show_unindented(ui, |ui| self.draw_dynamics_tab(ui, setter, i));
+        }
         ui.add_space(6.0);
         ui.separator();
         ui.add_space(6.0);
@@ -734,7 +737,7 @@ impl EqUi {
         }
     }
 
-    /// Dynamics tab: one gain-reduction (or depth-reduction) mode instance per band.
+    /// Dynamics tab: one gain-reduction mode instance per band (gain-like bands only).
     fn draw_dynamics_tab(&mut self, ui: &mut egui::Ui, setter: &ParamSetter, i: usize) {
         let band_labels: Vec<String> = (0..NUM_BANDS)
             .map(|k| {
@@ -766,16 +769,6 @@ impl EqUi {
         available_bands: &[(usize, String)],
     ) {
         let b = &self.params.bands[i];
-        let kind = b.kind.value().to_core();
-        let is_depth = matches!(kind, BandKind::LowPass | BandKind::HighPass);
-
-        // LP/HP dynamics are only supported in linear phase: hide the controls entirely in
-        // minimum phase and just explain why.
-        if is_depth && b.phase() != PhaseModeParam::Linear {
-            ui.small("LP/HP dynamics require Linear phase. Select Linear phase in the Filter section's phase controls.");
-            return;
-        }
-
         let mut on = b.dyn_on.value();
         if ui.checkbox(&mut on, "Enable dynamics").changed() {
             set_bool(setter, &b.dyn_on, on);
@@ -784,17 +777,9 @@ impl EqUi {
         if !on {
             return;
         }
-        if is_depth {
-            ui.small("Depth dynamics (linear phase): R ≥ 0 modulates depth d = 1 − 10^(−R/20); the band starts flat and deepens. Cut-only.");
-        }
         ui.add_space(4.0);
 
-        // Mode: Compress / Expand plus an Upwards toggle. Depth bands are cut-only, so Upwards is
-        // unavailable for LP/HP and an inherited upward mode is coerced to downward.
-        let mode = b.dyn_mode.value();
-        if is_depth && !mode.to_core().is_cut_only() {
-            set_enum(setter, &b.dyn_mode, DynamicsModeParam::DownwardCompression);
-        }
+        // Mode: Compress / Expand plus an Upwards toggle.
         let mode = b.dyn_mode.value();
         let expand = mode.is_expansion();
         let upward = mode.is_upward();
@@ -815,10 +800,9 @@ impl EqUi {
             {
                 set_enum(setter, &b.dyn_mode, DynamicsModeParam::from_parts(true, upward));
             }
-            if !is_depth
-                && toggle_button(ui, upward, "Upwards")
-                    .on_hover_text("Upwards: boost quiet signals (upward compression) or loud signals (upward expansion)")
-                    .clicked()
+            if toggle_button(ui, upward, "Upwards")
+                .on_hover_text("Upwards: boost quiet signals (upward compression) or loud signals (upward expansion)")
+                .clicked()
             {
                 set_enum(setter, &b.dyn_mode, DynamicsModeParam::from_parts(expand, !upward));
             }
@@ -857,7 +841,7 @@ impl EqUi {
             "Max range",
             " dB",
             Precision::General,
-            "Maximum gain reduction (or depth) in dB.",
+            "Maximum gain reduction in dB.",
             setter,
             &b.dyn_range,
         );

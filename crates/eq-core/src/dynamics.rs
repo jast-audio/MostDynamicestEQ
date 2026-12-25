@@ -6,10 +6,12 @@
 //! mapped to the band's control value:
 //!
 //! * gain-like bands (bell, shelves, tilt): `value_eff = value_static − R`
-//! * cut-only bands (LP/HP now, notch later): `depth = 1 − 10^(−R/20)` with `R` clamped to ≥ 0.
+//!
+//! Only gain-like bands have dynamics (LP/HP are static; the former LP/HP depth dynamics were
+//! removed).
 //!
 //! Sign convention: `R > 0` reduces level (cut), `R < 0` boosts. Upward modes produce negative
-//! reductions and are therefore only allowed on gain-like bands.
+//! reductions.
 //!
 //! Sidechain detection is dB-level only. Contributors are split into an additive and a relative
 //! section, each normalized independently to sum 1:
@@ -67,15 +69,6 @@ impl DynamicsMode {
             DynamicsMode::DownwardExpansion => "Downward expansion",
             DynamicsMode::UpwardExpansion => "Upward expansion",
         }
-    }
-
-    /// True for modes that only ever reduce level (R ≥ 0). Only these can drive cut-only bands
-    /// (LP/HP, later notch), whose depth is clamped to [0, 1).
-    pub fn is_cut_only(self) -> bool {
-        matches!(
-            self,
-            DynamicsMode::DownwardCompression | DynamicsMode::DownwardExpansion
-        )
     }
 
     /// True for modes that boost (produce negative reductions).
@@ -887,14 +880,6 @@ pub fn clamp_reduction(r_db: f64, max_range_db: f64) -> f64 {
 #[inline]
 pub fn effective_value_db(static_db: f64, r_db: f64, limit_db: f64) -> f64 {
     (static_db - r_db).clamp(-limit_db.abs(), limit_db.abs())
-}
-
-/// Depth factor for cut-only bands (LP/HP, later notch): `d = 1 − 10^(−R/20)` with `R` clamped
-/// to `[0, max_range]`. Never negative, so the response never rises above flat.
-#[inline]
-pub fn depth_from_reduction(r_db: f64, max_range_db: f64) -> f64 {
-    let r = r_db.clamp(0.0, max_range_db.abs());
-    1.0 - 10f64.powf(-r / 20.0)
 }
 
 /// Effective tilt gain (dB, the maximum tilt amount) after dynamics: `value = static − R`,

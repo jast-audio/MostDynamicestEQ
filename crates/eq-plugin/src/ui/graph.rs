@@ -4,8 +4,8 @@
 use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 use eq_core::params::{F_MAX, F_MIN, GAIN_MAX_DB, Q_MAX, Q_MIN, TILT_MAX_GAIN_DB};
 use eq_core::{
-    audition_design, depth_from_reduction, design_band, effective_tilt_db_oct, effective_value_db,
-    BandDesign, BandKind, BandParams as CoreBandParams, NEUTRAL_Q,
+    audition_design, design_band, effective_tilt_db_oct, effective_value_db, BandDesign, BandKind,
+    BandParams as CoreBandParams, NEUTRAL_Q,
 };
 use nice_plug::context::gui::GuiContext;
 
@@ -176,8 +176,6 @@ struct CurveKey {
     points: usize,
     /// Live reduction bits when the live dynamics curve is drawn (`None` for static curves).
     live_r_bits: Option<u64>,
-    /// Dynamics max-range bits (used by depth curves when live dynamics are drawn).
-    max_range_bits: u64,
     /// Linear-phase bands have the same magnitude target but zero residual phase, so a phase-mode
     /// switch must invalidate the cached curves.
     linear_phase: bool,
@@ -247,69 +245,40 @@ fn response_curves(
 
 /// Curve samples (dB magnitude and wrapped phase in degrees at each frequency in `freqs`) and
 /// the live dynamics label for one band. `dyn_active` selects the live-dynamics rendering
-/// (signed reduction `r_db` dB, depth range `max_range_db`) instead of the static response.
+/// (signed reduction `r_db` dB) instead of the static response; LP/HP are always static.
 /// `linear_phase` forces zero residual phase while keeping the same magnitude target.
-#[allow(clippy::too_many_arguments)]
 fn band_curve(
     core: &CoreBandParams,
     fs: f64,
     freqs: &[f64],
     dyn_active: bool,
     r_db: f64,
-    max_range_db: f64,
     linear_phase: bool,
 ) -> (Vec<f32>, Vec<f32>, Option<String>) {
-    if !dyn_active {
+    if !dyn_active || !core.kind.supports_dynamics() {
         let design = design_band(core, fs);
         let (curve, phase) = response_curves(&design, fs, freqs, linear_phase);
         return (curve, phase, None);
     }
-    match core.kind {
-        BandKind::LowPass | BandKind::HighPass => {
-            let depth = depth_from_reduction(r_db, max_range_db);
-            let design = design_band(core, fs);
-            let curve = freqs
-                .iter()
-                .map(|&f| {
-                    let h = design.response(f, fs).norm();
-                    // Linear-phase depth mix: 1 − d + d·H (never above flat for d∈[0,1)).
-                    let eff = (1.0 - depth) + depth * h;
-                    (20.0 * eff.max(1e-12).log10()) as f32
-                })
-                .collect();
-            // The depth mix is real-valued and zero-phase, so the residual phase stays flat.
-            let phase = vec![0.0; freqs.len()];
-            // Show the dB attenuation at the filter floor (H → 0 gives 1 − d).
-            let floor_db = 20.0 * (1.0 - depth).max(1e-12).log10();
-            let label = if floor_db.abs() >= 0.05 {
-                Some(format!("Δ {floor_db:+.1} dB"))
-            } else {
-                None
-            };
-            (curve, phase, label)
-        }
-        _ => {
-            let eff_value = if core.kind == BandKind::Tilt {
-                effective_tilt_db_oct(core.gain_db, r_db)
-            } else {
-                effective_value_db(core.gain_db, r_db, GAIN_MAX_DB)
-            };
-            let live_core = CoreBandParams {
-                gain_db: eff_value,
-                ..*core
-            }
-            .clamped();
-            let design = design_band(&live_core, fs);
-            let (curve, phase) = response_curves(&design, fs, freqs, linear_phase);
-            let delta = eff_value - core.gain_db;
-            let label = if delta.abs() >= 0.05 {
-                Some(format!("Δ {:+.1} dB", delta))
-            } else {
-                None
-            };
-            (curve, phase, label)
-        }
+    let eff_value = if core.kind == BandKind::Tilt {
+        effective_tilt_db_oct(core.gain_db, r_db)
+    } else {
+        effective_value_db(core.gain_db, r_db, GAIN_MAX_DB)
+    };
+    let live_core = CoreBandParams {
+        gain_db: eff_value,
+        ..*core
     }
+    .clamped();
+    let design = design_band(&live_core, fs);
+    let (curve, phase) = response_curves(&design, fs, freqs, linear_phase);
+    let delta = eff_value - core.gain_db;
+    let label = if delta.abs() >= 0.05 {
+        Some(format!("Δ {:+.1} dB", delta))
+    } else {
+        None
+    };
+    (curve, phase, label)
 }
 
 struct BandView {
@@ -428,27 +397,16 @@ impl EqUi {
             let core = b.to_core();
             let solo_silenced = enabled && solo_target.is_some_and(|s| s != i);
             let inactive = !enabled || solo_silenced;
-            let dyn_active = !self.audition_on
-                && !inactive
-                && b.dyn_on.value()
-                && match core.kind {
-                    BandKind::LowPass | BandKind::HighPass => b.phase() == PhaseModeParam::Linear,
-                    _ => true,
-                };
+            let dyn_active =
+                !self.audition_on && !inactive && b.dyn_on.value() && core.kind.supports_dynamics();
             // Curves are cached per band and recomputed only when the band parameters, phase mode,
             // sample rate, graph resolution or live reduction change (not on every repaint).
-            let max_range_db = b.dyn_range.value() as f64;
             let linear_phase = b.phase() == PhaseModeParam::Linear;
             let key = CurveKey {
                 core,
                 fs_bits: fs.to_bits(),
                 points: freqs.len(),
                 live_r_bits: dyn_active.then(|| self.live_reduction(i).to_bits()),
-                max_range_bits: if dyn_active {
-                    max_range_db.to_bits()
-                } else {
-                    0
-                },
                 linear_phase,
             };
             let (curve, phase, dyn_label) = match self.curves.get(i, key) {
@@ -464,7 +422,6 @@ impl EqUi {
                         &freqs,
                         dyn_active,
                         self.live_reduction(i),
-                        max_range_db,
                         linear_phase,
                     );
                     self.curves
@@ -1044,8 +1001,8 @@ mod tests {
         };
         let da = design_band(&a, fs);
         let db = design_band(&b, fs);
-        let (_, pa, _) = band_curve(&a, fs, &freqs, false, 0.0, 0.0, false);
-        let (_, pb, _) = band_curve(&b, fs, &freqs, false, 0.0, 0.0, false);
+        let (_, pa, _) = band_curve(&a, fs, &freqs, false, 0.0, false);
+        let (_, pb, _) = band_curve(&b, fs, &freqs, false, 0.0, false);
         for (k, &f) in freqs.iter().enumerate() {
             let expected = (da.response(f, fs) * db.response(f, fs)).arg().to_degrees() as f32;
             let got = wrap_phase_deg(pa[k] + pb[k]);
@@ -1056,8 +1013,8 @@ mod tests {
             );
         }
         // A linear-phase band has the same magnitude target but zero residual phase.
-        let (mag_min, phase_min, _) = band_curve(&a, fs, &freqs, false, 0.0, 0.0, false);
-        let (mag_lin, phase_lin, _) = band_curve(&a, fs, &freqs, false, 0.0, 0.0, true);
+        let (mag_min, phase_min, _) = band_curve(&a, fs, &freqs, false, 0.0, false);
+        let (mag_lin, phase_lin, _) = band_curve(&a, fs, &freqs, false, 0.0, true);
         assert!(phase_min.iter().any(|&p| p.abs() > 1.0));
         assert!(phase_lin.iter().all(|&p| p == 0.0));
         for k in 0..freqs.len() {
@@ -1076,16 +1033,16 @@ mod tests {
             q: 2.0,
             slope_db_oct: 6.0,
         };
-        let (_, static_phase, _) = band_curve(&bell, fs, &freqs, false, 0.0, 0.0, false);
+        let (_, static_phase, _) = band_curve(&bell, fs, &freqs, false, 0.0, false);
         // Frozen live reduction of 8 dB lowers the effective gain from 18 to 10 dB.
-        let (_, live_phase, label) = band_curve(&bell, fs, &freqs, true, 8.0, 36.0, false);
+        let (_, live_phase, label) = band_curve(&bell, fs, &freqs, true, 8.0, false);
         assert!(live_phase
             .iter()
             .zip(static_phase.iter())
             .any(|(live, stat)| (live - stat).abs() > 0.1));
         assert!(label.is_some());
         // Linear-phase dynamics still render zero residual phase.
-        let (_, live_lin_phase, _) = band_curve(&bell, fs, &freqs, true, 8.0, 36.0, true);
+        let (_, live_lin_phase, _) = band_curve(&bell, fs, &freqs, true, 8.0, true);
         assert!(live_lin_phase.iter().all(|&p| p == 0.0));
     }
 

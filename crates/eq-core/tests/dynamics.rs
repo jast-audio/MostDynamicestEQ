@@ -51,14 +51,14 @@ fn hard_knee_static_curves_for_all_modes() {
 }
 
 #[test]
-fn mode_directions_and_cut_only_flags() {
+fn mode_directions_and_upward_flags() {
     for mode in DynamicsMode::ALL {
         // Ratio 1 is always transparent.
         let c = gc(mode, -12.0, 1.0, 6.0);
         for level in [-80.0, -30.0, -12.0, 0.0, 20.0] {
             approx(c.compute(level), 0.0, 1e-12, "ratio 1");
         }
-        // Cut-only modes never boost; upward modes can boost somewhere.
+        // Downward modes never boost; upward modes boost somewhere and never cut.
         let c = gc(mode, -20.0, 4.0, 0.0);
         let mut min = f64::INFINITY;
         let mut max = f64::NEG_INFINITY;
@@ -68,14 +68,13 @@ fn mode_directions_and_cut_only_flags() {
             min = min.min(r);
             max = max.max(r);
         }
-        if mode.is_cut_only() {
-            assert!(min >= -1e-12, "{mode:?} should never boost: min {min}");
-            assert!(max > 1.0, "{mode:?} should reduce somewhere");
-        } else {
+        if mode.is_upward() {
             assert!(min < -1.0, "{mode:?} should boost somewhere: min {min}");
             assert!(max <= 1e-12, "{mode:?} should never cut: max {max}");
+        } else {
+            assert!(min >= -1e-12, "{mode:?} should never boost: min {min}");
+            assert!(max > 1.0, "{mode:?} should reduce somewhere");
         }
-        assert_eq!(mode.is_upward(), !mode.is_cut_only());
     }
     assert!(!DynamicsMode::DownwardCompression.label().is_empty());
 }
@@ -491,8 +490,6 @@ fn own_band_compression_cuts_and_recovers() {
     // Quiet signal (−40 dB) is below the threshold → back to 0 dB.
     let r = run_constant(&mut unit, &[0.01], (FS * 0.5) as usize);
     approx(r, 0.0, 0.05, "below threshold");
-    // Preview of "no reduction → flat/depth 0".
-    assert_eq!(depth_from_reduction(0.0, 24.0), 0.0);
 }
 
 #[test]
@@ -569,10 +566,6 @@ fn upward_modes_boost_and_map_to_gain_like_bands_only() {
         1e-9,
         "tilt clamped",
     );
-
-    // Cut-only bands ignore boosts: depth stays 0 for negative R.
-    assert_eq!(depth_from_reduction(-15.0, 24.0), 0.0);
-    assert!(depth_from_reduction(15.0, 24.0) > 0.0);
 }
 
 #[test]

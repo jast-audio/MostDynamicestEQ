@@ -167,6 +167,12 @@ impl BandKind {
         matches!(self, BandKind::Tilt)
     }
 
+    /// Whether dynamics can modulate this band's gain. Only gain-like bands (bell, shelves,
+    /// tilt) qualify; LP/HP are static (the former LP/HP depth dynamics were removed).
+    pub fn supports_dynamics(self) -> bool {
+        !matches!(self, BandKind::LowPass | BandKind::HighPass)
+    }
+
     /// Q is meaningful for every band type (tilt's width/transition resonance; ignored on
     /// single-section order-1 filters, where the UI hides it).
     pub fn uses_q(self) -> bool {

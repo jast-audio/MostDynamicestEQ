@@ -262,12 +262,7 @@ impl BandSlot {
         core: &CoreBandParams,
         sample_rate: f64,
     ) -> bool {
-        let eligible = active
-            && dyn_on
-            && matches!(
-                core.kind,
-                BandKind::Bell | BandKind::LowShelf | BandKind::HighShelf | BandKind::Tilt
-            );
+        let eligible = active && dyn_on && core.kind.supports_dynamics();
         if !eligible {
             if self.detector_core.is_some()
                 || self.gain_filter.is_some()
@@ -439,7 +434,10 @@ impl EqPlugin {
             if !b.enabled.value() {
                 return off;
             }
-            let dyn_on = b.dyn_on.value();
+            let core = b.to_core();
+            // LP/HP bands are static: ignore a stale/automated dyn_on flag so no dynamics
+            // units or stages are built for them.
+            let dyn_on = b.dyn_on.value() && core.kind.supports_dynamics();
             // Only read the persisted dynamics/sidechain matrix when dynamics are enabled; a
             // disabled band needs none of the heavy per-contributor atomic loads.
             let snap = if dyn_on {
@@ -451,7 +449,7 @@ impl EqPlugin {
                 enabled: true,
                 phase: b.phase().to_core(),
                 kernel: b.kernel().to_core(),
-                core: b.to_core(),
+                core,
                 dyn_on,
                 snap,
                 sat: SatBandSnap {

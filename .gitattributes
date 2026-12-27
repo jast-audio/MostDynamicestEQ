@@ -2,5 +2,7 @@ LICENSE* text
 .* text
 *.lock text
 *.md text
+*.nsi text
 *.rs text
 *.toml text
+*.yaml text

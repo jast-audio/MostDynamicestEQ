@@ -944,37 +944,35 @@ impl DynamicsUnit {
     }
 
     fn normalize_weights(&mut self) {
-        let mut add_sum = 0.0;
-        let mut rel_sum = 0.0;
-        for c in &mut self.contributors {
-            let w = if c.raw_weight.is_finite() && c.raw_weight > 0.0 {
+        let raw = |c: &ContributorState| {
+            if c.raw_weight.is_finite() && c.raw_weight > 0.0 {
                 c.raw_weight
             } else {
                 0.0
-            };
-            match c.role {
-                SidechainRole::Additive => add_sum += w,
-                SidechainRole::Relative => rel_sum += w,
             }
-        }
+        };
+        let add_sum: f64 = self
+            .contributors
+            .iter()
+            .filter(|c| c.role == SidechainRole::Additive)
+            .map(raw)
+            .sum();
+        let rel_sum: f64 = self
+            .contributors
+            .iter()
+            .filter(|c| c.role == SidechainRole::Relative)
+            .map(raw)
+            .sum();
         self.has_add = add_sum > 0.0;
         self.has_rel = rel_sum > 0.0;
         for c in &mut self.contributors {
-            let w = if c.raw_weight.is_finite() && c.raw_weight > 0.0 {
-                c.raw_weight
-            } else {
-                0.0
+            let w = raw(c);
+            let (add_weight, rel_weight) = match c.role {
+                SidechainRole::Additive => (if add_sum > 0.0 { w / add_sum } else { 0.0 }, 0.0),
+                SidechainRole::Relative => (0.0, if rel_sum > 0.0 { w / rel_sum } else { 0.0 }),
             };
-            match c.role {
-                SidechainRole::Additive => {
-                    c.add_weight = if add_sum > 0.0 { w / add_sum } else { 0.0 };
-                    c.rel_weight = 0.0;
-                }
-                SidechainRole::Relative => {
-                    c.add_weight = 0.0;
-                    c.rel_weight = if rel_sum > 0.0 { w / rel_sum } else { 0.0 };
-                }
-            }
+            c.add_weight = add_weight;
+            c.rel_weight = rel_weight;
         }
     }
 
@@ -1022,8 +1020,7 @@ impl DynamicsUnit {
         };
         let sc_db = sc_db.clamp(LEVEL_FLOOR_DB, SC_MAX_DB);
         let target = self.gain_computer().compute(sc_db);
-        let range = self.params.max_range_db.abs();
-        let target = target.clamp(-range, range);
+        let target = clamp_reduction(target, self.params.max_range_db);
         self.ballistics.process(target)
     }
 }

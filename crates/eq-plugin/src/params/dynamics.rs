@@ -389,12 +389,16 @@ impl DynSnap {
     /// Contributor topology only (active entries per section). Weights, Amount, Offset,
     /// detector and weighting changes update the unit in place.
     pub fn structure(&self) -> DynStructure {
-        let mut topology = [0u8; 2 * NUM_SC_SOURCES];
+        let mut topology = 0u64;
         for (i, e) in self.add.iter().enumerate() {
-            topology[i] = e.is_active() as u8;
+            if e.is_active() {
+                topology |= 1 << i;
+            }
         }
         for (i, e) in self.rel.iter().enumerate() {
-            topology[NUM_SC_SOURCES + i] = e.is_active() as u8;
+            if e.is_active() {
+                topology |= 1 << (NUM_SC_SOURCES + i);
+            }
         }
         DynStructure { topology }
     }
@@ -425,7 +429,11 @@ impl BandDynSnap {
     }
 }
 
+/// Active-contributor topology of both sidechain sections as a bitmask (additive bits first,
+/// then relative bits).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DynStructure {
-    pub topology: [u8; 2 * NUM_SC_SOURCES],
+    pub topology: u64,
 }
+
+const _: () = assert!(2 * NUM_SC_SOURCES <= 64);

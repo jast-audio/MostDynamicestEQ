@@ -219,6 +219,20 @@ impl SidechainState {
             ScSection::Relative => &mut self.rel,
         }
     }
+
+    fn contributor(&self, section: ScSection, source: usize) -> Option<&StoredContributor> {
+        self.section(section).iter().find(|c| c.source == source)
+    }
+
+    fn contributor_mut(
+        &mut self,
+        section: ScSection,
+        source: usize,
+    ) -> Option<&mut StoredContributor> {
+        self.section_mut(section)
+            .iter_mut()
+            .find(|c| c.source == source)
+    }
 }
 
 /// Persisted non-parameter sidechain matrix for one band. The state is immutable and swapped as
@@ -244,14 +258,9 @@ impl PersistedSidechain {
     }
 
     pub(super) fn entry(&self, section: ScSection, source: usize) -> ScEntry {
-        if source >= NUM_SC_SOURCES {
-            return ScEntry::empty();
-        }
         let state = self.state.load_full();
         state
-            .section(section)
-            .iter()
-            .find(|c| c.source == source)
+            .contributor(section, source)
             .map(|c| c.entry)
             .unwrap_or_else(ScEntry::empty)
     }
@@ -261,19 +270,18 @@ impl PersistedSidechain {
             return;
         }
         self.update(|state| {
-            let contributors = state.section_mut(section);
-            if e.present {
-                if let Some(c) = contributors.iter_mut().find(|c| c.source == source) {
-                    c.entry = e;
-                } else {
-                    contributors.push(StoredContributor {
-                        source,
-                        entry: e,
-                        eq: None,
-                    });
-                }
+            if !e.present {
+                state.section_mut(section).retain(|c| c.source != source);
+                return;
+            }
+            if let Some(c) = state.contributor_mut(section, source) {
+                c.entry = e;
             } else {
-                contributors.retain(|c| c.source != source);
+                state.section_mut(section).push(StoredContributor {
+                    source,
+                    entry: e,
+                    eq: None,
+                });
             }
         });
     }
@@ -295,9 +303,7 @@ impl PersistedSidechain {
         }
         let state = self.state.load_full();
         state
-            .section(section)
-            .iter()
-            .find(|c| c.source == source)
+            .contributor(section, source)
             .and_then(|c| c.eq.as_ref())
             .map(ScEqChainState::to_core)
             .unwrap_or_default()
@@ -308,11 +314,7 @@ impl PersistedSidechain {
             return;
         }
         self.update(|state| {
-            if let Some(c) = state
-                .section_mut(section)
-                .iter_mut()
-                .find(|c| c.source == source)
-            {
+            if let Some(c) = state.contributor_mut(section, source) {
                 c.eq = (!chain.is_empty()).then(|| ScEqChainState::from(chain));
             }
         });

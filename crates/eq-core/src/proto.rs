@@ -60,58 +60,59 @@ pub fn bell_edge_factor(q: f64) -> f64 {
 // Band design
 // ---------------------------------------------------------------------------------------------
 
-fn design_single(
-    kind: FilterKind,
+/// Design one band of `kind` into `out` and return the number of stages written. Parameters are
+/// expected to be clamped and `freq` limited below Nyquist by the caller.
+fn design_into(
+    kind: BandKind,
     order: usize,
-    sample_rate: f64,
+    fs: f64,
     freq: f64,
     q: f64,
     gain_db: f64,
-    correction: Correction,
-) -> Vec<Stage> {
-    let mut stages = [Stage::IDENTITY; MAX_STAGES];
-    let n = ivantsov::stages_into(
-        kind,
-        order,
-        sample_rate,
-        freq,
-        q,
-        gain_db,
-        correction,
-        &mut stages,
-    );
-    stages[..n].to_vec()
-}
-
-fn design_tilt(order: usize, sample_rate: f64, freq: f64, q: f64, gain_db: f64) -> Vec<Stage> {
-    // Tilt(g) = LowShelf(-g) × HighShelf(+g) at the same pivot/order/Q. Each shelf crosses the
-    // pivot at half its gain, so the product passes through exactly 0 dB at the pivot.
-    let mut lo = [Stage::IDENTITY; MAX_STAGES];
-    let mut hi = [Stage::IDENTITY; MAX_STAGES];
-    let n_lo = ivantsov::stages_into(
-        FilterKind::LowShelf,
-        order,
-        sample_rate,
-        freq,
-        q,
-        -gain_db,
-        Correction::Omega,
-        &mut lo,
-    );
-    let n_hi = ivantsov::stages_into(
-        FilterKind::HighShelf,
-        order,
-        sample_rate,
-        freq,
-        q,
-        gain_db,
-        Correction::Omega,
-        &mut hi,
-    );
-    let mut stages = Vec::with_capacity(n_lo + n_hi);
-    stages.extend_from_slice(&lo[..n_lo]);
-    stages.extend_from_slice(&hi[..n_hi]);
-    stages
+    out: &mut [Stage],
+) -> usize {
+    if kind == BandKind::Tilt {
+        // Tilt(g) = LowShelf(-g) × HighShelf(+g) at the same pivot/order/Q. Each shelf crosses the
+        // pivot at half its gain, so the product passes through exactly 0 dB at the pivot.
+        let mut lo = [Stage::IDENTITY; MAX_STAGES];
+        let mut hi = [Stage::IDENTITY; MAX_STAGES];
+        let n_lo = ivantsov::stages_into(
+            FilterKind::LowShelf,
+            order,
+            fs,
+            freq,
+            q,
+            -gain_db,
+            Correction::Omega,
+            &mut lo,
+        );
+        let n_hi = ivantsov::stages_into(
+            FilterKind::HighShelf,
+            order,
+            fs,
+            freq,
+            q,
+            gain_db,
+            Correction::Omega,
+            &mut hi,
+        );
+        let total = n_lo + n_hi;
+        debug_assert!(total <= out.len(), "tilt design exceeds the stage budget");
+        out[..n_lo].copy_from_slice(&lo[..n_lo]);
+        out[n_lo..total].copy_from_slice(&hi[..n_hi]);
+        return total;
+    }
+    let (filter_kind, order, gain_db, correction) = match kind {
+        BandKind::LowPass => (FilterKind::LowPass, order, 0.0, Correction::Omega),
+        BandKind::HighPass => (FilterKind::HighPass, order, 0.0, Correction::Sigma),
+        BandKind::LowShelf => (FilterKind::LowShelf, order, gain_db, Correction::Omega),
+        BandKind::HighShelf => (FilterKind::HighShelf, order, gain_db, Correction::Omega),
+        // Our bell order N is N biquads = physical degree 2N; Ivantsov's BandShelf counts
+        // physical degree.
+        BandKind::Bell => (FilterKind::BandShelf, 2 * order, gain_db, Correction::Omega),
+        BandKind::Tilt => unreachable!("handled above"),
+    };
+    ivantsov::stages_into(filter_kind, order, fs, freq, q, gain_db, correction, out)
 }
 
 /// Design a complete band for the given sample rate. Parameters are clamped and the slope is
@@ -120,61 +121,10 @@ pub fn design_band(params: &BandParams, sample_rate: f64) -> BandDesign {
     let p = params.clamped();
     let fs = sample_rate.max(1.0);
     let freq = p.freq.min(0.49 * fs);
-    let order = p.order();
-    let stages = match p.kind {
-        BandKind::LowPass => design_single(
-            FilterKind::LowPass,
-            order,
-            fs,
-            freq,
-            p.q,
-            0.0,
-            Correction::Omega,
-        ),
-        BandKind::HighPass => design_single(
-            FilterKind::HighPass,
-            order,
-            fs,
-            freq,
-            p.q,
-            0.0,
-            Correction::Sigma,
-        ),
-        BandKind::LowShelf => design_single(
-            FilterKind::LowShelf,
-            order,
-            fs,
-            freq,
-            p.q,
-            p.gain_db,
-            Correction::Omega,
-        ),
-        BandKind::HighShelf => design_single(
-            FilterKind::HighShelf,
-            order,
-            fs,
-            freq,
-            p.q,
-            p.gain_db,
-            Correction::Omega,
-        ),
-        BandKind::Bell => {
-            // Our bell order N is N biquads = physical degree 2N; Ivantsov's BandShelf counts
-            // physical degree.
-            design_single(
-                FilterKind::BandShelf,
-                2 * order,
-                fs,
-                freq,
-                p.q,
-                p.gain_db,
-                Correction::Omega,
-            )
-        }
-        BandKind::Tilt => design_tilt(order, fs, freq, p.q, p.gain_db),
-    };
+    let mut stages = [Stage::IDENTITY; MAX_STAGES];
+    let n = design_into(p.kind, p.order(), fs, freq, p.q, p.gain_db, &mut stages);
     BandDesign {
-        branches: vec![Branch::new(1.0, stages)],
+        branches: vec![Branch::new(1.0, stages[..n].to_vec())],
     }
 }
 
@@ -203,11 +153,7 @@ pub fn audition_design(params: &BandParams, sample_rate: f64) -> Option<BandDesi
         BandKind::Bell | BandKind::LowShelf | BandKind::HighShelf => {
             let mut gain_db = p.gain_db;
             if gain_db.abs() < AUDITION_MIN_GAIN_DB {
-                gain_db = if gain_db < 0.0 {
-                    -AUDITION_MIN_GAIN_DB
-                } else {
-                    AUDITION_MIN_GAIN_DB
-                };
+                gain_db = AUDITION_MIN_GAIN_DB.copysign(gain_db);
             }
             let core = BandParams { gain_db, ..p }.clamped();
             let h = design_band(&core, sample_rate);
@@ -308,76 +254,19 @@ impl GainBandFilter {
             return;
         }
         self.last_value = Some(value);
-        let order = self.order;
-        let fs = self.sample_rate;
-        let freq = self.freq;
-        let q = self.q;
-        match self.kind {
-            BandKind::Bell => {
-                self.count = ivantsov::stages_into(
-                    FilterKind::BandShelf,
-                    2 * order,
-                    fs,
-                    freq,
-                    q,
-                    value,
-                    Correction::Omega,
-                    &mut self.stages,
-                );
-            }
-            BandKind::LowShelf | BandKind::HighShelf => {
-                let kind = if self.kind == BandKind::HighShelf {
-                    FilterKind::HighShelf
-                } else {
-                    FilterKind::LowShelf
-                };
-                self.count = ivantsov::stages_into(
-                    kind,
-                    order,
-                    fs,
-                    freq,
-                    q,
-                    value,
-                    Correction::Omega,
-                    &mut self.stages,
-                );
-            }
-            BandKind::Tilt => {
-                let mut lo = [Stage::IDENTITY; MAX_STAGES];
-                let mut hi = [Stage::IDENTITY; MAX_STAGES];
-                let n_lo = ivantsov::stages_into(
-                    FilterKind::LowShelf,
-                    order,
-                    fs,
-                    freq,
-                    q,
-                    -value,
-                    Correction::Omega,
-                    &mut lo,
-                );
-                let n_hi = ivantsov::stages_into(
-                    FilterKind::HighShelf,
-                    order,
-                    fs,
-                    freq,
-                    q,
-                    value,
-                    Correction::Omega,
-                    &mut hi,
-                );
-                let total = n_lo + n_hi;
-                self.stages[..n_lo].copy_from_slice(&lo[..n_lo]);
-                if total <= MAX_STAGES {
-                    self.stages[n_lo..total].copy_from_slice(&hi[..n_hi]);
-                    self.count = total;
-                } else {
-                    self.count = 0;
-                }
-            }
-            _ => {
-                self.count = 0;
-            }
-        }
+        self.count = if self.kind.supports_dynamics() {
+            design_into(
+                self.kind,
+                self.order,
+                self.sample_rate,
+                self.freq,
+                self.q,
+                value,
+                &mut self.stages,
+            )
+        } else {
+            0
+        };
     }
 
     /// Process one sample with the current control value (gain in dB, or maximum tilt gain in dB).

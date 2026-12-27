@@ -470,7 +470,7 @@ impl EqPlugin {
                     pre: b.pre_sat(),
                     post: b.post_sat(),
                 },
-                mix: b.mix.value() as f64,
+                mix: (b.mix.value() / 100.0) as f64,
             }
         })
     }

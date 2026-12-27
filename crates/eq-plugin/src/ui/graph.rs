@@ -47,10 +47,6 @@ impl Zone {
         }
     }
 
-    fn label(self) -> &'static str {
-        self.kind().label()
-    }
-
     /// Hover-ghost / freshly created band parameters for this zone at the cursor position.
     fn params(self, freq: f64, gain_db: f64) -> CoreBandParams {
         let kind = self.kind();
@@ -301,6 +297,61 @@ fn handle_position(core: &CoreBandParams, rect: Rect, range: f32) -> Pos2 {
         _ => db_to_y(core.gain_db as f32, rect, range),
     };
     Pos2::new(x, y)
+}
+
+/// Fill a response curve down to the 0 dB line with a translucent band colour.
+fn fill_curve_to_zero(
+    painter: &egui::Painter,
+    rect: Rect,
+    curve: &[f32],
+    range: f32,
+    color: Color32,
+) {
+    if curve.len() < 2 {
+        return;
+    }
+    let n = (curve.len() - 1) as f32;
+    let zero_y = db_to_y(0.0, rect, range);
+    let mut mesh = egui::Mesh::default();
+    for (k, &db) in curve.iter().enumerate() {
+        let x = rect.left() + rect.width() * k as f32 / n;
+        mesh.colored_vertex(Pos2::new(x, db_to_y(db, rect, range)), color);
+        mesh.colored_vertex(Pos2::new(x, zero_y), color);
+    }
+    for k in 0..(curve.len() - 1) {
+        let top0 = (2 * k) as u32;
+        let bottom0 = top0 + 1;
+        let top1 = top0 + 2;
+        let bottom1 = top0 + 3;
+        mesh.add_triangle(top0, bottom0, top1);
+        mesh.add_triangle(top1, bottom0, bottom1);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Draw the hover cursor readout as a small dark pill, clamped inside the graph.
+fn draw_cursor_readout(painter: &egui::Painter, rect: Rect, pointer: Pos2, text: &str) {
+    let color = Color32::from_rgb(230, 232, 236);
+    let galley = painter.layout_no_wrap(text.to_owned(), FontId::proportional(10.0), color);
+    let size = galley.size();
+    let mut pos = Pos2::new(pointer.x + 10.0, pointer.y - 10.0 - size.y);
+    if pos.x + size.x > rect.right() - 4.0 {
+        pos.x = pointer.x - 10.0 - size.x;
+    }
+    if pos.y < rect.top() + 4.0 {
+        pos.y = pointer.y + 10.0;
+    }
+    pos.x = pos
+        .x
+        .min(rect.right() - size.x - 4.0)
+        .max(rect.left() + 4.0);
+    pos.y = pos
+        .y
+        .min(rect.bottom() - size.y - 4.0)
+        .max(rect.top() + 4.0);
+    let bg = Rect::from_min_size(pos, size).expand(3.0);
+    painter.rect_filled(bg, 2.0, Color32::from_black_alpha(150));
+    painter.galley(pos, galley, color);
 }
 
 impl EqUi {
@@ -554,11 +605,8 @@ impl EqUi {
         }
 
         // Hover: handle or ghost zone.
-        let hover_pos = if response.dragged() {
-            None
-        } else {
-            response.hover_pos().filter(|p| rect.contains(*p))
-        };
+        let cursor_pos = response.hover_pos().filter(|p| rect.contains(*p));
+        let hover_pos = if response.dragged() { None } else { cursor_pos };
         let hover_handle = hover_pos.and_then(hit);
         let ghost = match (hover_pos, hover_handle) {
             (Some(pos), None) if !created_here => {
@@ -599,7 +647,20 @@ impl EqUi {
         }
 
         // Per-band curves (switched-off and Solo-bypassed bands are greyed out). These and the
-        // overall curve are drawn after the phase overlay so EQ curves stay on top.
+        // overall curve are drawn after the phase overlay so EQ curves stay on top. The focused
+        // or hovered band gets a transparent fill down to the 0 dB line to strengthen the visual
+        // link between its handle, fill and curve while keeping the overall curve on top.
+        for v in &views {
+            if v.inactive {
+                continue;
+            }
+            let emphasized = self.selected == Some(v.index) || hover_handle == Some(v.index);
+            if !emphasized {
+                continue;
+            }
+            let fill = Color32::from_rgba_unmultiplied(v.color.r(), v.color.g(), v.color.b(), 51);
+            fill_curve_to_zero(&painter, rect, &v.curve, range, fill);
+        }
         for v in &views {
             let selected = self.selected == Some(v.index);
             let color = if v.inactive {
@@ -647,8 +708,9 @@ impl EqUi {
             .collect();
         painter.add(Shape::line(pts, Stroke::new(2.4, COL_OVERALL)));
 
-        // Ghost curve + handle for the hovered hot zone.
-        if let Some((pos, zone, core)) = ghost {
+        // Ghost curve + handle for the hovered hot zone. The curve shape previews what a
+        // double-click would create; no text hint is drawn (it collided with the cursor readout).
+        if let Some((_, _, core)) = ghost {
             let design = design_band(&core, fs);
             let ghost_color = Color32::from_rgba_unmultiplied(150, 195, 255, 120);
             let pts: Vec<Pos2> = freqs
@@ -664,14 +726,6 @@ impl EqUi {
             painter.add(Shape::line(pts, Stroke::new(1.6, ghost_color)));
             let hp = handle_position(&core, rect, range);
             painter.circle_stroke(hp, 7.0, Stroke::new(1.6, ghost_color));
-            painter.text(
-                hp + Vec2::new(11.0, -11.0),
-                Align2::LEFT_BOTTOM,
-                format!("Double-click: {}", zone.label()),
-                FontId::proportional(11.0),
-                ghost_color,
-            );
-            let _ = pos;
         }
 
         // Handles: larger circles with the band number drawn inside. Switched-off / Solo-bypassed
@@ -731,18 +785,13 @@ impl EqUi {
 
         // Live dynamics adjustment near each handle that has dynamics enabled (above the handle
         // when there is room, otherwise below), clamped horizontally inside the graph. Zero
-        // adjustments are hidden.
+        // adjustments are hidden. The label offset uses the resting handle radius so hovering
+        // (and growing the handle) never moves it.
         for v in &views {
             let Some(label) = &v.dyn_label else {
                 continue;
             };
-            let selected = self.selected == Some(v.index);
-            let hovered = hover_handle == Some(v.index);
-            let r = if selected || hovered {
-                HANDLE_RADIUS_ACTIVE
-            } else {
-                HANDLE_RADIUS
-            };
+            let r = HANDLE_RADIUS;
             let x = v.handle.x.clamp(rect.left() + 42.0, rect.right() - 42.0);
             let (pos, align) = if v.handle.y - (r + 18.0) > rect.top() + 10.0 {
                 (Pos2::new(x, v.handle.y - r - 5.0), Align2::CENTER_BOTTOM)
@@ -750,6 +799,19 @@ impl EqUi {
                 (Pos2::new(x, v.handle.y + r + 5.0), Align2::CENTER_TOP)
             };
             painter.text(pos, align, label, FontId::proportional(10.0), v.color);
+        }
+
+        // Cursor readout: show the pointer's frequency and gain position so the ranges stay
+        // discoverable even without axis labels at the edges.
+        if let Some(pointer) = cursor_pos {
+            let freq = x_to_freq(pointer.x, rect);
+            let db = y_to_db(pointer.y, rect, range);
+            let text = if freq >= 1000.0 {
+                format!("{:.2} kHz  {:+.1} dB", freq / 1000.0, db)
+            } else {
+                format!("{freq:.0} Hz  {db:+.1} dB")
+            };
+            draw_cursor_readout(&painter, rect, pointer, &text);
         }
 
         // Outer graph border.
@@ -795,9 +857,10 @@ impl EqUi {
     /// Full-height magnitude graph grid: frequency and dB lines, with labels.
     fn draw_grid(&self, painter: &egui::Painter, rect: Rect, range: f32) {
         let font = FontId::proportional(10.0);
-        // Frequency lines and labels.
+        // Frequency lines and labels. 20 kHz is omitted: it sits on the right border and never
+        // displays cleanly; the hover readout shows the exact pointer frequency instead.
         for &f in &[
-            20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0,
+            20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0,
         ] {
             let x = freq_to_x(f, rect);
             painter.line_segment(

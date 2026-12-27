@@ -7,7 +7,7 @@ use eq_core::BandParams as CoreBandParams;
 use nice_plug::context::gui::ParamSetter;
 use nice_plug::prelude::*;
 
-use super::theme::lighten;
+use super::theme::{lighten, COL_TEXT};
 use crate::params::{BandKindParam, BandParamSet, DynamicsParamSet};
 /// Fixed-width label column shared by the control rows so the controls line up even for long
 /// labels.
@@ -74,6 +74,16 @@ static BODY_SMALL: egui::FontId = egui::FontId::proportional(11.0);
 
 pub(super) fn label_cell(ui: &mut egui::Ui, label: &str) {
     label_cell_styled(ui, label, BODY_SMALL.clone());
+}
+
+/// Compact inline label using the same small font as [`label_cell`], without reserving the fixed
+/// label column width. Used by controls that pack several parameters into one row.
+pub(super) fn compact_label(ui: &mut egui::Ui, label: &str) {
+    ui.label(
+        egui::RichText::new(label)
+            .font(BODY_SMALL.clone())
+            .color(COL_TEXT),
+    );
 }
 
 /// One option of a [`choice_row`]: value, abbreviated button label, full tooltip text.
@@ -260,6 +270,33 @@ pub(super) fn trash_button(ui: &mut egui::Ui) -> egui::Response {
     response
 }
 
+/// Vector chevron button for the dynamics instance order controls. Uses the same frame and
+/// line weight as [`trash_button`] so the card header controls match.
+pub(super) fn chevron_button(ui: &mut egui::Ui, up: bool) -> egui::Response {
+    let height = ui.spacing().interact_size.y;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(26.0, height), Sense::click());
+    let fg = paint_toggle_frame(ui, rect, &response, false);
+    let c = rect.center();
+    let half_w = 4.0;
+    let half_h = 2.5;
+    let (tip, left, right) = if up {
+        (
+            Pos2::new(c.x, c.y - half_h),
+            Pos2::new(c.x - half_w, c.y + half_h),
+            Pos2::new(c.x + half_w, c.y + half_h),
+        )
+    } else {
+        (
+            Pos2::new(c.x, c.y + half_h),
+            Pos2::new(c.x - half_w, c.y - half_h),
+            Pos2::new(c.x + half_w, c.y - half_h),
+        )
+    };
+    ui.painter()
+        .add(Shape::line(vec![left, tip, right], Stroke::new(1.5, fg)));
+    response
+}
+
 /// Compact vector headphones icon button (the emoji glyph is too busy at small sizes). Draws a
 /// headband arc and two ear cups with egui shapes and paints the same frame as a selectable
 /// label (including hover/selected border and background).
@@ -306,6 +343,66 @@ fn range_is_logarithmic(range: FloatRange) -> bool {
         FloatRange::Skewed { .. } | FloatRange::SymmetricalSkewed { .. } => true,
         FloatRange::Reversed(inner) => range_is_logarithmic(*inner),
     }
+}
+
+/// Drag sensitivity for a numeric field. Linear ranges use a constant speed. Skewed ranges whose
+/// values are all positive use a value-proportional (logarithmic) speed, so one pixel changes the
+/// same percentage at every point instead of jumping wildly at the low end (e.g. Release 1 ms).
+/// Ranges crossing zero use the linear speed because a logarithmic feel is not meaningful there.
+fn drag_value_speed(value: f32, min: f32, max: f32, logarithmic: bool) -> f64 {
+    let span = (max - min).abs().max(1e-6) as f64;
+    if logarithmic && min > 0.0 && max > min {
+        let ln_ratio = (max as f64 / min as f64).ln();
+        (value.abs() as f64 * ln_ratio / 300.0).max(1e-12)
+    } else {
+        (span / 300.0).max(1e-6)
+    }
+}
+
+/// Compact parameter field: a plain label followed by a draggable numeric text field (no
+/// slider), for rows that pack several controls side by side. Uses the same skew-aware drag speed
+/// and formatting as the slider rows.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compact_param_field(
+    ui: &mut egui::Ui,
+    setter: &ParamSetter,
+    label: &str,
+    param: &FloatParam,
+    suffix: &str,
+    precision: Precision,
+    tip: &str,
+    width: f32,
+) {
+    let (min, max) = range_bounds(param.range());
+    let logarithmic = range_is_logarithmic(param.range());
+    let mut value = param.value().clamp(min, max);
+    let decimals = display_decimals(precision, value);
+    let speed = drag_value_speed(value, min, max, logarithmic);
+    compact_label(ui, label);
+    let response = ui.add(
+        egui::DragValue::new(&mut value)
+            .range(min..=max)
+            .speed(speed)
+            .suffix(suffix)
+            .fixed_decimals(decimals)
+            .min_size(Vec2::new(width, ui.spacing().interact_size.y)),
+    );
+    let response = if tip.is_empty() {
+        response
+    } else {
+        response.on_hover_text(tip)
+    };
+    if response.changed() {
+        set_f32(setter, param, value);
+    }
+    attach_value_context_menu(
+        &response,
+        value,
+        param.default_plain_value(),
+        min,
+        max,
+        |v| set_f32(setter, param, v),
+    );
 }
 
 /// One "label + slider" row bound to a float parameter; writes the parameter when changed.
@@ -395,8 +492,7 @@ pub(super) fn slider_row_with_range(
                 .max_rect(value_rect)
                 .layout(egui::Layout::right_to_left(egui::Align::Center)),
             |ui| {
-                let span = (max - min).abs().max(1e-6);
-                let speed = (span / 300.0).max(0.001);
+                let speed = drag_value_speed(v, min, max, logarithmic);
                 let mut dv = v;
                 let dr = ui.add(
                     egui::DragValue::new(&mut dv)
@@ -408,8 +504,60 @@ pub(super) fn slider_row_with_range(
                 if dr.changed() {
                     set_f32(setter, param, dv);
                 }
+                attach_value_context_menu(&dr, dv, param.default_plain_value(), min, max, |v| {
+                    set_f32(setter, param, v)
+                });
             },
         );
+    });
+}
+
+/// Read text from the system clipboard for the parameter context menu's Paste action.
+fn read_clipboard_text() -> Option<String> {
+    use copypasta::ClipboardProvider;
+    let mut clipboard = copypasta::ClipboardContext::new().ok()?;
+    clipboard.get_contents().ok()
+}
+
+/// Parse a pasted number, tolerating a trailing unit or percentage (e.g. "-24.0 dB", "50 %").
+pub(super) fn parse_numeric_text(text: &str) -> Option<f32> {
+    let trimmed = text.trim();
+    if let Ok(v) = trimmed.parse::<f32>() {
+        return Some(v);
+    }
+    let numeric: String = trimmed
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E'))
+        .collect();
+    numeric.parse::<f32>().ok()
+}
+
+/// Attach the shared parameter-field context menu: reset to default, copy value, paste value.
+pub(super) fn attach_value_context_menu(
+    response: &egui::Response,
+    value: f32,
+    default: f32,
+    min: f32,
+    max: f32,
+    mut set: impl FnMut(f32),
+) {
+    response.context_menu(|ui| {
+        if ui.button("Reset to default").clicked() {
+            set(default.clamp(min, max));
+            ui.close();
+        }
+        if ui.button("Copy value").clicked() {
+            ui.ctx().copy_text(format!("{value}"));
+            ui.close();
+        }
+        if ui.button("Paste value").clicked() {
+            if let Some(text) = read_clipboard_text() {
+                if let Some(v) = parse_numeric_text(&text) {
+                    set(v.clamp(min, max));
+                }
+            }
+            ui.close();
+        }
     });
 }
 
@@ -576,7 +724,7 @@ mod tests {
         b.gain = FloatParam::new("Gain", 7.5, defaults.gain.range());
         b.q = FloatParam::new("Q", 2.5, defaults.q.range());
         b.set_order(8);
-        b.mix = FloatParam::new("Mix", 0.5, defaults.mix.range());
+        b.mix = FloatParam::new("Mix", 50.0, defaults.mix.range());
         b.set_phase(PhaseModeParam::Linear);
         b.set_kernel(KernelPresetParam::Long);
         b.dynamics[0].on = BoolParam::new("Dynamics on", true);
@@ -729,6 +877,28 @@ mod tests {
         // An off-ladder value starts from the first step.
         assert_eq!(step_slope(&ladder, 17.0, 1), 12.0);
         assert_eq!(step_slope(&[], 12.0, 1), 12.0);
+    }
+
+    #[test]
+    fn pasted_numeric_text_accepts_plain_and_unit_suffixed_values() {
+        assert_eq!(parse_numeric_text("-24.5"), Some(-24.5));
+        assert_eq!(parse_numeric_text(" 120 "), Some(120.0));
+        assert_eq!(parse_numeric_text("-6.0 dB"), Some(-6.0));
+        assert_eq!(parse_numeric_text("50 %"), Some(50.0));
+        assert_eq!(parse_numeric_text("not a number"), None);
+    }
+
+    #[test]
+    fn drag_speed_is_value_proportional_for_skewed_positive_ranges() {
+        let low = drag_value_speed(1.0, 1.0, 5000.0, true);
+        let ten = drag_value_speed(10.0, 1.0, 5000.0, true);
+        let high = drag_value_speed(1000.0, 1.0, 5000.0, true);
+        assert!(low > 0.0 && low < 0.1, "low speed {low}");
+        assert!((ten - low * 10.0).abs() < 1e-12);
+        assert!(high > ten * 50.0);
+        // Linear ranges and ranges crossing zero keep the constant linear speed.
+        assert_eq!(drag_value_speed(5.0, 0.0, 10.0, false), 10.0 / 300.0);
+        assert_eq!(drag_value_speed(-40.0, -80.0, 0.0, true), 80.0 / 300.0);
     }
 
     #[test]

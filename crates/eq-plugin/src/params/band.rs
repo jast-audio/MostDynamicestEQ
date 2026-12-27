@@ -190,8 +190,16 @@ impl BandParamSet {
             )
             .with_unit(" dB")
             .with_step_size(0.01),
-            mix: FloatParam::new(name("Mix"), 1.0, FloatRange::Linear { min: 0.0, max: 1.0 })
-                .with_step_size(0.01),
+            mix: FloatParam::new(
+                name("Mix"),
+                100.0,
+                FloatRange::Linear {
+                    min: 0.0,
+                    max: 100.0,
+                },
+            )
+            .with_unit("%")
+            .with_step_size(1.0),
         }
     }
 

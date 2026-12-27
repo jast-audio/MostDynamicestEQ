@@ -27,6 +27,13 @@ use crate::analyzer::{AnalyzerShared, AuditionState, ListenMode, ANALYZER_FFT_SI
 use crate::params::{EqParams, MAX_DYN_INSTANCES, NUM_BANDS};
 use analyzer_view::ANALYZER_DEFAULT_RANGE_DB;
 use widgets::{apply_core, release_transient_focus, reset_band};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SettingsTab {
+    Visualizer,
+    Appearance,
+}
+
 pub struct EqUi {
     params: Arc<EqParams>,
     /// Actual sample rate, shared with the audio thread (f32 bits).
@@ -71,6 +78,10 @@ pub struct EqUi {
     /// (weights may still equal a preset value right after clicking Custom; editing them keeps
     /// Custom selected).
     sidechain_custom: [[bool; MAX_DYN_INSTANCES]; NUM_BANDS],
+    /// Active tab in the toolbar Settings popover.
+    settings_tab: SettingsTab,
+    /// Pin the band list at the bottom of the sidebar instead of scrolling it with the editor.
+    band_list_fixed: bool,
     // Analyzer scratch buffers and per-band curve cache (allocated once).
     curves: graph::CurveCache,
     an_raw_in: Vec<f32>,
@@ -120,6 +131,8 @@ impl EqUi {
             solo_on: false,
             audition_on: false,
             sidechain_custom: [[false; MAX_DYN_INSTANCES]; NUM_BANDS],
+            settings_tab: SettingsTab::Visualizer,
+            band_list_fixed: false,
             curves: graph::CurveCache::default(),
             an_raw_in: vec![0.0; ANALYZER_FFT_SIZE],
             an_raw_out: vec![0.0; ANALYZER_FFT_SIZE],
@@ -311,12 +324,7 @@ impl NiceEguiApp for EqUi {
             .size_range(320.0..=520.0)
             .frame(egui::Frame::new().inner_margin(panel_margin))
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        self.draw_side_panel(ui, &gui_context);
-                    });
+                self.draw_side_panel(ui, &gui_context);
             });
         egui::CentralPanel::default()
             .frame(egui::Frame::new().inner_margin(panel_margin))

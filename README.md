@@ -59,6 +59,8 @@ difference output. As a result:
   noticeable cancellation, so in some cases you might end up having to use a linear phase filter
   which will also, as a side effect, make the area of effect of saturation more narrow.
 
+### Pre vs post
+
 Recall that each band processes the output of the previous band. Now, that means there is a
 significant difference between pre-saturation and post-saturation:
 
@@ -94,9 +96,13 @@ A few examples for different band types:
   sound.
 * High shelf: similar effects as in lowpass, no matter if you boost or cut.
 
-It's worth keeping in mind that because we're working on differences, sometimes the harmonics are
-phase inverted which will sometimes give you an odd hollow sound. This is due to the overall design
-and it can't be avoided. I see it as a quirk that you can embrace… or not.
+### Phase cancellation issues when cutting
+
+It's worth keeping in mind that because we're working on differences, wherever a filter reduces the
+overall gain, the harmonics are phase inverted which will tend to give you an odd hollow sound.
+This is due to the overall design and it can't be avoided. I see it as a quirk that you can embrace…
+or not. Saturation tends to work well despite this if you crank it up quite a lot. For gain
+increases, saturation tends to work quite well either way.
 
 ## Caveats on linear phase filters
 

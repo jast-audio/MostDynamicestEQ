@@ -102,7 +102,7 @@ fn fresh_instance_has_no_bands_on() {
         assert_eq!(band.kind(), BandKindParam::Bell);
         assert_eq!(band.gain.value(), 0.0);
         assert_eq!(band.order(), 1);
-        assert_eq!(band.mix.value(), 1.0);
+        assert_eq!(band.mix.value(), 100.0);
         assert!((band.q.value() - NEUTRAL_Q as f32).abs() < 1e-6);
         assert_eq!(band.phase(), PhaseModeParam::Minimum);
         assert_eq!(band.kernel(), KernelPresetParam::Balanced);

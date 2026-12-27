@@ -32,7 +32,7 @@ impl EqUi {
             ui.small("Empty. Double-click the graph to add a band.");
             return;
         }
-        // The side panel has its own outer scroll area, so the list simply flows inside it.
+        // The list flows inside its parent scroll area (or the fixed panel's own ScrollArea).
         // Switched-off and Solo-bypassed bands are greyed out (they stay selectable so they
         // become the focus).
         let solo_target = if self.solo_on {

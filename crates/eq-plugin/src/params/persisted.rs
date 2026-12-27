@@ -13,8 +13,8 @@ use super::{
     MAX_DYN_INSTANCES,
 };
 
-/// Value type of a [`Persisted`] field: a small enum (or bool) stored as an `AtomicU32`
-/// discriminant.
+/// Value type of a [`Persisted`] field: a small enum, bool or integer stored as an
+/// `AtomicU32`.
 pub trait PersistedValue: Copy + Send + Sync {
     fn decode(bits: u32) -> Self;
     fn encode(self) -> u32;

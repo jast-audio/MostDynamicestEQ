@@ -14,3 +14,4 @@ eq-core = { path = "../eq-core" }
 nice-plug = "0.4.2"
 nice-plug-egui = "0.6.0"
 egui = { version = "0.37.0", features = ["monochrome_emoji_fonts"] }
+copypasta = "0.10.2"

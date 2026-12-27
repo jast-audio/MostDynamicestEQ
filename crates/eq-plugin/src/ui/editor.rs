@@ -10,11 +10,12 @@ use nice_plug::context::gui::{GuiContext, ParamSetter};
 
 use super::theme::{band_color, COL_TEXT};
 use super::widgets::{
-    choice_row, choices, compact_button_spacing, headphones_button, label_cell,
-    reset_dynamics_instance, set_bool, set_enum, set_f32, slider_row, slider_row_with_range,
-    step_arrow, step_slope, toggle_button, trash_button, Precision,
+    attach_value_context_menu, chevron_button, choice_row, choices, compact_button_spacing,
+    compact_label, compact_param_field, headphones_button, label_cell, reset_dynamics_instance,
+    set_bool, set_enum, set_f32, slider_row, slider_row_with_range, step_arrow, step_slope,
+    toggle_button, trash_button, Precision,
 };
-use super::EqUi;
+use super::{EqUi, SettingsTab};
 use crate::params::{
     sc_band_source, BandKindParam, BandParamSet, DetectorParam, DynamicsModeParam,
     DynamicsParamSet, KernelPresetParam, OversampleParam, PhaseModeParam, SaturationKindParam,
@@ -146,42 +147,76 @@ impl EqUi {
             let ms = latency as f64 * 1000.0 / self.sample_rate();
             ui.label(egui::RichText::new(format!("Latency: {latency} samples ({ms:.2} ms)")).small().color(COL_TEXT));
             ui.separator();
-            let visualizer_on = self.analyzer_on || self.phase_view;
-            let visualizer = toggle_button(ui, visualizer_on, "Visualizer")
-                .on_hover_text("Visualization options");
-            egui::Popup::menu(&visualizer)
+            let settings_active = self.analyzer_on || self.phase_view || self.band_list_fixed;
+            let settings = toggle_button(ui, settings_active, "Settings")
+                .on_hover_text("Visualizer and appearance options");
+            egui::Popup::menu(&settings)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
                     ui.set_min_width(300.0);
-                    ui.label(egui::RichText::new("Visualizer").strong());
-                    let analyzer_changed = ui
-                        .checkbox(&mut self.analyzer_on, "Analyzer")
-                        .on_hover_text("Show the input/output spectrum analyzer")
-                        .changed();
-                    if analyzer_changed {
-                        self.analyzer
-                            .enabled
-                            .store(self.analyzer_on, Ordering::Relaxed);
+                    ui.horizontal(|ui| {
+                        compact_button_spacing(ui);
+                        if toggle_button(
+                            ui,
+                            self.settings_tab == SettingsTab::Visualizer,
+                            "Visualizer",
+                        )
+                        .clicked()
+                        {
+                            self.settings_tab = SettingsTab::Visualizer;
+                        }
+                        if toggle_button(
+                            ui,
+                            self.settings_tab == SettingsTab::Appearance,
+                            "Appearance",
+                        )
+                        .clicked()
+                        {
+                            self.settings_tab = SettingsTab::Appearance;
+                        }
+                    });
+                    ui.separator();
+                    match self.settings_tab {
+                        SettingsTab::Visualizer => {
+                            let analyzer_changed = ui
+                                .checkbox(&mut self.analyzer_on, "Analyzer")
+                                .on_hover_text("Show the input/output spectrum analyzer")
+                                .changed();
+                            if analyzer_changed {
+                                self.analyzer
+                                    .enabled
+                                    .store(self.analyzer_on, Ordering::Relaxed);
+                            }
+                            // Sidebar-style button row instead of a ComboBox: a nested popup would
+                            // close this one on the first click. Range is shown in dB below 0 dBFS.
+                            let range = choice_row(
+                                ui,
+                                "Range",
+                                self.analyzer_range_db,
+                                &[
+                                    (40.0, "40", "0 dBFS to -40 dBFS"),
+                                    (60.0, "60", "0 dBFS to -60 dBFS"),
+                                    (80.0, "80", "0 dBFS to -80 dBFS"),
+                                    (100.0, "100", "0 dBFS to -100 dBFS"),
+                                    (120.0, "120", "0 dBFS to -120 dBFS"),
+                                ],
+                            );
+                            if let Some(range) = range {
+                                self.analyzer_range_db = range;
+                            }
+                            ui.checkbox(&mut self.phase_view, "Phase response")
+                                .on_hover_text("Show the combined phase response of all filters in the bottom half of the graph");
+                        }
+                        SettingsTab::Appearance => {
+                            ui.checkbox(&mut self.band_list_fixed, "Pin band list")
+                                .on_hover_text("Keep the band list fixed at the bottom of the sidebar; resize it with the splitter above it");
+                            ui.small(if self.band_list_fixed {
+                                "The band list stays visible while the band editor scrolls."
+                            } else {
+                                "The band list scrolls together with the band editor."
+                            });
+                        }
                     }
-                    // Sidebar-style button row instead of a ComboBox: a nested popup would close
-                    // this one on the first click. Range is shown in dB below 0 dBFS.
-                    let range = choice_row(
-                        ui,
-                        "Range",
-                        self.analyzer_range_db,
-                        &[
-                            (40.0, "40", "0 dBFS to −40 dBFS"),
-                            (60.0, "60", "0 dBFS to −60 dBFS"),
-                            (80.0, "80", "0 dBFS to −80 dBFS"),
-                            (100.0, "100", "0 dBFS to −100 dBFS"),
-                            (120.0, "120", "0 dBFS to −120 dBFS"),
-                        ],
-                    );
-                    if let Some(range) = range {
-                        self.analyzer_range_db = range;
-                    }
-                    ui.checkbox(&mut self.phase_view, "Phase response")
-                        .on_hover_text("Show the combined phase response of all filters in the bottom half of the graph");
                 });
         });
     }
@@ -193,23 +228,56 @@ impl EqUi {
         // unchanged.
         ui.spacing_mut().button_padding.x *= 0.5;
         let setter = gui_context.param_setter();
-        self.draw_band_editor(ui, &setter);
-        ui.add_space(6.0);
-        ui.separator();
-        self.draw_band_list(ui, &setter);
+        let removed = self.draw_band_header(ui, &setter);
+        if self.band_list_fixed {
+            let max_height = (ui.available_height() * 0.6).max(140.0);
+            egui::Panel::bottom("band_list_fixed_panel")
+                .resizable(true)
+                .default_size(140.0)
+                .size_range(80.0..=max_height)
+                .frame(egui::Frame::new().inner_margin(egui::Margin {
+                    left: 0,
+                    right: 0,
+                    top: 4,
+                    bottom: 0,
+                }))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("band_list_fixed_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            self.draw_band_list(ui, &setter);
+                        });
+                });
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("band_editor_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                if !removed {
+                    self.draw_band_editor_body(ui, &setter);
+                }
+                if !self.band_list_fixed {
+                    ui.add_space(6.0);
+                    ui.separator();
+                    self.draw_band_list(ui, &setter);
+                }
+            });
     }
 
     // -----------------------------------------------------------------------------------------
     // Focused-band editor (Filter tab)
     // -----------------------------------------------------------------------------------------
 
-    fn draw_band_editor(&mut self, ui: &mut egui::Ui, setter: &ParamSetter) {
+    /// Fixed band title row: enable checkbox, band name and remove button.
+    fn draw_band_header(&mut self, ui: &mut egui::Ui, setter: &ParamSetter) -> bool {
         let Some(i) = self.selected else {
             ui.label("No band selected.");
-            return;
+            return false;
         };
         let b = &self.params.bands[i];
-
         let mut remove = false;
         // A band bypassed by Solo (not the soloed focused band) or switched off is greyed out.
         let soloed_out = self.solo_on && self.focused_enabled_band().is_some_and(|s| s != i);
@@ -237,31 +305,22 @@ impl EqUi {
                 }
             });
         });
+        ui.add_space(4.0);
         if remove {
             self.remove_band(setter, i);
-            return;
+            return true;
         }
+        false
+    }
 
-        // Collapsible sections in signal-flow order; open/closed state is remembered by egui.
-        // Pre/post-saturation default to collapsed unless already enabled.
-        let (pre_on, post_on, pre_header, post_header, pre_warning) = {
-            let b = &self.params.bands[i];
-            (
-                b.sat_pre_type() != SaturationKindParam::Off,
-                b.sat_post_type() != SaturationKindParam::Off,
-                format!("Pre-saturation · {}", sat_summary(b, true)),
-                format!("Post-saturation · {}", sat_summary(b, false)),
-                post_sat_warning(b),
-            )
+    fn draw_band_editor_body(&mut self, ui: &mut egui::Ui, setter: &ParamSetter) {
+        let Some(i) = self.selected else {
+            return;
         };
+        let post_warning = post_sat_warning(&self.params.bands[i]);
         ui.spacing_mut().item_spacing.y = 2.0;
-        egui::CollapsingHeader::new(egui::RichText::new(pre_header).strong())
-            .id_salt(("pre_sat", i))
-            .default_open(pre_on)
-            .show_unindented(ui, |ui| {
-                let b = &self.params.bands[i];
-                Self::draw_sat_slot(ui, setter, b, true);
-            });
+
+        Self::draw_sat_section(ui, setter, &self.params.bands[i], i, true, None);
         ui.add_space(6.0);
         ui.separator();
         ui.add_space(6.0);
@@ -279,34 +338,95 @@ impl EqUi {
         ui.add_space(6.0);
         ui.separator();
         ui.add_space(6.0);
-        egui::CollapsingHeader::new(egui::RichText::new(post_header).strong())
-            .id_salt(("post_sat", i))
-            .default_open(post_on)
+        Self::draw_sat_section(ui, setter, &self.params.bands[i], i, false, post_warning);
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new("Output").strong());
+        ui.add_space(4.0);
+        slider_row(
+            ui,
+            "Mix",
+            " %",
+            Precision::Percent,
+            "Blend between the dry band (0 %) and the processed band (100 %)",
+            setter,
+            &self.params.bands[i].mix,
+        );
+    }
+
+    /// Saturation section. While the slot is Off, the type buttons sit directly in the header so
+    /// enabling it is one click; once enabled it becomes the normal collapsible section and
+    /// selecting Off collapses it again on the next frame.
+    fn draw_sat_section(
+        ui: &mut egui::Ui,
+        setter: &ParamSetter,
+        b: &BandParamSet,
+        band: usize,
+        pre: bool,
+        post_warning: Option<&'static str>,
+    ) {
+        let kind = if pre {
+            b.sat_pre_type()
+        } else {
+            b.sat_post_type()
+        };
+        let label = if pre {
+            "Pre-saturation"
+        } else {
+            "Post-saturation"
+        };
+        let id_salt = if pre {
+            ("pre_sat", band)
+        } else {
+            ("post_sat", band)
+        };
+        if kind == SaturationKindParam::Off {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(label).strong());
+                compact_button_spacing(ui);
+                for option in SaturationKindParam::ALL {
+                    let selected = option == SaturationKindParam::Off;
+                    if toggle_button(ui, selected, option.short_label())
+                        .on_hover_text(option.label())
+                        .clicked()
+                        && !selected
+                    {
+                        let id = ui.make_persistent_id(id_salt);
+                        let mut state =
+                            egui::collapsing_header::CollapsingState::load_with_default_open(
+                                ui.ctx(),
+                                id,
+                                true,
+                            );
+                        state.set_open(true);
+                        state.store(ui.ctx());
+                        if pre {
+                            b.set_sat_pre_type(option);
+                        } else {
+                            b.set_sat_post_type(option);
+                        }
+                    }
+                }
+            });
+            return;
+        }
+        let header = format!("{} \u{b7} {}", label, sat_summary(b, pre));
+        egui::CollapsingHeader::new(egui::RichText::new(header).strong())
+            .id_salt(id_salt)
+            .default_open(true)
             .show_unindented(ui, |ui| {
-                let b = &self.params.bands[i];
-                Self::draw_sat_slot(ui, setter, b, false);
-                if let Some(msg) = pre_warning {
+                Self::draw_sat_slot(ui, setter, b, pre);
+                if let Some(msg) = post_warning {
                     ui.add_space(4.0);
                     ui.label(
-                        egui::RichText::new("⚠ Post-saturation warning")
+                        egui::RichText::new("\u{26a0} Post-saturation warning")
                             .color(Color32::from_rgb(255, 184, 92))
                             .strong(),
                     );
                     ui.small(msg);
                 }
             });
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(6.0);
-        slider_row(
-            ui,
-            "Mix",
-            "",
-            Precision::General,
-            "Blend between the dry band (0) and the processed band (1)",
-            setter,
-            &self.params.bands[i].mix,
-        );
     }
 
     fn draw_sat_slot(ui: &mut egui::Ui, setter: &ParamSetter, b: &BandParamSet, pre: bool) {
@@ -510,6 +630,7 @@ impl EqUi {
         max: f32,
         logarithmic: bool,
         value: f32,
+        default: f32,
         tip: &str,
     ) -> Option<f32> {
         let mut out = None;
@@ -530,19 +651,47 @@ impl EqUi {
             if r.changed() {
                 out = Some(v);
             }
+            attach_value_context_menu(&r, v, default, min, max, |new_value| {
+                out = Some(new_value);
+            });
         });
         out
     }
 
     /// Detector (Peak/RMS + window), weighting and (in Custom) weight controls of one contributor.
+    /// An optional `caption` is drawn on the same row as the own-band Feedback toggle.
+    #[allow(clippy::too_many_arguments)]
     fn draw_contributor_settings(
         ui: &mut egui::Ui,
+        setter: &ParamSetter,
         b: &DynamicsParamSet,
         section: ScSection,
         source: usize,
         show_weight: bool,
+        caption: Option<&str>,
     ) {
         let mut e = b.sc_entry(section, source);
+        let feedback_toggle = |ui: &mut egui::Ui| {
+            let feedback = b.feedback.value();
+            if toggle_button(ui, feedback, "Feedback")
+                .on_hover_text("Activate feedback compression. Results in smoother action with a more variable effective threshold")
+                .clicked()
+            {
+                set_bool(setter, &b.feedback, !feedback);
+            }
+        };
+        if let Some(caption) = caption {
+            ui.horizontal(|ui| {
+                compact_label(ui, caption);
+                if source == SC_SRC_OWN {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        feedback_toggle(ui);
+                    });
+                }
+            });
+        } else if source == SC_SRC_OWN {
+            ui.horizontal(|ui| feedback_toggle(ui));
+        }
         if show_weight {
             if let Some(w) = Self::entry_slider(
                 ui,
@@ -552,29 +701,60 @@ impl EqUi {
                 5.0,
                 false,
                 e.weight,
+                1.0,
                 "Increase to give this source a higher percentage, decrease to give it a lower percentage",
             ) {
                 e.weight = w;
                 b.set_sc_entry(section, source, e);
             }
         }
-        let det_options = choices(
-            DetectorParam::ALL,
-            DetectorParam::short_label,
-            DetectorParam::label,
-        );
-        if let Some(det) = choice_row(ui, "Detector", e.detector, &det_options) {
-            e.detector = det;
-            b.set_sc_entry(section, source, e);
-        }
-        if e.detector == DetectorParam::Rms {
-            if let Some(ms) =
-                Self::entry_slider(ui, "RMS size", " ms", 1.0, 100.0, true, e.rms_ms, "")
-            {
-                e.rms_ms = ms;
-                b.set_sc_entry(section, source, e);
+        ui.horizontal(|ui| {
+            label_cell(ui, "Detector");
+            compact_button_spacing(ui);
+            for (value, label, tip) in [
+                (
+                    DetectorParam::Peak,
+                    "Peak",
+                    "Respond to instantaneous peaks",
+                ),
+                (
+                    DetectorParam::Rms,
+                    "RMS",
+                    "Respond to the average level over the RMS window",
+                ),
+            ] {
+                if toggle_button(ui, e.detector == value, label)
+                    .on_hover_text(tip)
+                    .clicked()
+                    && e.detector != value
+                {
+                    e.detector = value;
+                    b.set_sc_entry(section, source, e);
+                }
             }
-        }
+            if e.detector == DetectorParam::Rms {
+                let mut rms = e.rms_ms.clamp(1.0, 100.0);
+                let speed = (rms as f64 * 100.0f64.ln() / 300.0).max(0.005);
+                let response = ui
+                    .add(
+                        egui::DragValue::new(&mut rms)
+                            .range(1.0..=100.0)
+                            .speed(speed)
+                            .suffix(" ms")
+                            .fixed_decimals(2)
+                            .min_size(egui::Vec2::new(64.0, ui.spacing().interact_size.y)),
+                    )
+                    .on_hover_text("RMS averaging window");
+                if response.changed() {
+                    e.rms_ms = rms;
+                    b.set_sc_entry(section, source, e);
+                }
+                attach_value_context_menu(&response, rms, 5.0, 1.0, 100.0, |v| {
+                    e.rms_ms = v;
+                    b.set_sc_entry(section, source, e);
+                });
+            }
+        });
         let w_options = choices(
             WeightingParam::ALL,
             WeightingParam::short_label,
@@ -647,6 +827,7 @@ impl EqUi {
 
     fn draw_sc_section(
         ui: &mut egui::Ui,
+        setter: &ParamSetter,
         b: &DynamicsParamSet,
         section: ScSection,
         title: &str,
@@ -724,7 +905,15 @@ impl EqUi {
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .show(|ui| {
                             ui.set_min_width(200.0);
-                            Self::draw_contributor_settings(ui, b, section, s, show_weight);
+                            Self::draw_contributor_settings(
+                                ui,
+                                setter,
+                                b,
+                                section,
+                                s,
+                                show_weight,
+                                None,
+                            );
                         });
                 });
             });
@@ -758,19 +947,21 @@ impl EqUi {
         let mut add_slot = None;
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new("Dynamics")
+                egui::RichText::new(format!("Dynamics {}/{}", present_count, MAX_DYN_INSTANCES))
                     .strong()
                     .color(Color32::WHITE),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled(
-                        present_count < MAX_DYN_INSTANCES,
-                        egui::Button::new("+ Add"),
-                    )
-                    .on_hover_text("Add a dynamics instance")
-                    .clicked()
-                {
+                let add = ui.add_enabled(
+                    present_count < MAX_DYN_INSTANCES,
+                    egui::Button::new("+ Add"),
+                );
+                let add = if present_count < MAX_DYN_INSTANCES {
+                    add.on_hover_text("Add a dynamics instance")
+                } else {
+                    add.on_disabled_hover_text("Maximum of 4 dynamics instances")
+                };
+                if add.clicked() {
                     add_slot = (0..MAX_DYN_INSTANCES)
                         .find(|&slot| !self.params.bands[i].dynamics[slot].is_present());
                 }
@@ -783,6 +974,14 @@ impl EqUi {
             let mut order = b.dynamics_order();
             append_dyn_order(&mut order, slot);
             b.set_dynamics_order(order);
+            let id = ui.make_persistent_id(("dyn_card", i, slot));
+            let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                ui.ctx(),
+                id,
+                true,
+            );
+            state.set_open(true);
+            state.store(ui.ctx());
         }
 
         let order = self.params.bands[i].dynamics_order();
@@ -798,65 +997,104 @@ impl EqUi {
         let total = present_order.len();
         ui.add_space(4.0);
 
+        let show_order = total > 1;
         for (position, slot) in present_order.into_iter().enumerate() {
             let mut action = DynCardAction::None;
             let id = ui.make_persistent_id(("dyn_card", i, slot));
-            let header = egui::collapsing_header::CollapsingState::load_with_default_open(
-                ui.ctx(),
-                id,
-                true,
-            )
-            .show_header(ui, |ui| {
-                ui.spacing_mut().item_spacing.x *= 0.5;
-                let d = &self.params.bands[i].dynamics[slot];
-                let mut on = d.on.value();
-                if ui
-                    .checkbox(&mut on, "")
-                    .on_hover_text("Bypass / enable this dynamics instance")
-                    .changed()
-                {
-                    set_bool(setter, &d.on, on);
-                }
-                let live_r = self.live_instance_reduction(i, slot);
-                ui.label(
-                    egui::RichText::new(format!("D{} {}", slot + 1, dynamics_summary(d, live_r)))
-                        .small(),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if trash_button(ui)
-                        .on_hover_text("Remove dynamics instance")
-                        .clicked()
-                    {
-                        action = DynCardAction::Remove;
-                    }
-                    if ui
-                        .add_enabled(position + 1 < total, egui::Button::new("v").small())
-                        .on_hover_text("Move down")
-                        .clicked()
-                    {
-                        action = DynCardAction::Down;
-                    }
-                    if ui
-                        .add_enabled(position > 0, egui::Button::new("^").small())
-                        .on_hover_text("Move up")
-                        .clicked()
-                    {
-                        action = DynCardAction::Up;
-                    }
+            egui::Frame::new()
+                .fill(Color32::from_rgb(27, 30, 35))
+                .corner_radius(3.0)
+                .inner_margin(egui::Margin::symmetric(6, 4))
+                .show(ui, |ui| {
+                    let header = egui::collapsing_header::CollapsingState::load_with_default_open(
+                        ui.ctx(),
+                        id,
+                        position == 0,
+                    )
+                    .show_header(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x *= 0.5;
+                        let d = &self.params.bands[i].dynamics[slot];
+                        let mut on = d.on.value();
+                        if ui
+                            .checkbox(&mut on, "")
+                            .on_hover_text("Bypass / enable this dynamics instance")
+                            .changed()
+                        {
+                            set_bool(setter, &d.on, on);
+                        }
+                        let live = live_gain_label(self.live_instance_reduction(i, slot));
+                        let controls_width = 26.0
+                            + if show_order { 2.0 * 26.0 } else { 0.0 }
+                            + live
+                                .as_ref()
+                                .map_or(0.0, |s| s.chars().count() as f32 * 6.0 + 6.0);
+                        let summary_width = (ui.available_width() - controls_width).max(40.0);
+                        let summary = format!("D{} {}", slot + 1, dynamics_summary(d));
+                        ui.allocate_ui_with_layout(
+                            egui::Vec2::new(summary_width, ui.spacing().interact_size.y),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(summary).small())
+                                        .truncate(),
+                                )
+                                .on_hover_text(
+                                    "Mode, threshold, ratio, attack/release and sidechain preset",
+                                );
+                            },
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if trash_button(ui)
+                                .on_hover_text("Remove dynamics instance")
+                                .clicked()
+                            {
+                                action = DynCardAction::Remove;
+                            }
+                            if show_order {
+                                let can_down = position + 1 < total;
+                                let down = ui
+                                    .add_enabled_ui(can_down, |ui| chevron_button(ui, false))
+                                    .inner;
+                                let down = if can_down {
+                                    down.on_hover_text("Move down")
+                                } else {
+                                    down.on_disabled_hover_text("Already last")
+                                };
+                                if down.clicked() {
+                                    action = DynCardAction::Down;
+                                }
+                                let can_up = position > 0;
+                                let up = ui
+                                    .add_enabled_ui(can_up, |ui| chevron_button(ui, true))
+                                    .inner;
+                                let up = if can_up {
+                                    up.on_hover_text("Move up")
+                                } else {
+                                    up.on_disabled_hover_text("Already first")
+                                };
+                                if up.clicked() {
+                                    action = DynCardAction::Up;
+                                }
+                            }
+                            if let Some(live) = live {
+                                let color = if on { band_color(i) } else { COL_TEXT };
+                                ui.label(egui::RichText::new(live).small().color(color));
+                            }
+                        });
+                    });
+                    header.body(|ui| {
+                        if action != DynCardAction::Remove {
+                            self.draw_dynamics_tab_inner(
+                                ui,
+                                setter,
+                                i,
+                                slot,
+                                &band_labels,
+                                &available_bands,
+                            );
+                        }
+                    });
                 });
-            });
-            header.body(|ui| {
-                if action != DynCardAction::Remove {
-                    self.draw_dynamics_tab_inner(
-                        ui,
-                        setter,
-                        i,
-                        slot,
-                        &band_labels,
-                        &available_bands,
-                    );
-                }
-            });
             match action {
                 DynCardAction::Up => {
                     move_dynamics_instance(&self.params.bands[i], slot, -1);
@@ -871,6 +1109,7 @@ impl EqUi {
                 }
                 DynCardAction::None => {}
             }
+            ui.add_space(4.0);
         }
     }
 
@@ -917,17 +1156,9 @@ impl EqUi {
             {
                 set_enum(setter, &b.mode, DynamicsModeParam::from_parts(expand, !upward));
             }
-            if b.has_own_band() {
-                let feedback = b.feedback.value();
-                if toggle_button(ui, feedback, "FB")
-                    .on_hover_text("Feedback: detect this band after the instance's gain reduction instead of before it")
-                    .clicked()
-                {
-                    set_bool(setter, &b.feedback, !feedback);
-                }
-            }
         });
 
+        // Primary controls stay as full-width sliders.
         ui.add_space(4.0);
         slider_row(
             ui,
@@ -939,26 +1170,7 @@ impl EqUi {
             &b.threshold,
         );
         slider_row(ui, "Ratio", ":1", Precision::General, "", setter, &b.ratio);
-        slider_row(
-            ui,
-            "Soft knee",
-            " dB",
-            Precision::General,
-            "",
-            setter,
-            &b.knee,
-        );
-        slider_row(
-            ui,
-            "Max range",
-            " dB",
-            Precision::General,
-            "Maximum gain change in dB.",
-            setter,
-            &b.range,
-        );
-
-        ui.add_space(4.0);
+        ui.add_space(2.0);
         slider_row(
             ui,
             "Attack",
@@ -978,26 +1190,87 @@ impl EqUi {
             &b.release,
         );
 
-        // Ballistics shape.
-        let shape_options = choices(ShapeParam::ALL, ShapeParam::short_label, ShapeParam::label);
-        let shape = b.shape.value();
-        if let Some(new_shape) = choice_row(ui, "Ballistics", shape, &shape_options) {
-            set_enum(setter, &b.shape, new_shape);
-        }
-        if shape != ShapeParam::Exponential {
-            let tip = match shape {
-                ShapeParam::Opto => {
-                    "Ballistics curve: negative values even out the two stages for a rounder onset; positive values quicken the onset with a longer tail"
+        // Secondary controls: compact label + draggable fields, always visible.
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new("Advanced").strong());
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            compact_param_field(
+                ui,
+                setter,
+                "Knee",
+                &b.knee,
+                " dB",
+                Precision::General,
+                "",
+                56.0,
+            );
+            ui.add_space(6.0);
+            compact_param_field(
+                ui,
+                setter,
+                "Range",
+                &b.range,
+                " dB",
+                Precision::General,
+                "Maximum gain change in dB.",
+                56.0,
+            );
+        });
+        ui.horizontal(|ui| {
+            label_cell(ui, "Ballistics");
+            compact_button_spacing(ui);
+            let shape = b.shape.value();
+            for (value, label, tip) in [
+                (
+                    ShapeParam::Exponential,
+                    ShapeParam::Exponential.short_label(),
+                    "Quick initial movement that settles smoothly into the target level",
+                ),
+                (
+                    ShapeParam::Opto,
+                    ShapeParam::Opto.short_label(),
+                    "Rounded, slow-start response that glides into the target level",
+                ),
+                (
+                    ShapeParam::Vca,
+                    ShapeParam::Vca.short_label(),
+                    "Fast, springy response with a slight overshoot before settling",
+                ),
+            ] {
+                if toggle_button(ui, shape == value, label)
+                    .on_hover_text(tip)
+                    .clicked()
+                    && shape != value
+                {
+                    set_enum(setter, &b.shape, value);
                 }
-                ShapeParam::Vca => {
-                    "Ballistics curve: negative values make the response springier with more overshoot; positive values damp it for a smoother response"
-                }
-                ShapeParam::Exponential => "",
-            };
-            slider_row(ui, "Skew", "", Precision::General, tip, setter, &b.skew);
-        }
+            }
+            if shape != ShapeParam::Exponential {
+                ui.add_space(4.0);
+                let tip = match shape {
+                    ShapeParam::Opto => {
+                        "Ballistics curve: negative values even out the two stages for a rounder onset; positive values quicken the onset with a longer tail"
+                    }
+                    ShapeParam::Vca => {
+                        "Ballistics curve: negative values make the response springier with more overshoot; positive values damp it for a smoother response"
+                    }
+                    ShapeParam::Exponential => "",
+                };
+                compact_param_field(
+                    ui,
+                    setter,
+                    "Skew",
+                    &b.skew,
+                    "",
+                    Precision::General,
+                    tip,
+                    48.0,
+                );
+            }
+        });
 
-        // Sidechain source preset and contributor settings.
+        // Sidechain settings.
         ui.add_space(6.0);
         ui.label(egui::RichText::new("Sidechain").strong());
         let derived = derive_sc_preset(b);
@@ -1076,8 +1349,7 @@ impl EqUi {
                     ),
                 };
                 ui.add_space(3.0);
-                ui.label(egui::RichText::new(label).color(COL_TEXT));
-                Self::draw_contributor_settings(ui, b, section, src, false);
+                Self::draw_contributor_settings(ui, setter, b, section, src, false, Some(label));
             }
             ScSourcePreset::Rel | ScSourcePreset::RelExt => {
                 let (rel_src, rel_label) = if source == ScSourcePreset::Rel {
@@ -1086,16 +1358,31 @@ impl EqUi {
                     (SC_SRC_EXT, "External sidechain (relative to)")
                 };
                 ui.add_space(3.0);
-                ui.label(egui::RichText::new("Band (additive)").color(COL_TEXT));
-                Self::draw_contributor_settings(ui, b, ScSection::Additive, SC_SRC_OWN, false);
+                Self::draw_contributor_settings(
+                    ui,
+                    setter,
+                    b,
+                    ScSection::Additive,
+                    SC_SRC_OWN,
+                    false,
+                    Some("Band (additive)"),
+                );
                 ui.add_space(3.0);
-                ui.label(egui::RichText::new(rel_label).color(COL_TEXT));
-                Self::draw_contributor_settings(ui, b, ScSection::Relative, rel_src, false);
+                Self::draw_contributor_settings(
+                    ui,
+                    setter,
+                    b,
+                    ScSection::Relative,
+                    rel_src,
+                    false,
+                    Some(rel_label),
+                );
             }
             ScSourcePreset::Custom => {
                 ui.add_space(4.0);
                 Self::draw_sc_section(
                     ui,
+                    setter,
                     b,
                     ScSection::Additive,
                     "Additive",
@@ -1105,6 +1392,7 @@ impl EqUi {
                 ui.add_space(4.0);
                 Self::draw_sc_section(
                     ui,
+                    setter,
                     b,
                     ScSection::Relative,
                     "Relative to",
@@ -1115,24 +1403,29 @@ impl EqUi {
         }
         if b.has_active_relative() {
             ui.add_space(4.0);
-            slider_row(
-                ui,
-                "Amount",
-                " %",
-                Precision::Percent,
-                amount_tip,
-                setter,
-                &b.amount,
-            );
-            slider_row(
-                ui,
-                "Offset",
-                " dB",
-                Precision::General,
-                "Centre of the relative difference in dB; where the detector level ends up if both are the same level",
-                setter,
-                &b.offset,
-            );
+            ui.horizontal(|ui| {
+                compact_param_field(
+                    ui,
+                    setter,
+                    "Amount",
+                    &b.amount,
+                    " %",
+                    Precision::Percent,
+                    amount_tip,
+                    48.0,
+                );
+                ui.add_space(6.0);
+                compact_param_field(
+                    ui,
+                    setter,
+                    "Offset",
+                    &b.offset,
+                    " dB",
+                    Precision::General,
+                    "Centre of the relative difference in dB; where the detector level ends up if both are the same level",
+                    60.0,
+                );
+            });
         }
     }
 
@@ -1164,7 +1457,7 @@ fn derive_sc_preset(b: &DynamicsParamSet) -> ScSourcePreset {
     }
 }
 
-fn dynamics_summary(d: &DynamicsParamSet, live_r: f64) -> String {
+fn dynamics_summary(d: &DynamicsParamSet) -> String {
     let symbol = match d.mode.value() {
         DynamicsModeParam::DownwardCompression => "C-",
         DynamicsModeParam::UpwardCompression => "C+",
@@ -1188,10 +1481,16 @@ fn dynamics_summary(d: &DynamicsParamSet, live_r: f64) -> String {
         d.release.value(),
         preset
     );
-    if live_r.abs() >= 0.05 {
-        out.push_str(&format!(" {:+.1} dB", -live_r));
+    if d.feedback.value() && d.has_own_band() {
+        out.push_str(" FB");
     }
     out
+}
+
+/// Right-aligned live gain-change label for an instance card. `reduction_db` follows the core
+/// sign convention (positive = cut), while the UI shows the resulting gain change.
+fn live_gain_label(reduction_db: f64) -> Option<String> {
+    (reduction_db.abs() >= 0.05).then(|| format!("{:+.1} dB", -reduction_db))
 }
 
 /// Move `slot` to the end of the persisted instance order.
@@ -1265,11 +1564,11 @@ mod tests {
     }
 
     #[test]
-    fn dynamics_summary_shows_signed_gain_change() {
-        let d = DynamicsParamSet::new(0, 0);
+    fn live_gain_label_shows_signed_gain_change() {
         // A downward compressor's positive reduction is a negative gain change.
-        assert!(dynamics_summary(&d, 6.0).contains("-6.0 dB"));
+        assert_eq!(live_gain_label(6.0).as_deref(), Some("-6.0 dB"));
         // Upward/boost reduction is negative, so the displayed gain change is positive.
-        assert!(dynamics_summary(&d, -3.0).contains("+3.0 dB"));
+        assert_eq!(live_gain_label(-3.0).as_deref(), Some("+3.0 dB"));
+        assert_eq!(live_gain_label(0.01), None);
     }
 }

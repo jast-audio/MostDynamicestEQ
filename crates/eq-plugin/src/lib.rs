@@ -180,7 +180,20 @@ impl BandSlot {
         let dry = x;
         let u = self.sat.pre[ch].process(x, &sat.pre);
         let filtered = self.processor.process(ch, u);
-        let effect = filtered - u;
+        self.finish_sample(ch, dry, filtered - u, sat, mix)
+    }
+
+    /// Mix a band's dry signal (delayed to match the oversampling latency) with its effect
+    /// signal and post-saturation.
+    #[inline]
+    fn finish_sample(
+        &mut self,
+        ch: usize,
+        dry: f64,
+        effect: f64,
+        sat: &SatBandSnap,
+        mix: f64,
+    ) -> f64 {
         let x_del = match &mut self.dry_delay {
             Some(d) => d[ch].process(dry),
             None => dry,
@@ -216,12 +229,7 @@ impl BandSlot {
             Some(filters) => filters[ch].process(u, value),
             None => u,
         };
-        let effect = filtered - u;
-        let x_del = match &mut self.dry_delay {
-            Some(d) => d[ch].process(dry),
-            None => dry,
-        };
-        dry_effect_sum(x_del, effect, mix, &mut self.sat.post[ch], &sat.post)
+        self.finish_sample(ch, dry, filtered - u, sat, mix)
     }
 
     /// Bring the dynamics instances in line with the current controls. Returns whether the band's
@@ -368,18 +376,15 @@ impl Default for EqPlugin {
 
 impl EqPlugin {
     fn publish_reductions(&self, run: &[BandRun; NUM_BANDS]) {
-        for i in 0..NUM_BANDS {
+        for (i, band_run) in run.iter().enumerate() {
             for instance in 0..MAX_DYN_INSTANCES {
-                let r = match run[i] {
-                    BandRun::Dynamic { .. } => self.bands[i]
-                        .dynamics
-                        .instance_reduction_db(instance)
-                        .unwrap_or(0.0),
-                    _ => self
-                        .linear
-                        .instance_reduction_db(i, instance)
-                        .unwrap_or(0.0),
-                };
+                let r = match band_run {
+                    BandRun::Dynamic { .. } => {
+                        self.bands[i].dynamics.instance_reduction_db(instance)
+                    }
+                    _ => self.linear.instance_reduction_db(i, instance),
+                }
+                .unwrap_or(0.0);
                 self.live_reduction_bits[i * MAX_DYN_INSTANCES + instance]
                     .store((r as f32).to_bits(), Ordering::Relaxed);
             }
@@ -390,6 +395,194 @@ impl EqPlugin {
         for a in self.live_reduction_bits.iter() {
             a.store(0, Ordering::Relaxed);
         }
+    }
+
+    /// Reset everything that belongs to the playing bands rather than to the sample rate or the
+    /// host transport (shared by `activate` and `reset`).
+    fn reset_bands(&mut self) {
+        for band in &mut self.bands {
+            band.reset_all();
+        }
+        self.sources.reset();
+        self.idle_ready = false;
+        self.audition_iir = None;
+        self.audition_fir = None;
+    }
+
+    /// Publish `reference` as the plugin's reported latency when it changed since the last block.
+    /// Returns the latency in samples clamped to `u32`.
+    fn report_latency(&mut self, context: &mut impl ProcessContext<Self>, reference: usize) -> u32 {
+        let latency = reference.min(u32::MAX as usize) as u32;
+        if latency != self.last_reported_latency {
+            context.set_latency_samples(latency);
+            self.last_reported_latency = latency;
+        }
+        self.latency_bits.store(latency, Ordering::Relaxed);
+        latency
+    }
+
+    /// Resolve the listening mode into the soloed band (if any) and whether delta is active.
+    fn solo_and_delta(&self, listen: ListenMode) -> (Option<usize>, bool) {
+        match listen {
+            ListenMode::Solo(band) | ListenMode::SoloDelta(band) => {
+                let idx = band as usize;
+                let valid = idx < NUM_BANDS && self.params.bands[idx].is_enabled();
+                (
+                    valid.then_some(idx),
+                    matches!(listen, ListenMode::SoloDelta(_)),
+                )
+            }
+            ListenMode::Delta => (None, true),
+            _ => (None, false),
+        }
+    }
+
+    /// Sync the minimum-phase band slots and compute the per-band processing plan for a block.
+    /// Bands bypassed by Solo are masked out of `inputs`.
+    fn sync_bands(
+        &mut self,
+        inputs: &mut [BandInput; NUM_BANDS],
+        fs: f64,
+        solo_band: Option<usize>,
+    ) -> ([BandRun; NUM_BANDS], [usize; NUM_BANDS], usize) {
+        let mut run = [BandRun::Off; NUM_BANDS];
+        let mut prefix_latency = [0usize; NUM_BANDS];
+        let mut min_phase_latency = 0usize;
+        for i in 0..NUM_BANDS {
+            let input = &mut inputs[i];
+            let enabled = input.enabled && solo_band.is_none_or(|s| s == i);
+            input.enabled = enabled;
+            let core = input.core;
+            prefix_latency[i] = min_phase_latency;
+            let slot = &mut self.bands[i];
+            if enabled && input.phase == PhaseMode::Linear {
+                // Linear-phase bands are handled by the FIR engine below, never by the IIR slot.
+                slot.sync(false, &core, fs);
+                slot.sync_dynamics(false, &input.snap, &core, fs);
+                slot.sync_sat(false, &input.sat);
+                run[i] = BandRun::Off;
+                continue;
+            }
+            let active = slot.sync(enabled, &core, fs);
+            let dynamic = slot.sync_dynamics(active, &input.snap, &core, fs);
+            let band_latency = slot.sync_sat(active, &input.sat);
+            if active {
+                min_phase_latency += band_latency;
+            }
+            run[i] = if !active {
+                BandRun::Off
+            } else if dynamic {
+                BandRun::Dynamic {
+                    kind: core.kind,
+                    static_value: core.gain_db,
+                }
+            } else {
+                BandRun::Static
+            };
+        }
+        (run, prefix_latency, min_phase_latency)
+    }
+
+    /// Audition (headphones): output only the focused band's isolated contribution. Dynamics and
+    /// saturation are disabled; the filter follows the band's phase mode (min-phase IIR or a
+    /// separate zero-phase FIR design). Returns `Some` when audition handled the block.
+    fn process_audition(
+        &mut self,
+        listen: ListenMode,
+        channels: &mut [&mut [f32]],
+        num_channels: usize,
+        samples: usize,
+        analyzer_on: bool,
+        context: &mut impl ProcessContext<Self>,
+    ) -> Option<ProcessStatus> {
+        let audition = match listen {
+            ListenMode::Audition(band) if (band as usize) < NUM_BANDS => {
+                let b = &self.params.bands[band as usize];
+                let core = b.to_core();
+                (b.is_enabled() && core.kind != BandKind::Tilt)
+                    .then(|| (core, b.phase().to_core(), b.kernel().to_core()))
+            }
+            _ => None,
+        };
+        let Some((core, phase, kernel)) = audition else {
+            self.audition_delay.deactivate();
+            return None;
+        };
+        if self.params.bypass.value() {
+            return Some(self.finish_passthrough(analyzer_on, channels, num_channels, samples));
+        }
+        let fs = self.sample_rate;
+        let filter_latency = match phase {
+            PhaseMode::Minimum => {
+                let design = audition_design(&core, fs).expect("non-tilt audition band");
+                match self.audition_iir.as_mut() {
+                    Some((key, proc_)) => {
+                        if *key != core {
+                            proc_.set_design_preserving_state(design);
+                            *key = core;
+                        }
+                    }
+                    None => self.audition_iir = Some((core, BandProcessor::new(design))),
+                }
+                0usize
+            }
+            PhaseMode::Linear => {
+                let half = kernel.half_length_for(fs);
+                let rebuild_kernel = |core: &CoreBandParams| {
+                    let design = audition_design(core, fs).expect("non-tilt audition band");
+                    design_magnitude_fir(half, fs, |fq| {
+                        10f64.powf(design.response_db(fq, fs) / 20.0)
+                    })
+                };
+                match self.audition_fir.as_mut() {
+                    Some((key, kp, conv)) if *kp == kernel && conv.half() == half => {
+                        if *key != core {
+                            let k = rebuild_kernel(&core);
+                            conv.set_kernel(&k);
+                            *key = core;
+                        }
+                    }
+                    _ => {
+                        let k = rebuild_kernel(&core);
+                        self.audition_fir = Some((core, kernel, StereoConvolver::new(&k, HOP)));
+                    }
+                }
+                self.audition_fir
+                    .as_ref()
+                    .map_or(0, |(_, _, conv)| conv.latency_samples())
+            }
+        };
+        // Keep the reported latency at the full-chain value and pad the audition output up to
+        // it, so toggling audition never changes host latency (which would restart the plugin).
+        let reference = self.reference_latency(fs);
+        let extra_delay = reference.saturating_sub(filter_latency);
+        self.report_latency(context, reference);
+        let delay = self.audition_delay.activate(extra_delay);
+        match phase {
+            PhaseMode::Minimum => {
+                if let Some((_, proc_)) = self.audition_iir.as_mut() {
+                    render_filter(
+                        channels,
+                        num_channels,
+                        samples,
+                        |ch, x| proc_.process(ch, x),
+                        delay,
+                    );
+                }
+            }
+            PhaseMode::Linear => {
+                if let Some((_, _, conv)) = self.audition_fir.as_mut() {
+                    render_filter(
+                        channels,
+                        num_channels,
+                        samples,
+                        |ch, x| conv.process(ch, x),
+                        delay,
+                    );
+                }
+            }
+        }
+        Some(self.finish_passthrough(analyzer_on, channels, num_channels, samples))
     }
 
     /// Early exit for blocks that pass the audio through untouched (bypass, no active bands):
@@ -509,14 +702,8 @@ impl Plugin for EqPlugin {
         self.sample_rate_bits
             .store(buffer_config.sample_rate.to_bits(), Ordering::Relaxed);
         self.linear.set_sample_rate(self.sample_rate);
-        for band in &mut self.bands {
-            band.reset_all();
-        }
-        self.sources.reset();
+        self.reset_bands();
         self.delta_delay.clear();
-        self.idle_ready = false;
-        self.audition_iir = None;
-        self.audition_fir = None;
         self.audition_delay.clear();
         self.solo_delay.clear();
         self.analyzer.input.clear();
@@ -536,15 +723,9 @@ impl Plugin for EqPlugin {
     }
 
     fn reset(&mut self) {
-        for band in &mut self.bands {
-            band.reset_all();
-        }
+        self.reset_bands();
         self.linear.reset();
-        self.sources.reset();
         self.delta_delay.reset();
-        self.idle_ready = false;
-        self.audition_iir = None;
-        self.audition_fir = None;
         self.audition_delay.reset();
         self.solo_delay.reset();
     }
@@ -576,117 +757,21 @@ impl Plugin for EqPlugin {
 
         // Transient listening mode (not a host parameter), read once per block.
         let listen = self.audition.get();
-        // Audition (headphones): output only the focused band's isolated contribution. Dynamics
-        // and saturation are disabled; the filter follows the band's phase mode (min-phase IIR or
-        // a separate zero-phase FIR design).
-        let audition = match listen {
-            ListenMode::Audition(band) if (band as usize) < NUM_BANDS => {
-                let b = &self.params.bands[band as usize];
-                let core = b.to_core();
-                (b.is_enabled() && core.kind != BandKind::Tilt)
-                    .then(|| (core, b.phase().to_core(), b.kernel().to_core()))
-            }
-            _ => None,
-        };
-        if let Some((core, phase, kernel)) = audition {
-            if self.params.bypass.value() {
-                return self.finish_passthrough(analyzer_on, channels, num_channels, samples);
-            }
-            let fs = self.sample_rate;
-            let filter_latency = match phase {
-                PhaseMode::Minimum => {
-                    let design = audition_design(&core, fs).expect("non-tilt audition band");
-                    match self.audition_iir.as_mut() {
-                        Some((key, proc_)) => {
-                            if *key != core {
-                                proc_.set_design_preserving_state(design);
-                                *key = core;
-                            }
-                        }
-                        None => self.audition_iir = Some((core, BandProcessor::new(design))),
-                    }
-                    0usize
-                }
-                PhaseMode::Linear => {
-                    let half = kernel.half_length_for(fs);
-                    let rebuild_kernel = |core: &CoreBandParams| {
-                        let design = audition_design(core, fs).expect("non-tilt audition band");
-                        design_magnitude_fir(half, fs, |fq| {
-                            10f64.powf(design.response_db(fq, fs) / 20.0)
-                        })
-                    };
-                    match self.audition_fir.as_mut() {
-                        Some((key, kp, conv)) if *kp == kernel && conv.half() == half => {
-                            if *key != core {
-                                let k = rebuild_kernel(&core);
-                                conv.set_kernel(&k);
-                                *key = core;
-                            }
-                        }
-                        _ => {
-                            let k = rebuild_kernel(&core);
-                            self.audition_fir = Some((core, kernel, StereoConvolver::new(&k, HOP)));
-                        }
-                    }
-                    self.audition_fir
-                        .as_ref()
-                        .map_or(0, |(_, _, conv)| conv.latency_samples())
-                }
-            };
-            // Keep the reported latency at the full-chain value and pad the audition output up to
-            // it, so toggling audition never changes host latency (which would restart the plugin).
-            let reference = self.reference_latency(fs);
-            let extra_delay = reference.saturating_sub(filter_latency);
-            let delay = self.audition_delay.activate(extra_delay);
-            let latency_u32 = reference.min(u32::MAX as usize) as u32;
-            if latency_u32 != self.last_reported_latency {
-                context.set_latency_samples(latency_u32);
-                self.last_reported_latency = latency_u32;
-            }
-            self.latency_bits.store(latency_u32, Ordering::Relaxed);
-            match phase {
-                PhaseMode::Minimum => {
-                    if let Some((_, proc_)) = self.audition_iir.as_mut() {
-                        render_filter(
-                            channels,
-                            num_channels,
-                            samples,
-                            |ch, x| proc_.process(ch, x),
-                            delay,
-                        );
-                    }
-                }
-                PhaseMode::Linear => {
-                    if let Some((_, _, conv)) = self.audition_fir.as_mut() {
-                        render_filter(
-                            channels,
-                            num_channels,
-                            samples,
-                            |ch, x| conv.process(ch, x),
-                            delay,
-                        );
-                    }
-                }
-            }
-            return self.finish_passthrough(analyzer_on, channels, num_channels, samples);
+        if let Some(status) = self.process_audition(
+            listen,
+            channels,
+            num_channels,
+            samples,
+            analyzer_on,
+            context,
+        ) {
+            return status;
         }
-        self.audition_delay.deactivate();
 
         // Transient listening modes: solo bypasses every other band, delta subtracts the
         // latency-aligned plugin input from the output; SoloDelta is both (the soloed band's
         // added signal). A soloed band only takes effect while it is enabled.
-        let (solo_band, delta_on) = match listen {
-            ListenMode::Solo(band) | ListenMode::SoloDelta(band) => {
-                let idx = band as usize;
-                let valid = idx < NUM_BANDS && self.params.bands[idx].is_enabled();
-                (
-                    valid.then_some(idx),
-                    matches!(listen, ListenMode::SoloDelta(_)),
-                )
-            }
-            ListenMode::Delta => (None, true),
-            _ => (None, false),
-        };
+        let (solo_band, delta_on) = self.solo_and_delta(listen);
 
         // Completely empty instance: once the engines have been synced to idle, skip the whole
         // per-block snapshot/sync path (the editor's parameter polling keeps bands enabled flags
@@ -707,50 +792,11 @@ impl Plugin for EqPlugin {
         // and pad the soloed output by the difference (keeps host PDC stable; no restart loop).
         // Computed before masking Solo-bypassed bands.
         let reference = snapshot_latency(&inputs, fs);
-        let mut run = [BandRun::Off; NUM_BANDS];
-        let mut prefix_latency = [0usize; NUM_BANDS];
-        let mut min_phase_latency = 0usize;
-        for i in 0..NUM_BANDS {
-            let input = &mut inputs[i];
-            let enabled = input.enabled && solo_band.is_none_or(|s| s == i);
-            input.enabled = enabled;
-            let core = input.core;
-            prefix_latency[i] = min_phase_latency;
-            let slot = &mut self.bands[i];
-            if enabled && input.phase == PhaseMode::Linear {
-                // Linear-phase bands are handled by the FIR engine below, never by the IIR slot.
-                slot.sync(false, &core, fs);
-                slot.sync_dynamics(false, &input.snap, &core, fs);
-                slot.sync_sat(false, &input.sat);
-                run[i] = BandRun::Off;
-                continue;
-            }
-            let active = slot.sync(enabled, &core, fs);
-            let dynamic = slot.sync_dynamics(active, &input.snap, &core, fs);
-            let band_latency = slot.sync_sat(active, &input.sat);
-            if active {
-                min_phase_latency += band_latency;
-            }
-            run[i] = if !active {
-                BandRun::Off
-            } else if dynamic {
-                BandRun::Dynamic {
-                    kind: core.kind,
-                    static_value: core.gain_db,
-                }
-            } else {
-                BandRun::Static
-            };
-        }
+        let (run, prefix_latency, min_phase_latency) = self.sync_bands(&mut inputs, fs, solo_band);
 
         let linear_latency = self.linear.sync(&inputs);
         let path_latency = min_phase_latency + linear_latency;
-        let latency = reference.min(u32::MAX as usize) as u32;
-        if latency != self.last_reported_latency {
-            context.set_latency_samples(latency);
-            self.last_reported_latency = latency;
-        }
-        self.latency_bits.store(latency, Ordering::Relaxed);
+        let latency = self.report_latency(context, reference);
         let extra_delay = reference.saturating_sub(path_latency);
         if extra_delay > 0 {
             self.solo_delay.activate(extra_delay);

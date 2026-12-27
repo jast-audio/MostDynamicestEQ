@@ -4,7 +4,8 @@
 use std::sync::atomic::Ordering;
 
 use egui::Color32;
-use eq_core::params::TILT_MAX_GAIN_DB;
+use eq_core::dynamics::{SidechainEqBand, SidechainEqChain, SC_EQ_MAX_BANDS};
+use eq_core::params::{F_MAX, F_MIN, GAIN_MAX_DB, NEUTRAL_Q, Q_MAX, Q_MIN, TILT_MAX_GAIN_DB};
 use eq_core::BandKind;
 use nice_plug::context::gui::{GuiContext, ParamSetter};
 
@@ -13,14 +14,14 @@ use super::widgets::{
     attach_value_context_menu, chevron_button, choice_row, choices, compact_button_spacing,
     compact_label, compact_param_field, headphones_button, label_cell, reset_dynamics_instance,
     set_bool, set_enum, set_f32, slider_row, slider_row_with_range, step_arrow, step_slope,
-    toggle_button, trash_button, Precision,
+    toggle_button, trash_button, value_slider_row, Precision,
 };
-use super::{EqUi, SettingsTab};
+use super::{EqUi, SettingsTab, SidechainEqTarget};
 use crate::params::{
-    sc_band_source, BandKindParam, BandParamSet, DetectorParam, DynamicsModeParam,
+    sc_band_source, sc_eq_supported, BandKindParam, BandParamSet, DetectorParam, DynamicsModeParam,
     DynamicsParamSet, KernelPresetParam, OversampleParam, PhaseModeParam, SaturationKindParam,
     ScEntry, ScSection, ScSourcePreset, ShapeParam, WeightingParam, MAX_DYN_INSTANCES, NUM_BANDS,
-    NUM_SC_SOURCES, SC_SRC_EXT, SC_SRC_FULL, SC_SRC_FULL_EQ, SC_SRC_OWN,
+    NUM_SC_SOURCES, SC_BAND_BASE, SC_SRC_EXT, SC_SRC_FULL, SC_SRC_OWN,
 };
 
 fn fmt_freq(f: f64) -> String {
@@ -228,6 +229,16 @@ impl EqUi {
         // unchanged.
         ui.spacing_mut().button_padding.x *= 0.5;
         let setter = gui_context.param_setter();
+        if let Some(target) = self.sidechain_eq_editor {
+            egui::ScrollArea::vertical()
+                .id_salt("sidechain_eq_editor_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    self.draw_sidechain_eq_editor(ui, target);
+                });
+            return;
+        }
         let removed = self.draw_band_header(ui, &setter);
         if self.band_list_fixed {
             let max_height = (ui.available_height() * 0.6).max(140.0);
@@ -669,6 +680,9 @@ impl EqUi {
         source: usize,
         show_weight: bool,
         caption: Option<&str>,
+        band_idx: usize,
+        slot: usize,
+        open_target: &mut Option<SidechainEqTarget>,
     ) {
         let mut e = b.sc_entry(section, source);
         let feedback_toggle = |ui: &mut egui::Ui| {
@@ -764,6 +778,35 @@ impl EqUi {
             e.weighting = w;
             b.set_sc_entry(section, source, e);
         }
+        if sc_eq_supported(source) {
+            let chain = b.sc_eq(section, source);
+            ui.horizontal(|ui| {
+                if ui
+                    .button("Sidechain EQ...")
+                    .on_hover_text(
+                        "Edit the minimum-phase filter chain applied to this source before weighting and detection",
+                    )
+                    .clicked()
+                {
+                    *open_target = Some(SidechainEqTarget {
+                        band: band_idx,
+                        instance: slot,
+                        section,
+                        source,
+                    });
+                }
+                if !chain.is_empty() {
+                    let bands = chain.len as usize;
+                    ui.small(format!("{bands} band{}", if bands == 1 { "" } else { "s" }));
+                    if trash_button(ui)
+                        .on_hover_text("Delete the whole sidechain EQ chain")
+                        .clicked()
+                    {
+                        b.set_sc_eq(section, source, &SidechainEqChain::default());
+                    }
+                }
+            });
+        }
     }
 
     fn add_sc_source(b: &DynamicsParamSet, section: ScSection, source: usize) {
@@ -791,7 +834,6 @@ impl EqUi {
             for (label, source) in [
                 ("This band", SC_SRC_OWN),
                 ("Fullband", SC_SRC_FULL),
-                ("Sum of bands", SC_SRC_FULL_EQ),
                 ("External sidechain", SC_SRC_EXT),
             ] {
                 let taken = b.sc_entry(section, source).present;
@@ -825,6 +867,7 @@ impl EqUi {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_sc_section(
         ui: &mut egui::Ui,
         setter: &ParamSetter,
@@ -833,6 +876,9 @@ impl EqUi {
         title: &str,
         band_labels: &[String],
         available_bands: &[(usize, String)],
+        band_idx: usize,
+        slot: usize,
+        open_target: &mut Option<SidechainEqTarget>,
     ) {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(title).strong());
@@ -861,16 +907,10 @@ impl EqUi {
         let show_weight = sources.len() > 1;
         for s in sources {
             let mut e = b.sc_entry(section, s);
-            let label = if s < 4 {
-                [
-                    "This band",
-                    "Fullband",
-                    "Sum of bands",
-                    "External sidechain",
-                ][s]
-                    .to_owned()
+            let label = if s < SC_BAND_BASE {
+                ["This band", "Fullband", "External sidechain"][s].to_owned()
             } else {
-                band_labels[s - 4].clone()
+                band_labels[s - SC_BAND_BASE].clone()
             };
             ui.horizontal(|ui| {
                 if ui
@@ -913,6 +953,9 @@ impl EqUi {
                                 s,
                                 show_weight,
                                 None,
+                                band_idx,
+                                slot,
+                                open_target,
                             );
                         });
                 });
@@ -1106,6 +1149,12 @@ impl EqUi {
                     let d = &self.params.bands[i].dynamics[slot];
                     reset_dynamics_instance(setter, d, i, slot);
                     self.sidechain_custom[i][slot] = false;
+                    if self
+                        .sidechain_eq_editor
+                        .is_some_and(|target| target.band == i && target.instance == slot)
+                    {
+                        self.sidechain_eq_editor = None;
+                    }
                 }
                 DynCardAction::None => {}
             }
@@ -1123,11 +1172,13 @@ impl EqUi {
         band_labels: &[String],
         available_bands: &[(usize, String)],
     ) {
-        let b = &self.params.bands[band_idx].dynamics[slot];
+        let params = self.params.clone();
+        let b = &params.bands[band_idx].dynamics[slot];
         if !b.on.value() {
             ui.small("Instance bypassed.");
             return;
         }
+        let mut open_target: Option<SidechainEqTarget> = None;
 
         // Mode: Compress / Expand plus an Upwards toggle.
         let mode = b.mode.value();
@@ -1349,7 +1400,18 @@ impl EqUi {
                     ),
                 };
                 ui.add_space(3.0);
-                Self::draw_contributor_settings(ui, setter, b, section, src, false, Some(label));
+                Self::draw_contributor_settings(
+                    ui,
+                    setter,
+                    b,
+                    section,
+                    src,
+                    false,
+                    Some(label),
+                    band_idx,
+                    slot,
+                    &mut open_target,
+                );
             }
             ScSourcePreset::Rel | ScSourcePreset::RelExt => {
                 let (rel_src, rel_label) = if source == ScSourcePreset::Rel {
@@ -1366,6 +1428,9 @@ impl EqUi {
                     SC_SRC_OWN,
                     false,
                     Some("Band (additive)"),
+                    band_idx,
+                    slot,
+                    &mut open_target,
                 );
                 ui.add_space(3.0);
                 Self::draw_contributor_settings(
@@ -1376,6 +1441,9 @@ impl EqUi {
                     rel_src,
                     false,
                     Some(rel_label),
+                    band_idx,
+                    slot,
+                    &mut open_target,
                 );
             }
             ScSourcePreset::Custom => {
@@ -1388,6 +1456,9 @@ impl EqUi {
                     "Additive",
                     band_labels,
                     available_bands,
+                    band_idx,
+                    slot,
+                    &mut open_target,
                 );
                 ui.add_space(4.0);
                 Self::draw_sc_section(
@@ -1398,6 +1469,9 @@ impl EqUi {
                     "Relative to",
                     band_labels,
                     available_bands,
+                    band_idx,
+                    slot,
+                    &mut open_target,
                 );
             }
         }
@@ -1426,6 +1500,257 @@ impl EqUi {
                     60.0,
                 );
             });
+        }
+        if let Some(target) = open_target {
+            self.sidechain_eq_editor = Some(target);
+            self.sidechain_eq_selected = 0;
+        }
+    }
+
+    /// Trimmed editor for one contributor's persisted minimum-phase sidechain EQ chain.
+    fn draw_sidechain_eq_editor(&mut self, ui: &mut egui::Ui, target: SidechainEqTarget) {
+        let params = self.params.clone();
+        let dyn_params = &params.bands[target.band].dynamics[target.instance];
+        let mut chain = dyn_params.sc_eq(target.section, target.source);
+        let mut changed = false;
+
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Sidechain EQ")
+                    .strong()
+                    .size(16.0)
+                    .color(band_color(target.band)),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Close").clicked() {
+                    self.sidechain_eq_editor = None;
+                }
+            });
+        });
+        let source_label = if target.source == SC_SRC_FULL {
+            "Fullband (wideband)"
+        } else {
+            "External sidechain"
+        };
+        let section_label = match target.section {
+            ScSection::Additive => "Additive",
+            ScSection::Relative => "Relative to",
+        };
+        ui.small(format!(
+            "B{} D{} · {source_label} · {section_label}",
+            target.band + 1,
+            target.instance + 1
+        ));
+        ui.add_space(6.0);
+
+        ui.horizontal(|ui| {
+            if toggle_button(ui, chain.enabled, "Enabled")
+                .on_hover_text("Bypass or enable this sidechain EQ chain")
+                .clicked()
+            {
+                chain.enabled = !chain.enabled;
+                changed = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let can_add = (chain.len as usize) < SC_EQ_MAX_BANDS;
+                let add = ui.add_enabled(can_add, egui::Button::new("+ Add band"));
+                let add = if can_add {
+                    add.on_hover_text("Add a band to the sidechain EQ chain")
+                } else {
+                    add.on_disabled_hover_text(format!(
+                        "Maximum of {SC_EQ_MAX_BANDS} sidechain EQ bands"
+                    ))
+                };
+                if add.clicked() {
+                    let idx = chain.len as usize;
+                    chain.bands[idx] = SidechainEqBand::new(BandKind::Bell, 1000.0);
+                    chain.len += 1;
+                    self.sidechain_eq_selected = idx;
+                    changed = true;
+                }
+            });
+        });
+        ui.small("Applied to the source before weighting and detection. Minimum phase only.");
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        if chain.is_empty() {
+            ui.small("No sidechain EQ bands. The raw source is detected unchanged.");
+            if changed {
+                dyn_params.set_sc_eq(target.section, target.source, &chain);
+            }
+            return;
+        }
+
+        let band_count = chain.len as usize;
+        if self.sidechain_eq_selected >= band_count {
+            self.sidechain_eq_selected = band_count - 1;
+        }
+
+        // Chain list: select a band, remove individual bands with the shared red trash button.
+        let mut remove_idx: Option<usize> = None;
+        for (idx, &b) in chain.bands.iter().enumerate().take(band_count) {
+            let core = b.to_band_params();
+            let summary = format!(
+                "{} {} · {} · {:+.2} dB",
+                idx + 1,
+                BandKindParam::from_core(b.kind).short_label(),
+                fmt_freq(core.freq),
+                core.gain_db
+            );
+            ui.horizontal(|ui| {
+                if toggle_button(ui, self.sidechain_eq_selected == idx, &summary).clicked() {
+                    self.sidechain_eq_selected = idx;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if trash_button(ui)
+                        .on_hover_text("Remove sidechain EQ band")
+                        .clicked()
+                    {
+                        remove_idx = Some(idx);
+                    }
+                });
+            });
+        }
+        if let Some(idx) = remove_idx {
+            for j in idx..band_count - 1 {
+                chain.bands[j] = chain.bands[j + 1];
+            }
+            chain.bands[band_count - 1] = SidechainEqBand::default();
+            chain.len = (band_count - 1) as u8;
+            self.sidechain_eq_selected = self
+                .sidechain_eq_selected
+                .min(chain.len.saturating_sub(1) as usize);
+            changed = true;
+        }
+
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        if chain.len > 0 {
+            let sel = self.sidechain_eq_selected.min(chain.len as usize - 1);
+            let mut band = chain.bands[sel];
+
+            let kind_options = choices(
+                BandKindParam::ALL,
+                BandKindParam::short_label,
+                BandKindParam::label,
+            );
+            if let Some(kind) = choice_row(
+                ui,
+                "Type",
+                BandKindParam::from_core(band.kind),
+                &kind_options,
+            ) {
+                band.kind = kind.to_core();
+                band = band.clamped();
+            }
+            let kind = band.kind;
+
+            value_slider_row(
+                ui,
+                "Frequency",
+                " Hz",
+                Precision::General,
+                "",
+                band.freq,
+                F_MIN as f32,
+                F_MAX as f32,
+                true,
+                1000.0,
+                |v| band.freq = v,
+            );
+
+            if kind.uses_tilt() {
+                value_slider_row(
+                    ui,
+                    "Tilt",
+                    " dB",
+                    Precision::General,
+                    "",
+                    band.gain_db,
+                    -(TILT_MAX_GAIN_DB as f32),
+                    TILT_MAX_GAIN_DB as f32,
+                    false,
+                    0.0,
+                    |v| band.gain_db = v,
+                );
+            } else if kind.uses_gain() {
+                value_slider_row(
+                    ui,
+                    "Gain",
+                    " dB",
+                    Precision::General,
+                    "",
+                    band.gain_db,
+                    -(GAIN_MAX_DB as f32),
+                    GAIN_MAX_DB as f32,
+                    false,
+                    0.0,
+                    |v| band.gain_db = v,
+                );
+            }
+
+            if q_control_visible(kind, band.order as i32) {
+                value_slider_row(
+                    ui,
+                    "Q",
+                    "",
+                    Precision::Q,
+                    "Q / resonance. 0.707 is neutral for LP/HP and shelves; controls width/resonance for bell and tilt",
+                    band.q,
+                    Q_MIN as f32,
+                    Q_MAX as f32,
+                    true,
+                    NEUTRAL_Q as f32,
+                    |v| band.q = v,
+                );
+            }
+
+            if kind.uses_slope() {
+                let options = kind.slope_options();
+                let current = band.order as f64 * 6.0;
+                let mut chosen = current;
+                ui.horizontal(|ui| {
+                    label_cell(ui, "Slope");
+                    if step_arrow(ui, "?", "Previous slope") {
+                        chosen = step_slope(&options, current, -1);
+                    }
+                    egui::ComboBox::from_id_salt((
+                        "sc_eq_slope",
+                        target.band,
+                        target.instance,
+                        target.section,
+                        target.source,
+                        sel,
+                    ))
+                    .selected_text(format!("{:.0} dB/oct", current))
+                    .width(100.0)
+                    .show_ui(ui, |ui| {
+                        for s in &options {
+                            ui.selectable_value(&mut chosen, *s, format!("{s:.0} dB/oct"));
+                        }
+                    });
+                    if step_arrow(ui, "?", "Next slope") {
+                        chosen = step_slope(&options, current, 1);
+                    }
+                });
+                if (chosen - current).abs() > 1e-6 {
+                    band.order = (chosen / 6.0).round() as u8;
+                }
+            }
+
+            let band = band.clamped();
+            if band != chain.bands[sel] {
+                chain.bands[sel] = band;
+                changed = true;
+            }
+        }
+
+        if changed {
+            dyn_params.set_sc_eq(target.section, target.source, &chain);
         }
     }
 

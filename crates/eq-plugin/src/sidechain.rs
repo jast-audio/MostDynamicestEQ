@@ -4,7 +4,6 @@
 //! common timeline, never from another band's dynamics output or post-saturation:
 //! * fullband input: plugin input;
 //! * other-band source: audition-style normalized isolated static contribution of that band;
-//! * fullband EQ output: static, dynamics/saturation-free cascade of all enabled band filters;
 //! * external sidechain: auxiliary input.
 //!
 //! Each source is written into a fixed history ring so any consumer can read it delayed to its
@@ -15,9 +14,7 @@ use eq_core::{
 };
 
 use crate::linear_phase::BandInput;
-use crate::params::{
-    NUM_BANDS, NUM_SC_SOURCES, SC_BAND_BASE, SC_SRC_EXT, SC_SRC_FULL, SC_SRC_FULL_EQ, SC_SRC_OWN,
-};
+use crate::params::{NUM_BANDS, NUM_SC_SOURCES, SC_BAND_BASE, SC_SRC_EXT, SC_SRC_FULL, SC_SRC_OWN};
 
 /// Per-channel source history ring length. Covers worst-case upstream saturation latency.
 pub const SOURCE_HIST_LEN: usize = 4096;
@@ -73,14 +70,11 @@ pub struct SidechainSourceBank {
     pos: [usize; 2],
     full_hist: Vec<f64>,
     ext_hist: Vec<f64>,
-    full_eq_hist: Vec<f64>,
     /// `(channel * NUM_BANDS + band) * SOURCE_HIST_LEN + pos`
     band_hist: Vec<f64>,
     band_taps: Vec<Option<Tap>>,
     band_needed: [bool; NUM_BANDS],
     band_enabled: [bool; NUM_BANDS],
-    full_eq_taps: Vec<Option<Tap>>,
-    full_eq_needed: bool,
     any_band_needed: bool,
 }
 
@@ -90,13 +84,10 @@ impl SidechainSourceBank {
             pos: [0; 2],
             full_hist: vec![0.0; 2 * SOURCE_HIST_LEN],
             ext_hist: vec![0.0; 2 * SOURCE_HIST_LEN],
-            full_eq_hist: vec![0.0; 2 * SOURCE_HIST_LEN],
             band_hist: vec![0.0; 2 * NUM_BANDS * SOURCE_HIST_LEN],
             band_taps: (0..NUM_BANDS).map(|_| None).collect(),
             band_needed: [false; NUM_BANDS],
             band_enabled: [false; NUM_BANDS],
-            full_eq_taps: (0..NUM_BANDS).map(|_| None).collect(),
-            full_eq_needed: false,
             any_band_needed: false,
         }
     }
@@ -105,20 +96,16 @@ impl SidechainSourceBank {
         self.pos = [0; 2];
         self.full_hist.fill(0.0);
         self.ext_hist.fill(0.0);
-        self.full_eq_hist.fill(0.0);
         self.band_hist.fill(0.0);
         self.band_taps.iter_mut().for_each(|t| *t = None);
-        self.full_eq_taps.iter_mut().for_each(|t| *t = None);
         self.band_needed = [false; NUM_BANDS];
         self.band_enabled = [false; NUM_BANDS];
-        self.full_eq_needed = false;
         self.any_band_needed = false;
     }
 
     /// Update referenced sources and their static designs for this block.
     pub fn sync(&mut self, inputs: &[BandInput; NUM_BANDS], fs: f64) {
         let mut band_needed = [false; NUM_BANDS];
-        let mut full_eq_needed = false;
         for input in inputs {
             if !(input.enabled && input.dyn_on) {
                 continue;
@@ -133,7 +120,6 @@ impl SidechainSourceBank {
                             continue;
                         }
                         match source {
-                            SC_SRC_FULL_EQ => full_eq_needed = true,
                             SC_SRC_OWN | SC_SRC_FULL | SC_SRC_EXT => {}
                             s if (SC_BAND_BASE..SC_BAND_BASE + NUM_BANDS).contains(&s) => {
                                 band_needed[s - SC_BAND_BASE] = true;
@@ -159,7 +145,6 @@ impl SidechainSourceBank {
         for b in 0..NUM_BANDS {
             self.band_enabled[b] = inputs[b].enabled;
         }
-        self.full_eq_needed = full_eq_needed;
         self.any_band_needed = band_needed.iter().any(|&n| n);
 
         for b in 0..NUM_BANDS {
@@ -167,17 +152,6 @@ impl SidechainSourceBank {
             if band_needed[b] && inputs[b].enabled {
                 let core = inputs[b].core;
                 let design = band_source_design(&core, fs);
-                update_tap(tap, core, design);
-            } else {
-                *tap = None;
-            }
-        }
-
-        for b in 0..NUM_BANDS {
-            let tap = &mut self.full_eq_taps[b];
-            if full_eq_needed && inputs[b].enabled {
-                let core = inputs[b].core;
-                let design = design_band(&core, fs);
                 update_tap(tap, core, design);
             } else {
                 *tap = None;
@@ -191,16 +165,6 @@ impl SidechainSourceBank {
         let p = self.pos[ch];
         self.full_hist[ch * SOURCE_HIST_LEN + p] = full;
         self.ext_hist[ch * SOURCE_HIST_LEN + p] = ext;
-        let eq = if self.full_eq_needed {
-            let mut v = full;
-            for tap in self.full_eq_taps.iter_mut().flatten() {
-                v = tap.procs[ch].process(ch, v);
-            }
-            v
-        } else {
-            0.0
-        };
-        self.full_eq_hist[ch * SOURCE_HIST_LEN + p] = eq;
         if self.any_band_needed {
             for b in 0..NUM_BANDS {
                 if !self.band_needed[b] {
@@ -243,7 +207,6 @@ impl SidechainSourceBank {
         let pos = self.pos[ch];
         out.fill(0.0);
         out[SC_SRC_FULL] = Self::read(&self.full_hist, ch, pos, delay);
-        out[SC_SRC_FULL_EQ] = Self::read(&self.full_eq_hist, ch, pos, delay);
         out[SC_SRC_EXT] = Self::read(&self.ext_hist, ch, pos, delay);
         if self.any_band_needed {
             let d = delay.min(SOURCE_HIST_LEN - 1);
@@ -311,7 +274,7 @@ mod tests {
         consumer.snap.instances[0].on = true;
         consumer.snap.instances[0].rel[SC_BAND_BASE] =
             ScEntry::new(DetectorParam::Rms, 10.0, WeightingParam::None);
-        consumer.snap.instances[0].add[SC_SRC_FULL_EQ] =
+        consumer.snap.instances[0].add[SC_SRC_FULL] =
             ScEntry::new(DetectorParam::Rms, 10.0, WeightingParam::None);
         inputs[1] = consumer;
         let mut bank = SidechainSourceBank::new();
@@ -323,7 +286,6 @@ mod tests {
             bank.fill_sources(0, 0, &mut out);
             assert_eq!(out[SC_SRC_FULL], x);
             if i > 0 {
-                assert!(out[SC_SRC_FULL_EQ].abs() > 0.0);
                 assert!(out[SC_BAND_BASE].abs() > 0.0);
             }
             bank.advance(0);
@@ -335,11 +297,5 @@ mod tests {
         bank.push_sample(0, 1.0, 0.0);
         bank.fill_sources(0, 0, &mut out);
         assert_eq!(out[SC_BAND_BASE], 0.0);
-        // With no enabled bands the static EQ-only wideband path is flat (passes the input).
-        assert!(
-            (out[SC_SRC_FULL_EQ] - 1.0).abs() < 1e-12,
-            "{}",
-            out[SC_SRC_FULL_EQ]
-        );
     }
 }

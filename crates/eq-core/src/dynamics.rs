@@ -22,7 +22,9 @@ use core::f64::consts::PI;
 
 use crate::complex::C;
 use crate::design::{bilinear_stage, AnalogStage, Stage, StageState};
-use crate::params::TILT_MAX_GAIN_DB;
+use crate::params::{BandKind, BandParams, SLOPE_STEP_DB_OCT, TILT_MAX_GAIN_DB};
+use crate::process::BandProcessor;
+use crate::proto::design_band;
 
 /// Levels are floored at this value so the gain computer never sees −∞.
 pub const LEVEL_FLOOR_DB: f64 = -160.0;
@@ -577,7 +579,96 @@ pub enum SidechainRole {
     Relative,
 }
 
-/// One sidechain contributor: a source input plus its own detector and weighting.
+/// Maximum number of bands in one contributor's sidechain EQ chain.
+pub const SC_EQ_MAX_BANDS: usize = 8;
+
+/// One minimum-phase band of a contributor's sidechain EQ chain. Uses the same filter types,
+/// frequency/Q/gain/order ranges as a main EQ band, stored compactly for snapshots.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SidechainEqBand {
+    pub kind: BandKind,
+    /// Pole order 1..=16 (tilt 1..=8); slope is `order × 6` dB/oct.
+    pub order: u8,
+    pub freq: f32,
+    pub gain_db: f32,
+    pub q: f32,
+}
+
+impl SidechainEqBand {
+    pub fn new(kind: BandKind, freq: f32) -> Self {
+        Self {
+            kind,
+            order: (kind.default_slope_db_oct() / SLOPE_STEP_DB_OCT) as u8,
+            freq,
+            gain_db: 0.0,
+            q: crate::params::NEUTRAL_Q as f32,
+        }
+    }
+
+    pub fn to_band_params(self) -> BandParams {
+        BandParams {
+            kind: self.kind,
+            freq: self.freq as f64,
+            gain_db: self.gain_db as f64,
+            q: self.q as f64,
+            slope_db_oct: self.order as f64 * SLOPE_STEP_DB_OCT,
+        }
+        .clamped()
+    }
+
+    pub fn clamped(self) -> Self {
+        let p = self.to_band_params();
+        Self {
+            kind: p.kind,
+            order: p.order() as u8,
+            freq: p.freq as f32,
+            gain_db: p.gain_db as f32,
+            q: p.q as f32,
+        }
+    }
+}
+
+impl Default for SidechainEqBand {
+    fn default() -> Self {
+        Self::new(BandKind::Bell, 1000.0)
+    }
+}
+
+/// A contributor's sidechain EQ filter chain. Empty or bypassed chains pass the source through.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SidechainEqChain {
+    pub enabled: bool,
+    /// Number of active bands at the start of `bands`; always `<= SC_EQ_MAX_BANDS`.
+    pub len: u8,
+    pub bands: [SidechainEqBand; SC_EQ_MAX_BANDS],
+}
+
+impl Default for SidechainEqChain {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            len: 0,
+            bands: [SidechainEqBand::default(); SC_EQ_MAX_BANDS],
+        }
+    }
+}
+
+impl SidechainEqChain {
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn bands(&self) -> &[SidechainEqBand] {
+        &self.bands[..(self.len as usize).min(SC_EQ_MAX_BANDS)]
+    }
+
+    pub fn bands_mut(&mut self) -> &mut [SidechainEqBand] {
+        let len = (self.len as usize).min(SC_EQ_MAX_BANDS);
+        &mut self.bands[..len]
+    }
+}
+
+/// One sidechain contributor: a source input plus its own chain EQ, detector and weighting.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SidechainContributor {
     /// Index into the per-sample source array.
@@ -587,6 +678,8 @@ pub struct SidechainContributor {
     pub weight: f64,
     pub detector: DetectorMode,
     pub weighting: Weighting,
+    /// Optional minimum-phase filter chain applied to the source before the weighting filter.
+    pub eq: SidechainEqChain,
 }
 
 impl SidechainContributor {
@@ -603,7 +696,13 @@ impl SidechainContributor {
             weight,
             detector,
             weighting,
+            eq: SidechainEqChain::default(),
         }
+    }
+
+    pub fn with_eq(mut self, eq: SidechainEqChain) -> Self {
+        self.eq = eq;
+        self
     }
 }
 
@@ -693,6 +792,17 @@ impl Default for DynamicsParams {
     }
 }
 
+fn build_chain_filters(chain: &SidechainEqChain, fs: f64) -> Vec<BandProcessor> {
+    if !chain.enabled {
+        return Vec::new();
+    }
+    chain
+        .bands()
+        .iter()
+        .map(|band| BandProcessor::new(design_band(&band.to_band_params(), fs)))
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 struct ContributorState {
     source: usize,
@@ -700,6 +810,10 @@ struct ContributorState {
     raw_weight: f64,
     weighting: Weighting,
     detector_mode: DetectorMode,
+    eq: SidechainEqChain,
+    /// One processor per sidechain EQ band. The owning `DynamicsUnit` is already per channel,
+    /// so only channel slot 0 is used.
+    eq_filters: Vec<BandProcessor>,
     filter: WeightingFilter,
     detector: Detector,
     add_weight: f64,
@@ -714,6 +828,8 @@ impl ContributorState {
             raw_weight: cfg.weight,
             weighting: cfg.weighting,
             detector_mode: cfg.detector,
+            eq: cfg.eq,
+            eq_filters: build_chain_filters(&cfg.eq, fs),
             filter: WeightingFilter::new(cfg.weighting, fs),
             detector: Detector::new(cfg.detector, fs),
             add_weight: 0.0,
@@ -764,6 +880,9 @@ impl DynamicsUnit {
 
     pub fn reset(&mut self) {
         for c in &mut self.contributors {
+            for f in &mut c.eq_filters {
+                f.reset();
+            }
             c.filter.reset();
             c.detector.reset();
         }
@@ -812,6 +931,10 @@ impl DynamicsUnit {
                 if state.weighting != cfg.weighting {
                     state.filter = WeightingFilter::new(cfg.weighting, self.sample_rate);
                     state.weighting = cfg.weighting;
+                }
+                if state.eq != cfg.eq {
+                    state.eq = cfg.eq;
+                    state.eq_filters = build_chain_filters(&cfg.eq, self.sample_rate);
                 }
             }
         }
@@ -881,7 +1004,10 @@ impl DynamicsUnit {
             if c.add_weight == 0.0 && c.rel_weight == 0.0 {
                 continue;
             }
-            let x = sources.get(c.source).copied().unwrap_or(0.0);
+            let mut x = sources.get(c.source).copied().unwrap_or(0.0);
+            for filter in &mut c.eq_filters {
+                x = filter.process(0, x);
+            }
             let w = c.filter.process(x);
             let level = c.detector.process(w);
             add_db += c.add_weight * level;

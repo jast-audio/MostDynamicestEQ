@@ -40,7 +40,7 @@ pub use params::{
     DynamicsModeParam, EqParams, KernelPresetParam, OversampleParam, PhaseModeParam,
     SaturationKindParam, ScEntry, ScSection, ScSourcePreset, ShapeParam, WeightingParam,
     MAX_DYN_INSTANCES, NUM_BANDS, NUM_SC_SOURCES, SC_BAND_BASE, SC_SRC_EXT, SC_SRC_FULL,
-    SC_SRC_FULL_EQ, SC_SRC_OWN,
+    SC_SRC_OWN,
 };
 
 use linear_phase::{snapshot_latency, BandInput, LinearEngine, SatBandSnap};
@@ -553,6 +553,7 @@ impl Plugin for EqPlugin {
         self.solo_was_on = false;
         self.analyzer.input.clear();
         self.analyzer.output.clear();
+        self.analyzer.ext_input.clear();
 
         // Sync the linear-phase engine and report the correct latency immediately on activation
         // instead of starting at 0 and changing it from the first process call (VST3/CLAP would
@@ -602,6 +603,13 @@ impl Plugin for EqPlugin {
         let analyzer_on = self.analyzer.enabled.load(Ordering::Relaxed);
         if analyzer_on {
             capture_mono(channels, num_channels, samples, &self.analyzer.input);
+            if let Some(bus) = aux.inputs.first_mut() {
+                let ext = bus.as_slice();
+                let ext_channels = ext.len().min(2);
+                if ext_channels > 0 {
+                    capture_mono(ext, ext_channels, samples, &self.analyzer.ext_input);
+                }
+            }
         }
 
         // Transient listening mode (not a host parameter), read once per block.

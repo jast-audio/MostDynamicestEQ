@@ -13,7 +13,7 @@ use super::theme::{
     band_color, COL_BG, COL_GRID, COL_GRID_STRONG, COL_OVERALL, COL_PHASE, COL_TEXT,
 };
 use super::widgets::set_f32;
-use super::EqUi;
+use super::{EqUi, SidechainEqTarget};
 use crate::params::{PhaseModeParam, NUM_BANDS};
 /// Fraction of the graph height (from the bottom) that acts as the HP/LP hot strip.
 const BOTTOM_STRIP: f32 = 0.22;
@@ -355,7 +355,95 @@ fn draw_cursor_readout(painter: &egui::Painter, rect: Rect, pointer: Pos2, text:
 }
 
 impl EqUi {
+    /// Trimmed graph for the sidechain EQ editor: chain response curves over the analyzer
+    /// pre/post spectra. Interaction remains in the sidebar; no band handles are drawn.
+    fn draw_sidechain_eq_graph(&mut self, ui: &mut egui::Ui, target: SidechainEqTarget) {
+        let params = self.params.clone();
+        let fs = self.sample_rate();
+        let range = self.db_range;
+        let avail = ui.available_rect_before_wrap();
+        let (response, painter) = ui.allocate_painter(avail.size(), Sense::hover());
+        let rect = response.rect;
+        let painter = painter.with_clip_rect(rect);
+        painter.rect_filled(rect, 0.0, COL_BG);
+        self.draw_grid(&painter, rect, range);
+        if self.analyzer_on {
+            self.draw_analyzer(&painter, rect, fs);
+        }
+
+        let chain = params.bands[target.band].dynamics[target.instance]
+            .sc_eq(target.section, target.source);
+        let n = ((rect.width() / 2.0).round() as usize).max(64);
+        let freqs: Vec<f64> = (0..=n)
+            .map(|i| F_MIN * (F_MAX / F_MIN).powf(i as f64 / n as f64))
+            .collect();
+        let mut overall = vec![0.0f32; freqs.len()];
+        let mut curves: Vec<(usize, Vec<f32>)> = Vec::new();
+        for (idx, band) in chain.bands().iter().enumerate() {
+            let design = design_band(&band.to_band_params(), fs);
+            let curve: Vec<f32> = freqs
+                .iter()
+                .map(|&f| design.response_db(f, fs) as f32)
+                .collect();
+            if chain.enabled {
+                for (sum, &v) in overall.iter_mut().zip(curve.iter()) {
+                    *sum += v;
+                }
+            }
+            curves.push((idx, curve));
+        }
+        let color = band_color(target.band);
+        let draw_curve = |painter: &egui::Painter, curve: &[f32], stroke: Stroke| {
+            let mut pts = Vec::with_capacity(curve.len());
+            for (k, &db) in curve.iter().enumerate() {
+                let x = rect.left() + rect.width() * k as f32 / n as f32;
+                pts.push(Pos2::new(x, db_to_y(db, rect, range)));
+            }
+            if pts.len() >= 2 {
+                painter.add(Shape::line(pts, stroke));
+            }
+        };
+        for (idx, curve) in &curves {
+            let selected = *idx == self.sidechain_eq_selected;
+            if selected && chain.enabled {
+                let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 45);
+                fill_curve_to_zero(&painter, rect, curve, range, fill);
+            }
+            let c = if selected {
+                color
+            } else {
+                color.gamma_multiply(0.55)
+            };
+            draw_curve(
+                &painter,
+                curve,
+                Stroke::new(if selected { 1.8 } else { 1.0 }, c),
+            );
+        }
+        if chain.enabled {
+            draw_curve(&painter, &overall, Stroke::new(2.2, COL_OVERALL));
+        }
+        let label = if chain.is_empty() {
+            "Sidechain EQ: no bands (raw source)".to_owned()
+        } else if chain.enabled {
+            format!("Sidechain EQ chain ({} bands)", chain.len)
+        } else {
+            format!("Sidechain EQ chain bypassed ({} bands)", chain.len)
+        };
+        painter.text(
+            Pos2::new(rect.left() + 6.0, rect.top() + 4.0),
+            Align2::LEFT_TOP,
+            label,
+            FontId::proportional(11.0),
+            COL_TEXT,
+        );
+    }
+
     pub(super) fn draw_graph(&mut self, ui: &mut egui::Ui, gui_context: &GuiContext) {
+        if let Some(target) = self.sidechain_eq_editor {
+            self.draw_sidechain_eq_graph(ui, target);
+            return;
+        }
         let setter = gui_context.param_setter();
         let fs = self.sample_rate();
         let range = self.db_range;

@@ -6,7 +6,7 @@ use eq_core::saturate::{OversampleFactor, SaturationKind};
 use eq_core::BandKind;
 use nice_plug::prelude::*;
 
-#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BandKindParam {
     LowPass,
     HighPass,
@@ -308,7 +308,7 @@ impl DynamicsModeParam {
     }
 }
 
-#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DetectorParam {
     Peak,
     Rms,
@@ -330,7 +330,7 @@ impl DetectorParam {
     }
 }
 
-#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum WeightingParam {
     None,
     K,

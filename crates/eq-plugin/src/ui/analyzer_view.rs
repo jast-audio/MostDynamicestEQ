@@ -2,11 +2,13 @@
 
 use egui::{Align2, Color32, FontId, Mesh, Pos2, Rect, Shape, Stroke};
 use eq_core::params::{F_MAX, F_MIN};
+use eq_core::{design_band, BandDesign};
 
 use super::graph::freq_to_x;
 use super::theme::COL_TEXT;
 use super::EqUi;
 use crate::analyzer::{spectrum_db, ANALYZER_FFT_SIZE};
+use crate::params::SC_SRC_FULL;
 
 /// Spatial pre-smoothing radius in graph pixels. At low frequencies FFT bins are much wider
 /// than this so their values pass through untouched; the dense high-frequency bins are
@@ -149,10 +151,39 @@ impl EqUi {
         );
         let n = ANALYZER_FFT_SIZE;
         let bins = n / 2 + 1;
-        self.analyzer.input.latest_into(&mut self.an_raw_in);
-        self.analyzer.output.latest_into(&mut self.an_raw_out);
-        spectrum_db(&self.an_raw_in, &mut self.an_fft, &mut self.an_db_in);
-        spectrum_db(&self.an_raw_out, &mut self.an_fft, &mut self.an_db_out);
+        if let Some(target) = self.sidechain_eq_editor {
+            // Sidechain EQ view: pre-chain source spectrum and the chain-filtered post spectrum
+            // (magnitude response added in dB), both from the same mono-mixdown capture.
+            let params = self.params.clone();
+            let ring = if target.source == SC_SRC_FULL {
+                &self.analyzer.input
+            } else {
+                &self.analyzer.ext_input
+            };
+            ring.latest_into(&mut self.an_raw_in);
+            spectrum_db(&self.an_raw_in, &mut self.an_fft, &mut self.an_db_in);
+            let chain = params.bands[target.band].dynamics[target.instance]
+                .sc_eq(target.section, target.source);
+            if chain.enabled && !chain.is_empty() {
+                let designs: Vec<BandDesign> = chain
+                    .bands()
+                    .iter()
+                    .map(|b| design_band(&b.to_band_params(), fs))
+                    .collect();
+                for k in 0..bins {
+                    let freq = k as f64 * fs / n as f64;
+                    let gain_db: f64 = designs.iter().map(|d| d.response_db(freq, fs)).sum();
+                    self.an_db_out[k] = self.an_db_in[k] + gain_db as f32;
+                }
+            } else {
+                self.an_db_out.copy_from_slice(&self.an_db_in);
+            }
+        } else {
+            self.analyzer.input.latest_into(&mut self.an_raw_in);
+            self.analyzer.output.latest_into(&mut self.an_raw_out);
+            spectrum_db(&self.an_raw_in, &mut self.an_fft, &mut self.an_db_in);
+            spectrum_db(&self.an_raw_out, &mut self.an_fft, &mut self.an_db_out);
+        }
         for k in 0..bins {
             let raw_in = self.an_db_in[k].clamp(floor_db, 6.0);
             let raw_out = self.an_db_out[k].clamp(floor_db, 6.0);

@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use eq_core::dynamics::{DetectorMode, DynamicsMode, Weighting};
+use eq_core::dynamics::{DetectorMode, DynamicsMode, SidechainEqBand, SidechainEqChain, Weighting};
 use eq_core::params::{GAIN_MAX_DB, TILT_MAX_GAIN_DB};
 use eq_core::{BandKind, NEUTRAL_Q};
 use eq_plugin::{
@@ -212,6 +212,28 @@ fn persisted_sidechain_matrix_survives_state_round_trip() {
     let mut disabled = ScEntry::new(DetectorParam::Peak, 8.0, WeightingParam::C);
     disabled.enabled = false;
     b.set_sc_entry(ScSection::Relative, SC_SRC_FULL, disabled);
+    b.set_sc_entry(
+        ScSection::Additive,
+        SC_SRC_FULL,
+        ScEntry::new(DetectorParam::Peak, 5.0, WeightingParam::None),
+    );
+    let mut chain = SidechainEqChain::default();
+    chain.bands[0] = SidechainEqBand {
+        kind: BandKind::HighPass,
+        order: 3,
+        freq: 120.0,
+        gain_db: 0.0,
+        q: 0.8,
+    };
+    chain.bands[1] = SidechainEqBand {
+        kind: BandKind::Bell,
+        order: 2,
+        freq: 2500.0,
+        gain_db: -6.0,
+        q: 1.4,
+    };
+    chain.len = 2;
+    b.set_sc_eq(ScSection::Additive, SC_SRC_FULL, &chain);
     source.bands[5].set_dynamics_order([2, 1, 3, 0]);
     source.bands[5].dynamics[2].set_present(true);
     let fields = source.serialize_fields();
@@ -228,7 +250,12 @@ fn persisted_sidechain_matrix_survives_state_round_trip() {
         b.sc_entry(ScSection::Relative, SC_SRC_OWN)
     );
     assert_eq!(rb.sc_entry(ScSection::Relative, SC_SRC_FULL), disabled);
-    assert!(!rb.sc_entry(ScSection::Additive, SC_SRC_FULL).present);
+    assert!(rb.sc_entry(ScSection::Additive, SC_SRC_FULL).present);
+    assert_eq!(
+        rb.sc_eq(ScSection::Additive, SC_SRC_FULL),
+        b.sc_eq(ScSection::Additive, SC_SRC_FULL)
+    );
+    assert!(rb.sc_eq(ScSection::Relative, SC_SRC_FULL).is_empty());
     assert_eq!(restored.bands[5].dynamics_order(), [2, 1, 3, 0]);
     assert!(restored.bands[5].dynamics[2].is_present());
     assert!(

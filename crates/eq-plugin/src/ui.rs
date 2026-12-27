@@ -24,7 +24,7 @@ use nice_plug::context::gui::{GuiContext, ParamSetter};
 use nice_plug_egui::{Frame, NiceEguiApp};
 
 use crate::analyzer::{AnalyzerShared, AuditionState, ListenMode, ANALYZER_FFT_SIZE};
-use crate::params::{EqParams, MAX_DYN_INSTANCES, NUM_BANDS};
+use crate::params::{EqParams, ScSection, MAX_DYN_INSTANCES, NUM_BANDS, SC_SRC_EXT, SC_SRC_FULL};
 use analyzer_view::ANALYZER_DEFAULT_RANGE_DB;
 use widgets::{apply_core, release_transient_focus, reset_band};
 
@@ -32,6 +32,16 @@ use widgets::{apply_core, release_transient_focus, reset_band};
 pub(super) enum SettingsTab {
     Visualizer,
     Appearance,
+}
+
+/// Transient UI target for the trimmed sidechain EQ editor: a contributor of one dynamics
+/// instance. Chain settings themselves persist in that instance's sidechain matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SidechainEqTarget {
+    pub band: usize,
+    pub instance: usize,
+    pub section: ScSection,
+    pub source: usize,
 }
 
 pub struct EqUi {
@@ -78,6 +88,10 @@ pub struct EqUi {
     /// (weights may still equal a preset value right after clicking Custom; editing them keeps
     /// Custom selected).
     sidechain_custom: [[bool; MAX_DYN_INSTANCES]; NUM_BANDS],
+    /// Sidechain EQ editor target while the trimmed editor is shown instead of the band editor.
+    sidechain_eq_editor: Option<SidechainEqTarget>,
+    /// Selected band inside the edited sidechain EQ chain.
+    sidechain_eq_selected: usize,
     /// Active tab in the toolbar Settings popover.
     settings_tab: SettingsTab,
     /// Pin the band list at the bottom of the sidebar instead of scrolling it with the editor.
@@ -131,6 +145,8 @@ impl EqUi {
             solo_on: false,
             audition_on: false,
             sidechain_custom: [[false; MAX_DYN_INSTANCES]; NUM_BANDS],
+            sidechain_eq_editor: None,
+            sidechain_eq_selected: 0,
             settings_tab: SettingsTab::Visualizer,
             band_list_fixed: false,
             curves: graph::CurveCache::default(),
@@ -259,6 +275,32 @@ impl EqUi {
             self.menu_band = None;
         }
         self.sidechain_custom[i] = [false; MAX_DYN_INSTANCES];
+        if self
+            .sidechain_eq_editor
+            .is_some_and(|target| target.band == i)
+        {
+            self.sidechain_eq_editor = None;
+        }
+    }
+
+    /// Validate the sidechain EQ editor target against the current parameters. Only wideband and
+    /// external contributors have a sidechain EQ; close the editor if its target disappeared
+    /// (e.g. the dynamics instance was removed or the band was switched off).
+    fn validate_sidechain_eq_editor(&mut self) {
+        let Some(target) = self.sidechain_eq_editor else {
+            return;
+        };
+        let valid = target.band < NUM_BANDS
+            && target.instance < MAX_DYN_INSTANCES
+            && matches!(target.source, SC_SRC_FULL | SC_SRC_EXT)
+            && self.params.bands[target.band].is_enabled()
+            && self.params.bands[target.band].dynamics[target.instance].is_present()
+            && self.params.bands[target.band].dynamics[target.instance]
+                .sc_entry(target.section, target.source)
+                .present;
+        if !valid {
+            self.sidechain_eq_editor = None;
+        }
     }
 
     /// Create a band from a zone ghost in the first inactive slot.
@@ -307,6 +349,7 @@ impl NiceEguiApp for EqUi {
         };
         self.reconcile_used_flags();
         self.sync_listening_state();
+        self.validate_sidechain_eq_editor();
         // Header with a small margin from the view border; the sidebar and graph share the same
         // top margin so their contents start on the same line.
         egui::Frame::new()

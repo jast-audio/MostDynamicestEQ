@@ -7,7 +7,7 @@ use eq_core::BandParams as CoreBandParams;
 use nice_plug::context::gui::ParamSetter;
 use nice_plug::prelude::*;
 
-use super::theme::{lighten, COL_TEXT};
+use super::theme::{lighten, COL_DANGER, COL_TEXT};
 use crate::params::{BandKindParam, BandParamSet, DynamicsParamSet};
 /// Fixed-width label column shared by the control rows so the controls line up even for long
 /// labels.
@@ -162,12 +162,14 @@ pub(super) fn step_arrow(ui: &mut egui::Ui, glyph: &str, tip: &str) -> bool {
 
 /// Paint the frame of a selectable button-like widget: selected buttons are blue and get a
 /// slightly lighter background on hover; unselected buttons use the normal hover fill/border.
+/// An optional foreground tint marks destructive actions and also tints their hover frame.
 /// Returns the foreground colour for the content.
 fn paint_toggle_frame(
     ui: &egui::Ui,
     rect: Rect,
     response: &egui::Response,
     selected: bool,
+    tint: Option<Color32>,
 ) -> Color32 {
     let enabled = ui.is_enabled();
     let visuals = ui.style().interact_selectable(response, selected);
@@ -178,21 +180,31 @@ fn paint_toggle_frame(
         } else {
             ui.visuals().selection.bg_fill
         }
+    } else if hovered {
+        match tint {
+            Some(c) => Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 45),
+            None => visuals.weak_bg_fill,
+        }
     } else {
         visuals.weak_bg_fill
     };
-    let fg = if !enabled {
-        visuals.fg_stroke.color.gamma_multiply(0.5)
+    let stroke = match tint {
+        Some(c) if hovered => Stroke::new(visuals.bg_stroke.width.max(1.0), c.gamma_multiply(0.8)),
+        _ => visuals.bg_stroke,
+    };
+    let base_fg = tint.unwrap_or(visuals.fg_stroke.color);
+    let fg = if enabled {
+        base_fg
     } else {
-        visuals.fg_stroke.color
+        base_fg.gamma_multiply(0.5)
     };
     let painter = ui.painter();
     painter.rect_filled(rect, visuals.corner_radius, bg);
-    if visuals.bg_stroke.width > 0.0 {
+    if stroke.width > 0.0 {
         painter.rect_stroke(
             rect,
             visuals.corner_radius,
-            visuals.bg_stroke,
+            stroke,
             egui::StrokeKind::Inside,
         );
     }
@@ -212,7 +224,7 @@ pub(super) fn toggle_button(ui: &mut egui::Ui, selected: bool, text: &str) -> eg
         (galley.size().y + 2.0 * padding.y).max(ui.spacing().interact_size.y),
     );
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let fg = paint_toggle_frame(ui, rect, &response, selected);
+    let fg = paint_toggle_frame(ui, rect, &response, selected, None);
     ui.painter().galley(
         Pos2::new(
             rect.center().x - galley.size().x / 2.0,
@@ -224,11 +236,12 @@ pub(super) fn toggle_button(ui: &mut egui::Ui, selected: bool, text: &str) -> eg
     response
 }
 
-/// Simplified vector trash-can icon button (replaces the busy emoji glyph).
+/// Simplified vector trash-can icon button (replaces the busy emoji glyph), tinted as a
+/// destructive action.
 pub(super) fn trash_button(ui: &mut egui::Ui) -> egui::Response {
     let height = ui.spacing().interact_size.y;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(26.0, height), Sense::click());
-    let fg = paint_toggle_frame(ui, rect, &response, false);
+    let fg = paint_toggle_frame(ui, rect, &response, false, Some(COL_DANGER));
     let painter = ui.painter();
     let c = rect.center();
     let stroke = Stroke::new(1.5, fg);
@@ -275,7 +288,7 @@ pub(super) fn trash_button(ui: &mut egui::Ui) -> egui::Response {
 pub(super) fn chevron_button(ui: &mut egui::Ui, up: bool) -> egui::Response {
     let height = ui.spacing().interact_size.y;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(26.0, height), Sense::click());
-    let fg = paint_toggle_frame(ui, rect, &response, false);
+    let fg = paint_toggle_frame(ui, rect, &response, false, None);
     let c = rect.center();
     let half_w = 4.0;
     let half_h = 2.5;
@@ -303,7 +316,7 @@ pub(super) fn chevron_button(ui: &mut egui::Ui, up: bool) -> egui::Response {
 pub(super) fn headphones_button(ui: &mut egui::Ui, selected: bool) -> egui::Response {
     let height = ui.spacing().interact_size.y;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(26.0, height), Sense::click());
-    let fg = paint_toggle_frame(ui, rect, &response, selected);
+    let fg = paint_toggle_frame(ui, rect, &response, selected, None);
     let painter = ui.painter();
     let c = rect.center();
     let r = 5.2f32;
@@ -507,6 +520,81 @@ pub(super) fn slider_row_with_range(
                 attach_value_context_menu(&dr, dv, param.default_plain_value(), min, max, |v| {
                     set_f32(setter, param, v)
                 });
+            },
+        );
+    });
+}
+
+/// One "label + slider" row for a value that is not a host parameter (e.g. persisted sidechain
+/// EQ settings). Mirrors [`slider_row_with_range`] including double-click reset, the value field
+/// and the reset/copy/paste context menu.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn value_slider_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    suffix: &str,
+    precision: Precision,
+    tip: &str,
+    value: f32,
+    min: f32,
+    max: f32,
+    logarithmic: bool,
+    default: f32,
+    mut set: impl FnMut(f32),
+) {
+    let range = min..=max;
+    let row_width = ui.available_width();
+    let spacing = ui.spacing().item_spacing.x;
+    let rail = (row_width - LABEL_COL_WIDTH - VALUE_COL_WIDTH - 2.0 * spacing).max(40.0);
+    ui.horizontal(|ui| {
+        label_cell(ui, label);
+        ui.spacing_mut().slider_width = rail;
+        let mut v = value.clamp(min, max);
+        let mut r = ui.add(
+            egui::Slider::new(&mut v, range.clone())
+                .logarithmic(logarithmic)
+                .smart_aim(false)
+                .show_value(false),
+        );
+        if !tip.is_empty() {
+            r = r.on_hover_text(tip);
+        }
+        let double_clicked = r.double_clicked()
+            || ui.input(|i| {
+                i.pointer
+                    .button_double_clicked(egui::PointerButton::Primary)
+                    && i.pointer.interact_pos().is_some_and(|p| r.rect.contains(p))
+            });
+        if let Some(new_value) = slider_commit(double_clicked, r.changed(), v, default) {
+            set(new_value);
+            v = new_value;
+        }
+        if double_clicked {
+            ui.ctx().request_repaint();
+        }
+        let decimals = display_decimals(precision, v);
+        let (value_rect, _) = ui.allocate_exact_size(
+            Vec2::new(VALUE_COL_WIDTH, ui.spacing().interact_size.y),
+            Sense::hover(),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(value_rect)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            |ui| {
+                let speed = drag_value_speed(v, min, max, logarithmic);
+                let mut dv = v;
+                let dr = ui.add(
+                    egui::DragValue::new(&mut dv)
+                        .range(range.clone())
+                        .speed(speed)
+                        .suffix(suffix)
+                        .fixed_decimals(decimals),
+                );
+                if dr.changed() {
+                    set(dv);
+                }
+                attach_value_context_menu(&dr, dv, default, min, max, &mut set);
             },
         );
     });

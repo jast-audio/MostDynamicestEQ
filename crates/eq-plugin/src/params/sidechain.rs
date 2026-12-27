@@ -1,10 +1,23 @@
 //! Persisted per-instance sidechain matrix state.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
+use arc_swap::ArcSwap;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use eq_core::dynamics::{SidechainEqBand, SidechainEqChain, SC_EQ_MAX_BANDS};
 use nice_plug::params::persist::PersistentField;
+use serde::{Deserialize, Serialize};
 
-use super::{DetectorParam, WeightingParam, NUM_SC_SOURCES, SC_SRC_OWN};
+use super::{
+    BandKindParam, DetectorParam, WeightingParam, NUM_SC_SOURCES, SC_SRC_EXT, SC_SRC_FULL,
+    SC_SRC_OWN,
+};
+
+/// Sidechain EQ is offered only for wideband input and external sidechain contributors.
+pub fn sc_eq_supported(source: usize) -> bool {
+    matches!(source, SC_SRC_FULL | SC_SRC_EXT)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScSourcePreset {
@@ -17,7 +30,7 @@ pub enum ScSourcePreset {
 }
 
 /// Which matrix section a contributor entry belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScSection {
     Additive,
     Relative,
@@ -25,7 +38,7 @@ pub enum ScSection {
 
 /// Persisted per-source contributor entry for one section. `present` records that the user added
 /// the source to this section (so the add menu greys it out); `enabled` is the per-element bypass.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScEntry {
     pub present: bool,
     pub enabled: bool,
@@ -63,154 +76,273 @@ impl ScEntry {
     }
 }
 
-fn detector_to_u32(d: DetectorParam) -> u32 {
-    match d {
-        DetectorParam::Peak => 0,
-        DetectorParam::Rms => 1,
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct ScEqBandState {
+    kind: BandKindParam,
+    order: u8,
+    freq: f32,
+    gain_db: f32,
+    q: f32,
+}
+
+impl From<SidechainEqBand> for ScEqBandState {
+    fn from(b: SidechainEqBand) -> Self {
+        Self {
+            kind: BandKindParam::from_core(b.kind),
+            order: b.order,
+            freq: b.freq,
+            gain_db: b.gain_db,
+            q: b.q,
+        }
     }
 }
 
-fn detector_from_u32(v: u32) -> DetectorParam {
-    match v {
-        0 => DetectorParam::Peak,
-        _ => DetectorParam::Rms,
+impl ScEqBandState {
+    fn to_core(self) -> SidechainEqBand {
+        let kind = self.kind.to_core();
+        let band = SidechainEqBand {
+            kind,
+            order: self.order,
+            freq: self.freq,
+            gain_db: self.gain_db,
+            q: self.q,
+        };
+        if band.freq.is_finite() && band.gain_db.is_finite() && band.q.is_finite() {
+            band.clamped()
+        } else {
+            SidechainEqBand::new(kind, 1000.0)
+        }
     }
 }
 
-fn weighting_to_u32(w: WeightingParam) -> u32 {
-    WeightingParam::ALL
-        .iter()
-        .position(|&v| v == w)
-        .unwrap_or(0) as u32
+fn chain_enabled_default() -> bool {
+    true
 }
 
-fn weighting_from_u32(v: u32) -> WeightingParam {
-    WeightingParam::ALL
-        .get(v as usize)
-        .copied()
-        .unwrap_or(WeightingParam::None)
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct ScEqChainState {
+    #[serde(default = "chain_enabled_default")]
+    enabled: bool,
+    #[serde(default)]
+    bands: Vec<ScEqBandState>,
 }
 
-/// Number of persisted matrix sections (additive, relative).
-const SC_SECTIONS: usize = 2;
+impl Default for ScEqChainState {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bands: Vec::new(),
+        }
+    }
+}
 
-/// Persisted non-parameter sidechain matrix for one band, lock-free via atomics. Each
-/// (section, source) slot uses three u32 cells: metadata (present/enabled/detector/weighting),
-/// weight bits, RMS ms bits. Persisted as a JSON number array.
+impl From<&SidechainEqChain> for ScEqChainState {
+    fn from(chain: &SidechainEqChain) -> Self {
+        Self {
+            enabled: chain.enabled,
+            bands: chain.bands().iter().copied().map(Into::into).collect(),
+        }
+    }
+}
+
+impl ScEqChainState {
+    fn to_core(&self) -> SidechainEqChain {
+        let mut chain = SidechainEqChain {
+            enabled: self.enabled,
+            ..SidechainEqChain::default()
+        };
+        let len = self.bands.len().min(SC_EQ_MAX_BANDS);
+        for (dst, src) in chain.bands.iter_mut().zip(self.bands.iter()).take(len) {
+            *dst = src.to_core();
+        }
+        chain.len = len as u8;
+        chain
+    }
+}
+
+/// One stored contributor: its entry settings and optional sidechain EQ chain. Only present
+/// contributors are stored, so unused sources contribute nothing to the persisted state.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct StoredContributor {
+    source: usize,
+    entry: ScEntry,
+    /// Optional chain. Kept in the encoding even when `None` so positional codecs such as
+    /// Postcard stay symmetric (a skipped field cannot be read back on deserialization).
+    #[serde(default)]
+    eq: Option<ScEqChainState>,
+}
+
+/// Version tag of the overall persisted sidechain snapshot. Remain 0 until the first official
+/// release; bump it when the snapshot layout needs a migration.
+pub const SIDECHAIN_STATE_VERSION: u32 = 0;
+
+/// Dynamically sized persisted sidechain state for one dynamics instance.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SidechainState {
+    version: u32,
+    #[serde(default)]
+    add: Vec<StoredContributor>,
+    #[serde(default)]
+    rel: Vec<StoredContributor>,
+}
+
+impl Default for SidechainState {
+    fn default() -> Self {
+        Self {
+            version: SIDECHAIN_STATE_VERSION,
+            add: vec![StoredContributor {
+                source: SC_SRC_OWN,
+                entry: ScEntry::new(DetectorParam::Rms, 5.0, WeightingParam::None),
+                eq: None,
+            }],
+            rel: Vec::new(),
+        }
+    }
+}
+
+impl SidechainState {
+    fn section(&self, section: ScSection) -> &Vec<StoredContributor> {
+        match section {
+            ScSection::Additive => &self.add,
+            ScSection::Relative => &self.rel,
+        }
+    }
+
+    fn section_mut(&mut self, section: ScSection) -> &mut Vec<StoredContributor> {
+        match section {
+            ScSection::Additive => &mut self.add,
+            ScSection::Relative => &mut self.rel,
+        }
+    }
+}
+
+/// Persisted non-parameter sidechain matrix for one band. The state is immutable and swapped as
+/// an `Arc`, so reading it on the audio thread is lock-free. Unused sources, dynamics instances
+/// and sidechain EQ bands simply don't appear in the serialized state.
 pub struct PersistedSidechain {
-    cells: [AtomicU32; SC_SECTIONS * NUM_SC_SOURCES * 3],
+    state: ArcSwap<SidechainState>,
 }
 
 impl Default for PersistedSidechain {
     fn default() -> Self {
-        let p = Self {
-            cells: std::array::from_fn(|_| AtomicU32::new(0)),
-        };
-        p.set_entry(
-            ScSection::Additive,
-            SC_SRC_OWN,
-            ScEntry::new(DetectorParam::Rms, 5.0, WeightingParam::None),
-        );
-        p
+        Self {
+            state: ArcSwap::from_pointee(SidechainState::default()),
+        }
     }
 }
 
 impl PersistedSidechain {
-    fn cell_index(section: ScSection, source: usize) -> usize {
-        let sec = match section {
-            ScSection::Additive => 0,
-            ScSection::Relative => 1,
-        };
-        (sec * NUM_SC_SOURCES + source) * 3
+    fn update(&self, f: impl FnOnce(&mut SidechainState)) {
+        let mut next = (*self.state.load_full()).clone();
+        f(&mut next);
+        self.state.store(Arc::new(next));
     }
 
     pub(super) fn entry(&self, section: ScSection, source: usize) -> ScEntry {
         if source >= NUM_SC_SOURCES {
             return ScEntry::empty();
         }
-        let i = Self::cell_index(section, source);
-        let meta = self.cells[i].load(Ordering::Relaxed);
-        let weight_bits = self.cells[i + 1].load(Ordering::Relaxed);
-        let rms_bits = self.cells[i + 2].load(Ordering::Relaxed);
-        if meta == 0 && weight_bits == 0 && rms_bits == 0 {
-            return ScEntry::empty();
-        }
-        let present = (meta & 0x1) != 0;
-        let enabled = (meta & 0x2) != 0;
-        let detector = detector_from_u32((meta >> 2) & 0x1);
-        let weighting = weighting_from_u32((meta >> 3) & 0x3);
-        let weight = f32::from_bits(weight_bits);
-        let rms_ms = f32::from_bits(rms_bits);
-        if !present {
-            // Fresh cells are all zero: return canonical empty defaults.
-            let weight = if weight.is_finite() && weight > 0.0 {
-                weight.clamp(0.1, 5.0)
-            } else {
-                1.0
-            };
-            let rms_ms = if rms_ms.is_finite() && rms_ms > 0.0 {
-                rms_ms
-            } else {
-                5.0
-            };
-            return ScEntry {
-                present: false,
-                enabled: false,
-                weight,
-                detector,
-                rms_ms,
-                weighting,
-            };
-        }
-        ScEntry {
-            present: true,
-            enabled,
-            weight: if weight.is_finite() {
-                weight.clamp(0.1, 5.0)
-            } else {
-                1.0
-            },
-            detector,
-            rms_ms: if rms_ms.is_finite() { rms_ms } else { 5.0 },
-            weighting,
-        }
+        let state = self.state.load_full();
+        state
+            .section(section)
+            .iter()
+            .find(|c| c.source == source)
+            .map(|c| c.entry)
+            .unwrap_or_else(ScEntry::empty)
     }
 
     pub(super) fn set_entry(&self, section: ScSection, source: usize, e: ScEntry) {
         if source >= NUM_SC_SOURCES {
             return;
         }
-        let i = Self::cell_index(section, source);
-        let meta = (e.present as u32)
-            | ((e.enabled as u32) << 1)
-            | (detector_to_u32(e.detector) << 2)
-            | (weighting_to_u32(e.weighting) << 3);
-        self.cells[i].store(meta, Ordering::Relaxed);
-        self.cells[i + 1].store(e.weight.to_bits(), Ordering::Relaxed);
-        self.cells[i + 2].store(e.rms_ms.to_bits(), Ordering::Relaxed);
+        self.update(|state| {
+            let contributors = state.section_mut(section);
+            if e.present {
+                if let Some(c) = contributors.iter_mut().find(|c| c.source == source) {
+                    c.entry = e;
+                } else {
+                    contributors.push(StoredContributor {
+                        source,
+                        entry: e,
+                        eq: None,
+                    });
+                }
+            } else {
+                contributors.retain(|c| c.source != source);
+            }
+        });
     }
 
     pub(super) fn entries(&self, section: ScSection) -> [ScEntry; NUM_SC_SOURCES] {
-        std::array::from_fn(|i| self.entry(section, i))
+        let state = self.state.load_full();
+        let mut out = [ScEntry::empty(); NUM_SC_SOURCES];
+        for c in state.section(section) {
+            if c.source < NUM_SC_SOURCES && c.entry.present {
+                out[c.source] = c.entry;
+            }
+        }
+        out
+    }
+
+    pub(super) fn eq_chain(&self, section: ScSection, source: usize) -> SidechainEqChain {
+        if !sc_eq_supported(source) {
+            return SidechainEqChain::default();
+        }
+        let state = self.state.load_full();
+        state
+            .section(section)
+            .iter()
+            .find(|c| c.source == source)
+            .and_then(|c| c.eq.as_ref())
+            .map(ScEqChainState::to_core)
+            .unwrap_or_default()
+    }
+
+    pub(super) fn set_eq_chain(&self, section: ScSection, source: usize, chain: &SidechainEqChain) {
+        if !sc_eq_supported(source) {
+            return;
+        }
+        self.update(|state| {
+            if let Some(c) = state
+                .section_mut(section)
+                .iter_mut()
+                .find(|c| c.source == source)
+            {
+                c.eq = (!chain.is_empty()).then(|| ScEqChainState::from(chain));
+            }
+        });
+    }
+
+    pub(super) fn clear_eq_chains(&self) {
+        self.update(|state| {
+            for c in state.add.iter_mut().chain(state.rel.iter_mut()) {
+                c.eq = None;
+            }
+        });
     }
 }
 
-impl<'a> PersistentField<'a, Vec<u32>> for PersistedSidechain {
-    fn set(&self, new_value: Vec<u32>) {
-        for (i, cell) in self.cells.iter().enumerate() {
-            cell.store(new_value.get(i).copied().unwrap_or(0), Ordering::Relaxed);
-        }
+/// nice-plug stores each persisted field as a JSON string, so the compact Postcard encoding is
+/// base64-wrapped to keep it valid UTF-8 inside that string.
+impl<'a> PersistentField<'a, String> for PersistedSidechain {
+    fn set(&self, new_value: String) {
+        let state = STANDARD
+            .decode(new_value.as_bytes())
+            .ok()
+            .and_then(|bytes| postcard::from_bytes::<SidechainState>(&bytes).ok())
+            .filter(|state| state.version == SIDECHAIN_STATE_VERSION)
+            .unwrap_or_default();
+        self.state.store(Arc::new(state));
     }
 
     fn map<F, R>(&self, f: F) -> R
     where
-        F: Fn(&Vec<u32>) -> R,
+        F: Fn(&String) -> R,
     {
-        let v: Vec<u32> = self
-            .cells
-            .iter()
-            .map(|c| c.load(Ordering::Relaxed))
-            .collect();
-        f(&v)
+        let state = self.state.load_full();
+        let encoded = postcard::to_allocvec(&*state)
+            .map(|bytes| STANDARD.encode(bytes))
+            .unwrap_or_default();
+        f(&encoded)
     }
 }

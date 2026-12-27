@@ -65,12 +65,14 @@ impl Default for CaptureRing {
     }
 }
 
-/// Shared analyzer tap state: input and output capture rings plus an enable flag so the audio
-/// thread skips the atomics while no editor is showing the analyzer.
+/// Shared analyzer tap state: input, output and external-sidechain capture rings plus an enable
+/// flag so the audio thread skips the atomics while no editor is showing the analyzer.
 pub struct AnalyzerShared {
     pub enabled: AtomicBool,
     pub input: CaptureRing,
     pub output: CaptureRing,
+    /// External sidechain (aux input) mono mixdown, used by the sidechain EQ analyzer view.
+    pub ext_input: CaptureRing,
 }
 
 impl AnalyzerShared {
@@ -79,6 +81,7 @@ impl AnalyzerShared {
             enabled: AtomicBool::new(false),
             input: CaptureRing::new(),
             output: CaptureRing::new(),
+            ext_input: CaptureRing::new(),
         }
     }
 }

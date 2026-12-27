@@ -1,7 +1,8 @@
 //! Per-instance dynamics host parameters and per-block snapshots.
 
 use eq_core::dynamics::{
-    DetectorMode, DynamicsParams, SidechainContributor, SidechainMatrix, SidechainRole,
+    DetectorMode, DynamicsParams, SidechainContributor, SidechainEqChain, SidechainMatrix,
+    SidechainRole,
 };
 use nice_plug::prelude::*;
 
@@ -177,6 +178,16 @@ impl DynamicsParamSet {
         self.sc_matrix.set_entry(section, source, entry);
     }
 
+    /// Persisted minimum-phase sidechain EQ chain for a contributor. Only wideband and external
+    /// sources have a chain; other sources return an empty chain.
+    pub fn sc_eq(&self, section: ScSection, source: usize) -> SidechainEqChain {
+        self.sc_matrix.eq_chain(section, source)
+    }
+
+    pub fn set_sc_eq(&self, section: ScSection, source: usize, chain: &SidechainEqChain) {
+        self.sc_matrix.set_eq_chain(section, source, chain);
+    }
+
     fn sc_entries_for(&self, section: ScSection) -> [ScEntry; NUM_SC_SOURCES] {
         self.sc_matrix.entries(section)
     }
@@ -193,6 +204,7 @@ impl DynamicsParamSet {
             SC_SRC_OWN,
             ScEntry::new(DetectorParam::Rms, 5.0, WeightingParam::None),
         );
+        self.sc_matrix.clear_eq_chains();
     }
 
     pub fn has_active_relative(&self) -> bool {
@@ -272,7 +284,21 @@ impl DynamicsParamSet {
             offset: self.offset.value() as f64,
             add: self.sc_entries_for(ScSection::Additive),
             rel: self.sc_entries_for(ScSection::Relative),
+            eq_chains: std::array::from_fn(|idx| {
+                let (section, source) = sc_eq_slot(idx);
+                self.sc_matrix.eq_chain(section, source)
+            }),
         }
+    }
+}
+
+/// The four chain-capable `(section, source)` slots, indexed by the `DynSnap::eq_chains` array.
+fn sc_eq_slot(idx: usize) -> (ScSection, usize) {
+    match idx {
+        0 => (ScSection::Additive, SC_SRC_FULL),
+        1 => (ScSection::Additive, SC_SRC_EXT),
+        2 => (ScSection::Relative, SC_SRC_FULL),
+        _ => (ScSection::Relative, SC_SRC_EXT),
     }
 }
 
@@ -297,6 +323,8 @@ pub struct DynSnap {
     pub offset: f64,
     pub add: [ScEntry; NUM_SC_SOURCES],
     pub rel: [ScEntry; NUM_SC_SOURCES],
+    /// Sidechain EQ chains for additive/relative × (wideband, external).
+    pub eq_chains: [SidechainEqChain; 4],
 }
 
 impl Default for DynSnap {
@@ -309,6 +337,7 @@ impl Default for DynSnap {
             offset: -24.0,
             add: default_sc_entries(ScSection::Additive),
             rel: default_sc_entries(ScSection::Relative),
+            eq_chains: [SidechainEqChain::default(); 4],
         }
     }
 }
@@ -319,31 +348,47 @@ impl DynSnap {
         self.add[SC_SRC_OWN].is_active() || self.rel[SC_SRC_OWN].is_active()
     }
 
+    /// Sidechain EQ chain for one contributor section/source.
+    pub fn eq_chain(&self, section: ScSection, source: usize) -> SidechainEqChain {
+        let idx = match (section, source) {
+            (ScSection::Additive, SC_SRC_FULL) => 0,
+            (ScSection::Additive, SC_SRC_EXT) => 1,
+            (ScSection::Relative, SC_SRC_FULL) => 2,
+            (ScSection::Relative, SC_SRC_EXT) => 3,
+            _ => return SidechainEqChain::default(),
+        };
+        self.eq_chains[idx]
+    }
+
     /// Build the core sidechain matrix from the persisted contributor entries.
     pub fn matrix(&self) -> SidechainMatrix {
         let mut contributors = Vec::new();
-        let mut push = |section: &[ScEntry; NUM_SC_SOURCES], role: SidechainRole| {
-            for (source, e) in section.iter().enumerate() {
-                if !e.is_active() {
-                    continue;
+        let mut push =
+            |section: &[ScEntry; NUM_SC_SOURCES], role: SidechainRole, sc_section: ScSection| {
+                for (source, e) in section.iter().enumerate() {
+                    if !e.is_active() {
+                        continue;
+                    }
+                    let detector = match e.detector {
+                        DetectorParam::Peak => DetectorMode::Peak,
+                        DetectorParam::Rms => DetectorMode::Rms {
+                            window_ms: e.rms_ms.max(0.05) as f64,
+                        },
+                    };
+                    contributors.push(
+                        SidechainContributor::new(
+                            source,
+                            role,
+                            e.weight as f64,
+                            detector,
+                            e.weighting.to_core(),
+                        )
+                        .with_eq(self.eq_chain(sc_section, source)),
+                    );
                 }
-                let detector = match e.detector {
-                    DetectorParam::Peak => DetectorMode::Peak,
-                    DetectorParam::Rms => DetectorMode::Rms {
-                        window_ms: e.rms_ms.max(0.05) as f64,
-                    },
-                };
-                contributors.push(SidechainContributor::new(
-                    source,
-                    role,
-                    e.weight as f64,
-                    detector,
-                    e.weighting.to_core(),
-                ));
-            }
-        };
-        push(&self.add, SidechainRole::Additive);
-        push(&self.rel, SidechainRole::Relative);
+            };
+        push(&self.add, SidechainRole::Additive, ScSection::Additive);
+        push(&self.rel, SidechainRole::Relative, ScSection::Relative);
         SidechainMatrix::new(contributors, self.amount, self.offset)
     }
 

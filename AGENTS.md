@@ -16,6 +16,9 @@ It's important to keep the code maintainable:
   agents for investigation are fine, interactive agents are fine.
 * Do not edit `README.md`. Changes there should always be done manually to keep a high readability
   standard.
+* Persisted state uses positional Postcard encoding. After the project's first official release,
+  removing or reordering fields in persisted state structs is not allowed; add fields compatibly or
+  bump the state version tag and migrate older snapshots.
 
 ## Style rules
 

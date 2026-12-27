@@ -1,6 +1,7 @@
 use core::f64::consts::PI;
 
 use eq_core::dynamics::*;
+use eq_core::BandKind;
 
 const FS: f64 = 48_000.0;
 
@@ -869,6 +870,62 @@ fn weighting_scales_the_detected_level() {
         after > before + 1.0,
         "switching to K-weighting raises the reduction at 9.6 kHz"
     );
+}
+
+#[test]
+fn sidechain_eq_chain_filters_the_source_before_detection() {
+    let params = DynamicsParams {
+        threshold_db: -24.0,
+        ratio: 4.0,
+        knee_db: 0.0,
+        attack_ms: 0.02,
+        release_ms: 1.0,
+        max_range_db: 36.0,
+        ..DynamicsParams::default()
+    };
+    let detector = DetectorMode::Rms { window_ms: 5.0 };
+    let raw = SidechainContributor::new(0, SidechainRole::Additive, 1.0, detector, Weighting::None);
+    let matrix_raw = SidechainMatrix::new(vec![raw], 1.0, 0.0);
+    let mut chain = SidechainEqChain::default();
+    chain.bands[0] = SidechainEqBand {
+        kind: BandKind::HighPass,
+        order: 4,
+        freq: 2000.0,
+        gain_db: 0.0,
+        q: 0.707,
+    };
+    chain.len = 1;
+    let filtered = raw.with_eq(chain);
+    let matrix_filtered = SidechainMatrix::new(vec![filtered], 1.0, 0.0);
+
+    // A constant 0.5 level is strongly attenuated by a 2 kHz high-pass before detection, so the
+    // filtered sidechain no longer crosses the compression threshold.
+    let mut raw_unit = DynamicsUnit::new(params, &matrix_raw, FS);
+    let mut filtered_unit = DynamicsUnit::new(params, &matrix_filtered, FS);
+    let mut raw_r = 0.0;
+    let mut filtered_r = 0.0;
+    for _ in 0..4800 {
+        raw_r = raw_unit.process(&[0.5]);
+        filtered_r = filtered_unit.process(&[0.5]);
+    }
+    assert!(
+        raw_r > 10.0,
+        "unfiltered constant source should compress: {raw_r}"
+    );
+    assert!(
+        filtered_r < 1.0,
+        "high-passed constant source should fall below threshold: {filtered_r}"
+    );
+    // Bypassing the chain behaves like the raw source.
+    chain.enabled = false;
+    assert_eq!(matrix_filtered.contributors()[0].with_eq(chain).eq, chain);
+    let bypassed = SidechainMatrix::new(vec![raw.with_eq(SidechainEqChain::default())], 1.0, 0.0);
+    let mut bypassed_unit = DynamicsUnit::new(params, &bypassed, FS);
+    let mut bypassed_r = 0.0;
+    for _ in 0..4800 {
+        bypassed_r = bypassed_unit.process(&[0.5]);
+    }
+    approx(bypassed_r, raw_r, 1e-9, "empty chain is pass-through");
 }
 
 #[test]

@@ -5,6 +5,8 @@ pub(super) const COL_BG: Color32 = Color32::from_rgb(22, 24, 28);
 pub(super) const COL_GRID: Color32 = Color32::from_rgb(44, 48, 55);
 pub(super) const COL_GRID_STRONG: Color32 = Color32::from_rgb(70, 76, 86);
 pub(super) const COL_TEXT: Color32 = Color32::from_rgb(150, 156, 166);
+/// Destructive-action tint (trash buttons and similar controls).
+pub(super) const COL_DANGER: Color32 = Color32::from_rgb(224, 96, 96);
 pub(super) const COL_OVERALL: Color32 = Color32::from_rgb(240, 242, 246);
 /// Combined phase curve: pure magenta at 50 % opacity.
 pub(super) const COL_PHASE: Color32 = Color32::from_rgba_unmultiplied_const(255, 0, 255, 128);

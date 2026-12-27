@@ -80,7 +80,7 @@ impl InstanceSlot {
             sum += unit.reduction_db();
             count += 1.0;
         }
-        (count > 0.0).then(|| sum / count)
+        (count > 0.0).then_some(sum / count)
     }
 }
 

@@ -17,7 +17,7 @@ pub use enums::{
     PhaseModeParam, SaturationKindParam, ShapeParam, WeightingParam,
 };
 pub use persisted::{DynOrder, Persisted};
-pub use sidechain::{PersistedSidechain, ScEntry, ScSection, ScSourcePreset};
+pub use sidechain::{sc_eq_supported, PersistedSidechain, ScEntry, ScSection, ScSourcePreset};
 
 use nice_plug::prelude::*;
 
@@ -27,13 +27,12 @@ pub const NUM_BANDS: usize = 24;
 /// Maximum number of dynamics instances per band (fixed host-parameter slots).
 pub const MAX_DYN_INSTANCES: usize = 4;
 
-/// Fixed source slots in the sidechain source array: own band, fullband input, static-EQ-only
-/// fullband output, external stereo sidechain, then one slot per band (0..NUM_BANDS).
+/// Fixed source slots in the sidechain source array: own band, fullband input, external stereo
+/// sidechain, then one slot per band (0..NUM_BANDS).
 pub const SC_SRC_OWN: usize = 0;
 pub const SC_SRC_FULL: usize = 1;
-pub const SC_SRC_FULL_EQ: usize = 2;
-pub const SC_SRC_EXT: usize = 3;
-pub const SC_BAND_BASE: usize = 4;
+pub const SC_SRC_EXT: usize = 2;
+pub const SC_BAND_BASE: usize = 3;
 pub const NUM_SC_SOURCES: usize = SC_BAND_BASE + NUM_BANDS;
 
 /// Source slot of another band `band` (0-based).

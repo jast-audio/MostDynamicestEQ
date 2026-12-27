@@ -9,7 +9,7 @@ use nice_plug::context::gui::ParamSetter;
 use nice_plug::prelude::*;
 
 use super::theme::{lighten, COL_DANGER, COL_TEXT};
-use crate::params::{BandKindParam, BandParamSet, DynamicsParamSet};
+use crate::params::{BandKindParam, BandParamSet, DynamicsParamSet, ShapeParam};
 /// Fixed-width label column shared by the control rows so the controls line up even for long
 /// labels.
 const LABEL_COL_WIDTH: f32 = 64.0;
@@ -157,17 +157,63 @@ pub(super) fn band_kind_row(ui: &mut egui::Ui, current: BandKindParam) -> Option
 
 /// Selectable button showing only a curve preview for a band type.
 fn band_kind_button(ui: &mut egui::Ui, selected: bool, kind: BandKindParam) -> egui::Response {
+    icon_toggle_button(ui, selected, 32.0, |painter, rect, fg| {
+        draw_band_kind_icon(painter, rect, kind, fg);
+    })
+}
+
+/// Row of ballistics mode icon buttons. Returns the newly picked shape when the user selects a
+/// different option than `current`.
+pub(super) fn ballistics_shape_buttons(
+    ui: &mut egui::Ui,
+    current: ShapeParam,
+) -> Option<ShapeParam> {
+    let mut picked = None;
+    for (value, tip) in [
+        (
+            ShapeParam::Exponential,
+            "Quick initial movement that settles smoothly into the target level",
+        ),
+        (
+            ShapeParam::Opto,
+            "Rounded, slow-start response that glides into the target level",
+        ),
+        (
+            ShapeParam::Vca,
+            "Fast, springy response with a slight overshoot before settling",
+        ),
+    ] {
+        let selected = value == current;
+        let resp = icon_toggle_button(ui, selected, 48.0, |painter, rect, fg| {
+            draw_ballistics_icon(painter, rect, value, fg);
+        })
+        .on_hover_text(tip);
+        if resp.clicked() && !selected {
+            picked = Some(value);
+        }
+    }
+    picked
+}
+
+/// Selectable icon-only button with the shared toggle frame. `paint` receives the foreground
+/// colour to draw the icon with.
+fn icon_toggle_button(
+    ui: &mut egui::Ui,
+    selected: bool,
+    width: f32,
+    paint: impl FnOnce(&egui::Painter, Rect, Color32),
+) -> egui::Response {
     let height = ui.spacing().interact_size.y;
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(32.0, height), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let fg = paint_toggle_frame(ui, rect, &response, selected, None);
-    draw_band_kind_icon(ui.painter(), rect, kind, fg);
+    paint(ui.painter(), rect, fg);
     response
 }
 
 /// Sample a normalized curve `y(x)` into a polyline inside `plot` (`y = 0` top, `1` bottom).
 /// Curves may extend outside the plot; the painter clips them to `plot`.
 fn sample_curve(plot: Rect, curve: impl Fn(f32) -> f32) -> Vec<Pos2> {
-    const STEPS: usize = 28;
+    const STEPS: usize = 48;
     (0..=STEPS)
         .map(|i| {
             let x = i as f32 / STEPS as f32;
@@ -227,6 +273,66 @@ fn draw_band_kind_icon(painter: &egui::Painter, rect: Rect, kind: BandKindParam,
     painter
         .with_clip_rect(plot)
         .add(Shape::line(sample_curve(plot, curve), stroke));
+}
+
+/// Normalized attack (`attack = true`, rising 0 → 1) or release (falling 1 → 0) envelope level
+/// for a ballistics mode at normalized phase time `t`.
+fn ballistics_level(shape: ShapeParam, attack: bool, t: f32) -> f32 {
+    match shape {
+        ShapeParam::Exponential => {
+            const RATE: f32 = 4.0;
+            let end = (-RATE).exp();
+            if attack {
+                (1.0 - (-RATE * t).exp()) / (1.0 - end)
+            } else {
+                ((-RATE * t).exp() - end) / (1.0 - end)
+            }
+        }
+        ShapeParam::Opto => {
+            const RATE: f32 = 4.5;
+            let end = (1.0 + RATE) * (-RATE).exp();
+            if attack {
+                (1.0 - (1.0 + RATE * t) * (-RATE * t).exp()) / (1.0 - end)
+            } else {
+                let h = (1.0 + RATE * t) * (-RATE * t).exp();
+                (h - end) / (1.0 - end)
+            }
+        }
+        ShapeParam::Vca => {
+            const ZETA: f32 = 0.45;
+            const OMEGA: f32 = 8.0;
+            let a = ZETA * OMEGA;
+            let wd = OMEGA * (1.0 - ZETA * ZETA).sqrt();
+            let homog = |t: f32| (-a * t).exp() * ((wd * t).cos() + (a / wd) * (wd * t).sin());
+            let end = homog(1.0);
+            if attack {
+                (1.0 - homog(t)) / (1.0 - end)
+            } else {
+                (homog(t) - end) / (1.0 - end)
+            }
+        }
+    }
+}
+
+/// Draw a small envelope preview for a ballistics mode: attack over the first quarter, release
+/// over the remaining three quarters.
+fn draw_ballistics_icon(painter: &egui::Painter, rect: Rect, shape: ShapeParam, color: Color32) {
+    const TARGET: f32 = 0.2;
+    const BASELINE: f32 = 0.82;
+    const ATTACK_SPLIT: f32 = 0.25;
+    let plot = rect.shrink2(Vec2::new(4.0, 3.0));
+    let curve = |x: f32| {
+        let level = if x < ATTACK_SPLIT {
+            ballistics_level(shape, true, x / ATTACK_SPLIT)
+        } else {
+            ballistics_level(shape, false, (x - ATTACK_SPLIT) / (1.0 - ATTACK_SPLIT))
+        };
+        BASELINE + (TARGET - BASELINE) * level
+    };
+    painter.with_clip_rect(plot).add(Shape::line(
+        sample_curve(plot, curve),
+        Stroke::new(1.5, color),
+    ));
 }
 
 /// Frequency readout shared by the band list, band labels and the sidechain EQ editor.

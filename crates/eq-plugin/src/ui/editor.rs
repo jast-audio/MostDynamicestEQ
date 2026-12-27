@@ -14,10 +14,11 @@ use nice_plug::context::gui::{GuiContext, ParamSetter};
 
 use super::theme::{band_color, COL_TEXT};
 use super::widgets::{
-    attach_value_context_menu, band_kind_row, chevron_button, choice_row, choices,
-    compact_button_spacing, compact_label, compact_param_field, fmt_freq, headphones_button,
-    label_cell, reset_dynamics_instance, set_bool, set_enum, set_f32, slider_row,
-    slider_row_with_range, slope_row, toggle_button, trash_button, value_slider_row, Precision,
+    attach_value_context_menu, ballistics_shape_buttons, band_kind_row, chevron_button, choice_row,
+    choices, compact_button_spacing, compact_label, compact_param_field, fmt_freq,
+    headphones_button, label_cell, reset_dynamics_instance, set_bool, set_enum, set_f32,
+    slider_row, slider_row_with_range, slope_row, toggle_button, trash_button, value_slider_row,
+    Precision,
 };
 use super::{EqUi, SettingsTab, SidechainEqTarget};
 use crate::params::{
@@ -1186,34 +1187,12 @@ impl EqUi {
                 56.0,
             );
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             label_cell(ui, "Ballistics");
             compact_button_spacing(ui);
             let shape = b.shape.value();
-            for (value, label, tip) in [
-                (
-                    ShapeParam::Exponential,
-                    ShapeParam::Exponential.short_label(),
-                    "Quick initial movement that settles smoothly into the target level",
-                ),
-                (
-                    ShapeParam::Opto,
-                    ShapeParam::Opto.short_label(),
-                    "Rounded, slow-start response that glides into the target level",
-                ),
-                (
-                    ShapeParam::Vca,
-                    ShapeParam::Vca.short_label(),
-                    "Fast, springy response with a slight overshoot before settling",
-                ),
-            ] {
-                if toggle_button(ui, shape == value, label)
-                    .on_hover_text(tip)
-                    .clicked()
-                    && shape != value
-                {
-                    set_enum(setter, &b.shape, value);
-                }
+            if let Some(picked) = ballistics_shape_buttons(ui, shape) {
+                set_enum(setter, &b.shape, picked);
             }
             if shape != ShapeParam::Exponential {
                 ui.add_space(4.0);

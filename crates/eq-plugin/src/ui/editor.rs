@@ -674,7 +674,7 @@ impl EqUi {
         let feedback_toggle = |ui: &mut egui::Ui| {
             let feedback = b.feedback.value();
             if toggle_button(ui, feedback, "Feedback")
-                .on_hover_text("Activate feedback compression. Results in smoother action with a more variable effective threshold")
+                .on_hover_text("Activate feedback mode. Results in smoother action with a more variable effective threshold")
                 .clicked()
             {
                 set_bool(setter, &b.feedback, !feedback);

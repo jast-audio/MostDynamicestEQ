@@ -10,13 +10,13 @@ use eq_core::{
 use nice_plug::context::gui::GuiContext;
 
 use super::theme::{
-    band_color, COL_BG, COL_GRID, COL_GRID_STRONG, COL_OVERALL, COL_PHASE, COL_TEXT,
+    band_color, COL_BG, COL_GRID, COL_GRID_DIM, COL_GRID_STRONG, COL_OVERALL, COL_PHASE, COL_TEXT,
 };
 use super::widgets::{fill_between, set_f32};
 use super::{EqUi, SidechainEqTarget};
 use crate::params::{PhaseModeParam, NUM_BANDS};
 /// Fraction of the graph height (from the bottom) that acts as the HP/LP hot strip.
-const BOTTOM_STRIP: f32 = 0.22;
+const BOTTOM_STRIP: f32 = 0.2;
 /// Fraction of the graph width on each side that acts as the shelf zone.
 const SIDE_ZONE: f32 = 0.2;
 
@@ -67,10 +67,8 @@ impl Zone {
 }
 
 /// Selectable graph dB ranges (symmetric around 0 dB).
-const DB_RANGES: [f32; 5] = [6.0, 12.0, 18.0, 24.0, 36.0];
+const DB_RANGES: [f32; 6] = [3.0, 6.0, 12.0, 18.0, 24.0, 36.0];
 
-/// Phase overlay is wrapped to ±180°. Adjacent samples that jump by more than this are branch
-/// cuts: the line is broken there instead of drawing a misleading vertical stroke.
 const PHASE_BREAK_DEG: f32 = 180.0;
 
 // Graph coordinate mapping
@@ -110,8 +108,7 @@ fn wrap_phase_deg(deg: f32) -> f32 {
     }
 }
 
-/// Lower-half overlay rectangle for the phase graph. The magnitude graph keeps the full
-/// rectangle, so enabling phase displaces nothing.
+/// Lower-half overlay rectangle for the phase graph.
 fn phase_overlay_rect(rect: Rect, show_phase: bool) -> Option<Rect> {
     show_phase.then(|| Rect::from_min_max(Pos2::new(rect.left(), rect.center().y), rect.max))
 }
@@ -144,8 +141,6 @@ fn zone_at(pos: Pos2, rect: Rect) -> Zone {
     let fx = (pos.x - rect.left()) / rect.width();
     let fy = (pos.y - rect.top()) / rect.height();
     if fy >= 1.0 - BOTTOM_STRIP && (fx < 1.0 / 3.0 || fx > 2.0 / 3.0) {
-        // Low frequencies are on the left: the bottom-left corner is the high-pass, the
-        // bottom-right corner the low-pass.
         if fx < 1.0 / 3.0 {
             Zone::HighPass
         } else {
@@ -170,15 +165,15 @@ struct CurveKey {
     core: CoreBandParams,
     fs_bits: u64,
     points: usize,
-    /// Live reduction bits when the live dynamics curve is drawn (`None` for static curves).
+    /// Live reduction bits when the live dynamics curve is drawn (`None` for static curves)
     live_r_bits: Option<u64>,
     /// Linear-phase bands have the same magnitude target but zero residual phase, so a phase-mode
-    /// switch must invalidate the cached curves.
+    /// switch must invalidate the cached curves
     linear_phase: bool,
 }
 
-/// One cached curve: the key it was computed for, the dB samples, the wrapped phase samples
-/// (degrees, zero for linear-phase bands) and the live dynamics label.
+/// One cached curve: the key it was computed for, magnitude and phase samples and the live
+/// dynamics label.
 #[derive(Clone)]
 struct CachedCurve {
     key: CurveKey,
@@ -187,8 +182,8 @@ struct CachedCurve {
     dyn_label: Option<String>,
 }
 
-/// Per-band curve cache stored on `EqUi`: a band's curve is re-derived (`design_band` at every
-/// frequency point) only when its key changes, not on every repaint.
+/// Per-band curve cache stored on `EqUi`: a band's curve is re-calculated only when its params
+/// change
 #[derive(Default)]
 pub(super) struct CurveCache {
     entries: [Option<CachedCurve>; NUM_BANDS],
@@ -241,7 +236,7 @@ fn response_curves(
 
 /// Curve samples (dB magnitude and wrapped phase in degrees at each frequency in `freqs`) and
 /// the live dynamics label for one band. `dyn_active` selects the live-dynamics rendering
-/// (signed reduction `r_db` dB) instead of the static response; LP/HP are always static.
+/// (signed reduction `r_db` dB) instead of the static response.
 /// `linear_phase` forces zero residual phase while keeping the same magnitude target.
 fn band_curve(
     core: &CoreBandParams,
@@ -284,9 +279,8 @@ struct BandView {
     curve: Vec<f32>,
     /// Live dynamics adjustment text shown near the handle while dynamics are enabled.
     dyn_label: Option<String>,
-    /// Switched off, or enabled but bypassed by Solo (not the soloed focused band): excluded
-    /// from the combined curve and drawn greyed out (including its handle and band-list entry).
-    /// Disabled bands stay draggable so they can be positioned before being switched back on.
+    /// Switched off, or enabled but bypassed by Solo: excluded from the combined curve and drawn
+    /// greyed out.
     inactive: bool,
 }
 
@@ -326,7 +320,6 @@ fn fill_curve_to_zero(
     fill_between(painter, &pts, db_to_y(0.0, rect, range), color);
 }
 
-/// Draw the hover cursor readout as a small dark pill, clamped inside the graph.
 fn draw_cursor_readout(painter: &egui::Painter, rect: Rect, pointer: Pos2, text: &str) {
     let color = Color32::from_rgb(230, 232, 236);
     let galley = painter.layout_no_wrap(text.to_owned(), FontId::proportional(10.0), color);
@@ -352,8 +345,9 @@ fn draw_cursor_readout(painter: &egui::Painter, rect: Rect, pointer: Pos2, text:
 }
 
 impl EqUi {
-    /// Trimmed graph for the sidechain EQ editor: chain response curves over the analyzer
-    /// pre/post spectra. Interaction remains in the sidebar; no band handles are drawn.
+    /// Simplified graph for the sidechain EQ editor
+    ///
+    /// This renders the sidechain EQ in/out signal and a curve without handles
     fn draw_sidechain_eq_graph(&mut self, ui: &mut egui::Ui, target: SidechainEqTarget) {
         let params = self.params.clone();
         let fs = self.sample_rate();
@@ -448,14 +442,11 @@ impl EqUi {
         let painter = painter.with_clip_rect(rect);
         let phase_rect = phase_overlay_rect(rect, self.phase_view);
 
-        // Background and the existing full-height magnitude/FX graph.
         painter.rect_filled(rect, 0.0, COL_BG);
         self.draw_grid(&painter, rect, range);
         if self.analyzer_on {
             self.draw_analyzer(&painter, rect, fs);
         }
-        // Phase guides sit above the analyzer; the phase curve is drawn below before the EQ
-        // curves, which keep the highest data-layer priority.
         if let Some(pr) = phase_rect {
             self.draw_phase_grid(&painter, pr);
         }
@@ -479,9 +470,7 @@ impl EqUi {
             None
         };
 
-        // Audition: dim the graph where the audition filter silences the signal (relative to its
-        // loudest point), so the isolated band region stays bright and the output analyzer shows
-        // the audition output on top of that.
+        // Audition: dim the graph based on how much the band leaves of the signal
         if let Some(core) = audition_core {
             if let Some(design) = audition_design(&core, fs) {
                 let mags: Vec<f32> = freqs
@@ -509,20 +498,16 @@ impl EqUi {
             }
         }
 
-        // Enabled bands -> views with curves. Bands with dynamics use the live reduction R
-        // published by the audio thread, so curves move in real time while audio is playing.
-        // Solo-silenced bands are greyed out and excluded from the combined curve; audition mode
-        // disables dynamics in the visualisation so the curves stop moving.
+        // Enabled bands -> views with curves; animated when dynamics active
         let mut views: Vec<BandView> = Vec::new();
         let mut overall = vec![0.0f32; freqs.len()];
-        // Sum of the active bands' wrapped phase samples. Wrapped once more at draw time, which
-        // gives the phase of the serial product H = Π H_i.
+        // Sum of the active bands' wrapped phase samples
+        // Note: when this is animated for dynamic bands, it might not be particularly meaningful
         let mut overall_phase = vec![0.0f32; freqs.len()];
         for i in 0..NUM_BANDS {
             let b = &self.params.bands[i];
             let enabled = b.is_enabled();
-            // Configured bands stay visible (greyed, draggable) while switched off; untouched
-            // disabled slots are not drawn.
+            // Skip unconfigured/cleared bands
             if !enabled && !self.disabled_band_visible(i) {
                 continue;
             }
@@ -530,8 +515,7 @@ impl EqUi {
             let solo_silenced = enabled && solo_target.is_some_and(|s| s != i);
             let inactive = !enabled || solo_silenced;
             let dyn_active = !self.audition_on && !inactive && b.any_dynamics_on();
-            // Curves are cached per band and recomputed only when the band parameters, phase mode,
-            // sample rate, graph resolution or live reduction change (not on every repaint).
+            // Curves are cached per band for efficiency during repaints
             let linear_phase = b.phase() == PhaseModeParam::Linear;
             let key = CurveKey {
                 core,
@@ -607,8 +591,7 @@ impl EqUi {
             self.drag_origin = None;
         }
 
-        // Handle dragging: x -> frequency, y -> gain (bell/shelves/tilt) or Q (LP/HP). Disabled
-        // bands can still be dragged (they stay out of the combined curve until switched on).
+        // Handle dragging: x -> frequency, y -> gain (bell/shelves/tilt) or Q (LP/HP)
         if response.dragged() {
             if let (Some(i), Some(pos)) = (self.drag, response.interact_pointer_pos()) {
                 let b = &self.params.bands[i];
@@ -624,8 +607,6 @@ impl EqUi {
                     let gain = y_to_db(pos.y, rect, range).clamp(-max, max);
                     set_f32(&setter, &b.gain, gain);
                 } else if matches!(kind, BandKind::LowPass | BandKind::HighPass) {
-                    // LP/HP handles stay on the 0 dB line and spread vertically: drag up for
-                    // more resonance, down for less. Relative to the drag start.
                     if let Some((y0, q0)) = self.drag_origin {
                         let q = (q0 * (((y0 - pos.y) as f64) * 0.012).exp()).clamp(Q_MIN, Q_MAX);
                         set_f32(&setter, &b.q, q as f32);
@@ -634,7 +615,7 @@ impl EqUi {
             }
         }
 
-        // Double-click on an empty spot creates a band from the zone ghost.
+        // Double-click: materialize ghost curve
         let mut created_here = false;
         if response.double_clicked() && self.drag.is_none() {
             if let Some(pos) = response.interact_pointer_pos() {
@@ -649,7 +630,7 @@ impl EqUi {
             }
         }
 
-        // Right-click on a handle focuses that band and opens its context menu.
+        // Right-click: focus + context menu
         if response.secondary_clicked() {
             self.menu_band = response.interact_pointer_pos().and_then(hit);
             if let Some(i) = self.menu_band {
@@ -658,7 +639,7 @@ impl EqUi {
         }
         if let Some(i) = self.menu_band {
             // Right-click focuses the band, and Solo is locked to the focus, so an active solo is
-            // always on this band here.
+            // always on this band
             let soloed = self.solo_on;
             // Solo needs an enabled band and at least one other active band.
             let band_enabled = self.params.bands[i].is_enabled();
@@ -685,7 +666,7 @@ impl EqUi {
             }
         }
 
-        // Hover: handle or ghost zone.
+        // Hover: handle or ghost zone
         let cursor_pos = response.hover_pos().filter(|p| rect.contains(*p));
         let hover_pos = if response.dragged() { None } else { cursor_pos };
         let hover_handle = hover_pos.and_then(hit);
@@ -715,9 +696,8 @@ impl EqUi {
         }
 
         // --- Drawing ------------------------------------------------------------------------
-        // Combined wrapped phase curve overlaid on the lower half. It sits above the analyzer
-        // (drawn earlier) but below every EQ curve. Branch-cut jumps break the polyline so wraps
-        // do not draw misleading vertical strokes.
+        // Combined wrapped phase curve overlaid on the lower half
+        // No vertical line on wraparound
         if let Some(pr) = phase_rect {
             let stroke = Stroke::new(2.0, COL_PHASE);
             for segment in phase_curve_segments(&overall_phase, pr, n) {
@@ -727,10 +707,7 @@ impl EqUi {
             }
         }
 
-        // Per-band curves (switched-off and Solo-bypassed bands are greyed out). These and the
-        // overall curve are drawn after the phase overlay so EQ curves stay on top. The focused
-        // or hovered band gets a transparent fill down to the 0 dB line to strengthen the visual
-        // link between its handle, fill and curve while keeping the overall curve on top.
+        // Per-band curves, fill when focused or hovered
         for v in &views {
             if v.inactive {
                 continue;
@@ -739,7 +716,13 @@ impl EqUi {
             if !emphasized {
                 continue;
             }
-            let fill = Color32::from_rgba_unmultiplied(v.color.r(), v.color.g(), v.color.b(), 51);
+            let alpha = if self.selected == Some(v.index) {
+                77
+            } else {
+                51
+            };
+            let fill =
+                Color32::from_rgba_unmultiplied(v.color.r(), v.color.g(), v.color.b(), alpha);
             fill_curve_to_zero(&painter, rect, &v.curve, range, fill);
         }
         for v in &views {
@@ -770,8 +753,7 @@ impl EqUi {
         let pts = curve_points(rect, range, &overall);
         painter.add(Shape::line(pts, Stroke::new(2.4, COL_OVERALL)));
 
-        // Ghost curve + handle for the hovered hot zone. The curve shape previews what a
-        // double-click would create; no text hint is drawn (it collided with the cursor readout).
+        // Ghost curve + handle for the hovered hot zone
         if let Some((_, _, core)) = ghost {
             let design = design_band(&core, fs);
             let ghost_color = Color32::from_rgba_unmultiplied(255, 255, 255, 32);
@@ -785,9 +767,7 @@ impl EqUi {
             painter.circle_stroke(hp, 7.0, Stroke::new(1.6, ghost_color));
         }
 
-        // Handles: larger circles with the band number drawn inside. Switched-off / Solo-bypassed
-        // bands get a transparent (graph-coloured) background, a dim band-coloured outline and a
-        // grey number. Non-focused handles are dimmed (30 % transparency) relative to the focus.
+        // Handles: circles with band number, different visuals for non-focused/disabled
         for v in &views {
             let selected = self.selected == Some(v.index);
             let hovered = hover_handle == Some(v.index);
@@ -840,10 +820,7 @@ impl EqUi {
             }
         }
 
-        // Live dynamics adjustment near each handle that has dynamics enabled (above the handle
-        // when there is room, otherwise below), clamped horizontally inside the graph. Zero
-        // adjustments are hidden. The label offset uses the resting handle radius so hovering
-        // (and growing the handle) never moves it.
+        // Live dynamics adjustment label near each handle
         for v in &views {
             let Some(label) = &v.dyn_label else {
                 continue;
@@ -858,8 +835,7 @@ impl EqUi {
             painter.text(pos, align, label, FontId::proportional(10.0), v.color);
         }
 
-        // Cursor readout: show the pointer's frequency and gain position so the ranges stay
-        // discoverable even without axis labels at the edges.
+        // Cursor readout: show the pointer's frequency and gain position
         if let Some(pointer) = cursor_pos {
             let freq = x_to_freq(pointer.x, rect);
             let db = y_to_db(pointer.y, rect, range);
@@ -879,9 +855,7 @@ impl EqUi {
             egui::StrokeKind::Inside,
         );
 
-        // Graph dB-range dropdown in the top-left corner of the graph: a compact transparent
-        // control with a slightly lighter border that doubles as the top axis label. Options omit
-        // the "dB" unit.
+        // Graph dB-range dropdown in the top-left corner of the graph
         let mut new_range = self.db_range;
         egui::Area::new(egui::Id::unique("graph_range_dropdown"))
             .order(egui::Order::Foreground)
@@ -899,7 +873,7 @@ impl EqUi {
                 w.open.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 16);
                 w.open.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 16);
                 ui.spacing_mut().button_padding = Vec2::new(4.0, 1.0);
-                egui::ComboBox::from_id_salt("db_range")
+                let range = egui::ComboBox::from_id_salt("db_range")
                     .selected_text(format!("±{:.0}", new_range))
                     .width(48.0)
                     .show_ui(ui, |ui| {
@@ -907,6 +881,9 @@ impl EqUi {
                             ui.selectable_value(&mut new_range, r, format!("±{r:.0}"));
                         }
                     });
+                range
+                    .response
+                    .on_hover_text("Maximum display range for EQ graph")
             });
         self.db_range = new_range;
     }
@@ -914,8 +891,7 @@ impl EqUi {
     /// Full-height magnitude graph grid: frequency and dB lines, with labels.
     fn draw_grid(&self, painter: &egui::Painter, rect: Rect, range: f32) {
         let font = FontId::proportional(10.0);
-        // Frequency lines and labels. 20 kHz is omitted: it sits on the right border and never
-        // displays cleanly; the hover readout shows the exact pointer frequency instead.
+        // Frequency lines and labels
         for &f in &[
             20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0,
         ] {
@@ -938,31 +914,36 @@ impl EqUi {
             );
         }
         // dB lines: steps depending on scale. 0 dB is emphasised.
-        let step = match range {
-            0.0..12.0 => 2.0f32,
-            12.0..24.00 => 3.0f32,
-            _ => 6.0f32,
-        };
+        let step = (range / 3.0).floor() * 0.5f32;
         let mut db = -range.floor();
         while db <= range {
             let y = db_to_y(db, rect, range);
             let strong = db.abs() < 0.01;
+            let is_int = (db - db.floor()).abs() < 0.01;
             painter.line_segment(
                 [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
                 Stroke::new(
                     if strong { 1.4 } else { 1.0 },
-                    if strong { COL_GRID_STRONG } else { COL_GRID },
+                    if strong {
+                        COL_GRID_STRONG
+                    } else if is_int {
+                        COL_GRID
+                    } else {
+                        COL_GRID_DIM
+                    },
                 ),
             );
-            // Skip the extreme lines: the bottom-left corner is where the first frequency label
-            // ("20") sits, and the top-left corner holds the range dropdown (which also labels
-            // the top of the axis). This keeps the X and Y axis labels from overlapping.
+            // Skip the extreme lines to avoid overlaps
             let extreme = db <= -range + 0.01 || db >= range - 0.01;
-            if !extreme {
+            if !extreme && !strong {
                 painter.text(
                     Pos2::new(rect.left() + 4.0, y - 1.0),
                     Align2::LEFT_BOTTOM,
-                    format!("{db:+.0}"),
+                    if is_int {
+                        format!("{db:+.0}")
+                    } else {
+                        format!("{db:+.1}")
+                    },
                     font.clone(),
                     COL_TEXT,
                 );
@@ -971,9 +952,7 @@ impl EqUi {
         }
     }
 
-    /// Phase overlay guides: only horizontal ±180° / ±90° / 0° lines over the lower half; the
-    /// existing magnitude grid already supplies the frequency lines and labels. Degree labels are
-    /// centered horizontally at the graph midpoint, clear of the dB labels on the left.
+    /// Phase overlay guides
     fn draw_phase_grid(&self, painter: &egui::Painter, rect: Rect) {
         let font = FontId::proportional(10.0);
         for deg in [-180.0f32, -90.0, 0.0, 90.0, 180.0] {
@@ -983,7 +962,11 @@ impl EqUi {
                 [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
                 Stroke::new(
                     if strong { 1.4 } else { 1.0 },
-                    if strong { COL_GRID_STRONG } else { COL_GRID },
+                    if strong {
+                        COL_GRID_STRONG
+                    } else {
+                        COL_GRID_DIM
+                    },
                 ),
             );
             if deg.abs() < PHASE_BREAK_DEG {

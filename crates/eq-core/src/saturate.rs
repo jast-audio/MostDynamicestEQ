@@ -310,11 +310,7 @@ impl OsState {
         let mut p = (self.down_pos[stage] + 1) % ring;
         self.down_pos[stage] = p;
         self.down_hist[stage][p] = a;
-        let taps: &[f64] = if stage == 0 {
-            &self.taps_long
-        } else {
-            &self.taps_short
-        };
+        let taps = self.taps(stage);
         let hist = &self.down_hist[stage];
         let mut acc = hist[(p + ring - d) % ring];
         for k in 0..d {
@@ -425,13 +421,7 @@ impl Saturator {
     }
 
     #[inline]
-    fn nonlinear(
-        kind: SaturationKind,
-        v: f64,
-        dc_x1: &mut f64,
-        dc_y1: &mut f64,
-        tape_mem: &mut f64,
-    ) -> f64 {
+    fn nonlinear(&mut self, kind: SaturationKind, v: f64) -> f64 {
         match kind {
             SaturationKind::Off => v,
             SaturationKind::SoftClip => v.tanh(),
@@ -439,9 +429,9 @@ impl Saturator {
                 // Asymmetric softness + DC blocker (keeps the asymmetric offset out of the mix).
                 const BIAS: f64 = 0.28;
                 let y = (v * 1.15 + BIAS).tanh() - BIAS.tanh();
-                let out = y - *dc_x1 + 0.999 * *dc_y1;
-                *dc_x1 = y;
-                *dc_y1 = out;
+                let out = y - self.dc_x1 + 0.999 * self.dc_y1;
+                self.dc_x1 = y;
+                self.dc_y1 = out;
                 out
             }
             SaturationKind::DiodeFold => {
@@ -453,8 +443,8 @@ impl Saturator {
             SaturationKind::Tape => {
                 // Hysteresis-ish magnetic memory before the soft clip.
                 let driven = v * 1.15;
-                let y = (*tape_mem + 0.45 * driven).tanh();
-                *tape_mem += 0.35 * (driven - *tape_mem);
+                let y = (self.tape_mem + 0.45 * driven).tanh();
+                self.tape_mem += 0.35 * (driven - self.tape_mem);
                 y
             }
         }
@@ -475,13 +465,7 @@ impl Saturator {
         let factor = p.oversample.factor().clamp(1, MAX_FACTOR);
 
         if factor <= 1 {
-            let wet = Self::nonlinear(
-                p.kind,
-                x * drive,
-                &mut self.dc_x1,
-                &mut self.dc_y1,
-                &mut self.tape_mem,
-            );
+            let wet = self.nonlinear(p.kind, x * drive);
             let y = x * (1.0 - mix) + wet * mix;
             return y * out_gain;
         }
@@ -509,13 +493,7 @@ impl Saturator {
 
         // Nonlinearity at the oversampled rate.
         for v in buf[..factor].iter_mut() {
-            *v = Self::nonlinear(
-                p.kind,
-                *v * drive,
-                &mut self.dc_x1,
-                &mut self.dc_y1,
-                &mut self.tape_mem,
-            );
+            *v = self.nonlinear(p.kind, *v * drive);
         }
 
         // Decimation cascade back to the base rate.
@@ -533,41 +511,6 @@ impl Saturator {
         let dry = self.inner.os.dry_delayed(x);
         let y = dry * (1.0 - mix) + wet_base * mix;
         y * out_gain
-    }
-}
-
-/// One pre- or post-filter saturation slot of a band: a [`Saturator`] plus the active check, so
-/// callers can call [`SatSlot::process`] unconditionally (an inactive slot is a pass-through).
-/// Keeps the "Off or zero mix = bypass" rule in one place.
-#[derive(Clone, Debug)]
-pub struct SatSlot {
-    sat: Saturator,
-}
-
-impl SatSlot {
-    pub fn new() -> Self {
-        Self {
-            sat: Saturator::new(),
-        }
-    }
-
-    pub fn reset(&mut self) {
-        self.sat.reset();
-    }
-
-    #[inline]
-    pub fn process(&mut self, x: f64, p: &SaturatorParams) -> f64 {
-        if p.is_active() {
-            self.sat.process(x, p)
-        } else {
-            x
-        }
-    }
-}
-
-impl Default for SatSlot {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

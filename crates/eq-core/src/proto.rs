@@ -31,12 +31,6 @@ const MAX_STAGES: usize = ORDER_MAX;
 // Legacy analytic helpers (still used by diagnostics/tests)
 // ---------------------------------------------------------------------------------------------
 
-/// Digital prewarping helper retained for diagnostics: `tan(π f / fs)`.
-#[inline]
-pub fn warp(freq: f64, sample_rate: f64) -> f64 {
-    (PI * freq / sample_rate).tan()
-}
-
 /// Butterworth section Qs for an all-pole order (`order / 2` values, low Q first).
 pub fn butterworth_qs(order: usize) -> Vec<f64> {
     let n = order.max(1) as f64;

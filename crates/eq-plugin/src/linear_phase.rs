@@ -22,7 +22,7 @@ use eq_core::linear::{design_magnitude_fir, gain_control_unit, DelayLine, Stereo
 use eq_core::params::{
     BandKind, BandParams as CoreBandParams, KernelPreset, PhaseMode, GAIN_MAX_DB,
 };
-use eq_core::saturate::{SatSlot, SaturatorParams};
+use eq_core::saturate::{Saturator, SaturatorParams};
 use eq_core::{design_band, dry_effect_sum, BandDesign};
 
 use crate::dynamics_slot::DynamicsSlot;
@@ -51,8 +51,8 @@ impl SatBandSnap {
 /// Per-channel pre/post saturator state plus the snapshot it was last synced with, shared by the
 /// minimum-phase band slots and the linear-phase engine.
 pub struct SatSlots {
-    pub pre: [SatSlot; 2],
-    pub post: [SatSlot; 2],
+    pub pre: [Saturator; 2],
+    pub post: [Saturator; 2],
     snap: SatBandSnap,
 }
 
@@ -65,8 +65,8 @@ impl Default for SatSlots {
 impl SatSlots {
     pub fn new() -> Self {
         Self {
-            pre: [SatSlot::new(), SatSlot::new()],
-            post: [SatSlot::new(), SatSlot::new()],
+            pre: [Saturator::new(), Saturator::new()],
+            post: [Saturator::new(), Saturator::new()],
             snap: SatBandSnap::default(),
         }
     }

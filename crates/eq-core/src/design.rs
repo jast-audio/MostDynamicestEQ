@@ -154,31 +154,6 @@ impl AnalogStage {
     pub const fn new(num: [f64; 3], den: [f64; 3]) -> Self {
         Self { num, den }
     }
-
-    /// `H(1/p)`: reverse numerator and denominator coefficients, then cancel any common power
-    /// of `p`. First-order sections create a common factor `p` under reversal; leaving it in
-    /// would add a pole-zero pair at `z = 1` that is numerically fragile.
-    pub fn highpass(self) -> Self {
-        let [n0, n1, n2] = self.num;
-        let [d0, d1, d2] = self.den;
-        let mut num = [n2, n1, n0];
-        let mut den = [d2, d1, d0];
-        while num[0] == 0.0 && den[0] == 0.0 && (num[1] != 0.0 || den[1] != 0.0) {
-            num = [num[1], num[2], 0.0];
-            den = [den[1], den[2], 0.0];
-        }
-        Self { num, den }
-    }
-
-    /// `H(p·c)` scaling of the prototype frequency axis: multiplies coefficient of `p^k` by `c^k`.
-    pub fn scaled(self, c: f64) -> Self {
-        let [n0, n1, n2] = self.num;
-        let [d0, d1, d2] = self.den;
-        Self {
-            num: [n0, n1 * c, n2 * c * c],
-            den: [d0, d1 * c, d2 * c * c],
-        }
-    }
 }
 
 /// Bilinear transform of an analog prototype section with prewarping.
@@ -225,9 +200,4 @@ pub fn bilinear_stage(a: AnalogStage, gamma: f64) -> Stage {
         a1: ad1 * inv,
         a2: ad2 * inv,
     }
-}
-
-/// Convert a list of analog stages into digital stages for the same prewarped mapping.
-pub fn bilinear_cascade(stages: &[AnalogStage], gamma: f64) -> Vec<Stage> {
-    stages.iter().map(|&a| bilinear_stage(a, gamma)).collect()
 }

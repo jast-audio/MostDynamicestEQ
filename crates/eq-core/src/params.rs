@@ -178,9 +178,10 @@ impl BandKind {
     }
 }
 
-/// All steps of the fixed slope ladder in dB/oct: 6, 12, …, 96.
-pub fn slope_ladder() -> Vec<f64> {
-    (ORDER_MIN..=ORDER_MAX).map(order_to_slope).collect()
+/// Pole order clamped to `1..=max` for a slope in dB/oct, rounded to the 6 dB/oct ladder.
+fn order_for_slope(slope_db_oct: f64, max: usize) -> usize {
+    let order = (slope_db_oct / SLOPE_STEP_DB_OCT).round();
+    order.clamp(ORDER_MIN as f64, max as f64) as usize
 }
 
 /// Slope in dB/oct for a pole order on the ladder.
@@ -191,8 +192,7 @@ pub fn order_to_slope(order: usize) -> f64 {
 /// Nearest valid pole order (1..=16) for a slope in dB/oct: rounded to the 6 dB/oct ladder and
 /// clamped. Every band type uses the same ladder.
 pub fn slope_to_order(slope_db_oct: f64) -> usize {
-    let order = (slope_db_oct / SLOPE_STEP_DB_OCT).round();
-    order.clamp(ORDER_MIN as f64, ORDER_MAX as f64) as usize
+    order_for_slope(slope_db_oct, ORDER_MAX)
 }
 
 /// Complete description of one band. For [`BandKind::Tilt`], `gain_db` holds the maximum tilt
@@ -226,18 +226,13 @@ impl BandParams {
 
     /// Pole order selected by the current slope (`1..=16`, or `1..=8` for tilt).
     pub fn order(&self) -> usize {
-        let max = self.kind.max_order();
-        let order = (self.slope_db_oct / SLOPE_STEP_DB_OCT).round();
-        order.clamp(ORDER_MIN as f64, max as f64) as usize
+        order_for_slope(self.slope_db_oct, self.kind.max_order())
     }
 
     /// Clamp every field into its supported range and snap the slope to the ladder.
     pub fn clamped(mut self) -> Self {
         self.freq = self.freq.clamp(F_MIN, F_MAX);
-        let max = self.kind.max_order();
-        let order = (self.slope_db_oct / SLOPE_STEP_DB_OCT).round();
-        let order = order.clamp(ORDER_MIN as f64, max as f64) as usize;
-        self.slope_db_oct = order as f64 * SLOPE_STEP_DB_OCT;
+        self.slope_db_oct = self.order() as f64 * SLOPE_STEP_DB_OCT;
         self.q = self.q.clamp(Q_MIN, Q_MAX);
         self.gain_db = if self.kind.uses_tilt() {
             self.gain_db.clamp(-TILT_MAX_GAIN_DB, TILT_MAX_GAIN_DB)

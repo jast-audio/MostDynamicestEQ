@@ -2,7 +2,7 @@
 //! sections). Allocation-free after construction.
 
 use crate::design::{BandDesign, StageState};
-use crate::saturate::{SatSlot, SaturatorParams};
+use crate::saturate::{Saturator, SaturatorParams};
 
 /// Stereo processor for one band. Processing channel `ch` only touches that channel's state, so
 /// independent L/R processing is just `process(0, l)` / `process(1, r)`.
@@ -128,7 +128,7 @@ pub fn dry_effect_sum(
     x_delayed: f64,
     effect: f64,
     mix: f64,
-    post: &mut SatSlot,
+    post: &mut Saturator,
     post_params: &SaturatorParams,
 ) -> f64 {
     x_delayed + mix.clamp(0.0, 1.0) * post.process(effect, post_params)

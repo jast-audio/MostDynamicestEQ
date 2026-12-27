@@ -230,6 +230,17 @@ pub fn design_zero_phase_fir(
     kernel
 }
 
+/// Design a zero-phase FIR from a magnitude target `magnitude(freq_hz)` sampled over the audio
+/// band (frequencies are clamped just below Nyquist).
+pub fn design_magnitude_fir(
+    half: usize,
+    sample_rate: f64,
+    magnitude: impl Fn(f64) -> f64,
+) -> Vec<f64> {
+    let fs = sample_rate.max(1.0);
+    design_zero_phase_fir(half, fs, |f| magnitude(f.clamp(1.0, 0.4999 * fs)))
+}
+
 #[inline]
 fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()

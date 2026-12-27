@@ -18,7 +18,7 @@
 //! one; layout/latency changes rebuild the stage chain.
 
 use eq_core::dynamics::{effective_tilt_db_oct, effective_value_db};
-use eq_core::linear::{design_zero_phase_fir, gain_control_unit, DelayLine, StereoConvolver, HOP};
+use eq_core::linear::{design_magnitude_fir, gain_control_unit, DelayLine, StereoConvolver, HOP};
 use eq_core::params::{
     BandKind, BandParams as CoreBandParams, KernelPreset, PhaseMode, GAIN_MAX_DB,
 };
@@ -45,6 +45,65 @@ impl SatBandSnap {
     #[inline]
     pub fn is_active(&self) -> bool {
         self.pre.is_active() || self.post.is_active()
+    }
+}
+
+/// Per-channel pre/post saturator state plus the snapshot it was last synced with, shared by the
+/// minimum-phase band slots and the linear-phase engine.
+pub struct SatSlots {
+    pub pre: [SatSlot; 2],
+    pub post: [SatSlot; 2],
+    snap: SatBandSnap,
+}
+
+impl Default for SatSlots {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SatSlots {
+    pub fn new() -> Self {
+        Self {
+            pre: [SatSlot::new(), SatSlot::new()],
+            post: [SatSlot::new(), SatSlot::new()],
+            snap: SatBandSnap::default(),
+        }
+    }
+
+    /// Reset both slots' processing state, keeping the remembered snapshot.
+    pub fn reset_state(&mut self) {
+        for s in self.pre.iter_mut().chain(self.post.iter_mut()) {
+            s.reset();
+        }
+    }
+
+    /// Reset both slots' processing state and forget the snapshot.
+    pub fn clear(&mut self) {
+        self.reset_state();
+        self.snap = SatBandSnap::default();
+    }
+
+    /// The saturation snapshot most recently passed to [`Self::sync_kind_changes`].
+    pub fn current(&self) -> SatBandSnap {
+        self.snap
+    }
+
+    /// Reset a slot whose kind changed while it was active, then remember `sat`.
+    pub fn sync_kind_changes(&mut self, sat: &SatBandSnap) {
+        let pre_changed = self.snap.pre.kind != sat.pre.kind && self.snap.pre.is_active();
+        let post_changed = self.snap.post.kind != sat.post.kind && self.snap.post.is_active();
+        if pre_changed {
+            for s in &mut self.pre {
+                s.reset();
+            }
+        }
+        if post_changed {
+            for s in &mut self.post {
+                s.reset();
+            }
+        }
+        self.snap = *sat;
     }
 }
 
@@ -139,30 +198,44 @@ pub fn plan_stages(inputs: &[BandInput; NUM_BANDS], fs: f64) -> StagePlan {
     let mut plan = StagePlan::default();
     let is_linear = |input: &BandInput| input.enabled && input.phase == PhaseMode::Linear;
     let is_dynamic = |input: &BandInput| input.dyn_on && input.core.kind.supports_dynamics();
-    let mut count = 0usize;
-    let mut any_own_stage = false;
-    for input in inputs {
-        if is_linear(input) {
-            count += 1;
-            plan.global_half = plan.global_half.max(input.kernel.half_length_for(fs));
-            any_own_stage |= input.sat.is_active() || input.mix < 1.0;
-        }
-    }
-    if count == 0 {
+    if !inputs.iter().any(is_linear) {
         return plan;
     }
+    plan.global_half = inputs
+        .iter()
+        .filter(|input| is_linear(input))
+        .map(|input| input.kernel.half_length_for(fs))
+        .max()
+        .unwrap_or(0);
     plan.base_delay = plan.global_half + HOP;
 
+    // Saturators and per-band mixes break commutativity, so with either active every linear band
+    // gets its own stage in band order; otherwise static bands share one stage and each dynamic
+    // band gets a gain stage.
+    let any_own_stage = inputs
+        .iter()
+        .any(|input| is_linear(input) && (input.sat.is_active() || input.mix < 1.0));
     let mut stages = [StageDesc {
         kind: StageKind::Static,
         sat_latency: 0,
     }; NUM_BANDS];
     let mut len = 0usize;
-    if any_own_stage {
-        for (band, input) in inputs.iter().enumerate() {
-            if !is_linear(input) {
-                continue;
-            }
+    if !any_own_stage
+        && inputs
+            .iter()
+            .any(|input| is_linear(input) && !is_dynamic(input))
+    {
+        stages[len] = StageDesc {
+            kind: StageKind::Static,
+            sat_latency: 0,
+        };
+        len += 1;
+    }
+    for (band, input) in inputs.iter().enumerate() {
+        if !is_linear(input) {
+            continue;
+        }
+        if any_own_stage {
             let kind = if is_dynamic(input) {
                 StageKind::Gain(band)
             } else {
@@ -173,22 +246,7 @@ pub fn plan_stages(inputs: &[BandInput; NUM_BANDS], fs: f64) -> StagePlan {
                 sat_latency: input.sat.latency_samples(),
             };
             len += 1;
-        }
-    } else {
-        let any_static = inputs
-            .iter()
-            .any(|input| is_linear(input) && !is_dynamic(input));
-        if any_static {
-            stages[len] = StageDesc {
-                kind: StageKind::Static,
-                sat_latency: 0,
-            };
-            len += 1;
-        }
-        for (band, input) in inputs.iter().enumerate() {
-            if !(is_linear(input) && is_dynamic(input)) {
-                continue;
-            }
+        } else if is_dynamic(input) {
             stages[len] = StageDesc {
                 kind: StageKind::Gain(band),
                 sat_latency: 0,
@@ -198,8 +256,9 @@ pub fn plan_stages(inputs: &[BandInput; NUM_BANDS], fs: f64) -> StagePlan {
     }
     plan.stages = stages;
     plan.len = len;
-    plan.latency = (0..len)
-        .map(|k| plan.base_delay + plan.stages[k].sat_latency)
+    plan.latency = plan.stages[..len]
+        .iter()
+        .map(|stage| plan.base_delay + stage.sat_latency)
         .sum();
     plan
 }
@@ -220,27 +279,23 @@ pub fn snapshot_latency(bands: &[BandInput; NUM_BANDS], fs: f64) -> usize {
 
 struct LinBandState {
     core: CoreBandParams,
-    sat: SatBandSnap,
     mix: f64,
     active_linear: bool,
     dyn_active: bool,
     /// One dynamics unit per channel plus its rebuild keys (shared with the min-phase chain).
     dynamics: DynamicsSlot,
-    pre_sat: [SatSlot; 2],
-    post_sat: [SatSlot; 2],
+    sat: SatSlots,
 }
 
 impl Default for LinBandState {
     fn default() -> Self {
         Self {
             core: CoreBandParams::new(BandKind::Bell, 1000.0),
-            sat: SatBandSnap::default(),
             mix: 1.0,
             active_linear: false,
             dyn_active: false,
             dynamics: DynamicsSlot::new(),
-            pre_sat: [SatSlot::new(), SatSlot::new()],
-            post_sat: [SatSlot::new(), SatSlot::new()],
+            sat: SatSlots::new(),
         }
     }
 }
@@ -249,9 +304,7 @@ impl LinBandState {
     /// Reset all runtime state but keep the dynamics units and active flags (host reset).
     fn reset_state(&mut self) {
         self.dynamics.reset();
-        for s in self.pre_sat.iter_mut().chain(self.post_sat.iter_mut()) {
-            s.reset();
-        }
+        self.sat.reset_state();
     }
 
     /// Forget everything derived from parameters and sample rate: drops the dynamics units,
@@ -261,9 +314,7 @@ impl LinBandState {
         self.dynamics.clear();
         self.active_linear = false;
         self.dyn_active = false;
-        for s in self.pre_sat.iter_mut().chain(self.post_sat.iter_mut()) {
-            s.reset();
-        }
+        self.sat.reset_state();
     }
 }
 
@@ -310,13 +361,12 @@ impl LinStage {
 
     fn reset(&mut self) {
         self.conv.reset();
-        for d in &mut self.delay_x {
-            d.reset();
-        }
-        for d in &mut self.delay_u {
-            d.reset();
-        }
-        for d in &mut self.delay_full {
+        for d in self
+            .delay_x
+            .iter_mut()
+            .chain(self.delay_u.iter_mut())
+            .chain(self.delay_full.iter_mut())
+        {
             d.reset();
         }
     }
@@ -391,9 +441,7 @@ impl LinearEngine {
             let state = &mut self.states[i];
             let active_linear = input.enabled && input.phase == PhaseMode::Linear;
             if state.active_linear && !active_linear {
-                for s in state.pre_sat.iter_mut().chain(state.post_sat.iter_mut()) {
-                    s.reset();
-                }
+                state.sat.reset_state();
             }
             state.active_linear = active_linear;
             state.dyn_active = active_linear && input.dyn_on && input.core.kind.supports_dynamics();
@@ -401,18 +449,7 @@ impl LinearEngine {
                 state.core = input.core;
                 state.mix = input.mix;
             }
-
-            if state.sat.pre.kind != input.sat.pre.kind && state.sat.pre.is_active() {
-                for s in &mut state.pre_sat {
-                    s.reset();
-                }
-            }
-            if state.sat.post.kind != input.sat.post.kind && state.sat.post.is_active() {
-                for s in &mut state.post_sat {
-                    s.reset();
-                }
-            }
-            state.sat = input.sat;
+            state.sat.sync_kind_changes(&input.sat);
 
             if state.dyn_active {
                 state.dynamics.sync(&input.snap, fs);
@@ -455,7 +492,6 @@ impl LinearEngine {
             self.latency_samples = 0;
             return;
         }
-
         let global_half = plan.global_half;
         let base_delay = plan.base_delay;
         let any_own_stage = self.scratch_keys.iter().any(|k| k.sat_stage || k.mix_stage);
@@ -473,64 +509,43 @@ impl LinearEngine {
                 .collect();
             (!static_keys.is_empty()).then(|| build_static_kernel(&static_keys, fs, global_half))
         };
+        let keys = &self.scratch_keys;
 
-        // One kernel per planned stage, in stage order. Saturators and per-band mixes break
-        // commutativity, so with either active every band has its own `StaticBand` or `Gain`
-        // stage.
-        let mut kernels: Vec<Vec<f64>> = Vec::with_capacity(plan.len);
-        for desc in &plan.stages[..plan.len] {
-            let kernel = match desc.kind {
-                StageKind::Static => static_kernel
-                    .take()
-                    .expect("static stage implies static bands"),
-                StageKind::StaticBand(band) => {
-                    build_band_kernel(&self.key_of(band), fs, global_half)
-                }
-                StageKind::Gain(band) => build_gain_kernel(&self.key_of(band), fs, global_half),
-            };
-            kernels.push(kernel);
-        }
-
-        let descs: Vec<(StageKind, &Vec<f64>, usize)> = plan.stages[..plan.len]
-            .iter()
-            .zip(kernels.iter())
-            .map(|(desc, kernel)| (desc.kind, kernel, desc.sat_latency))
-            .collect();
-
-        let same_layout = self.stages.len() == descs.len()
+        let same_layout = self.stages.len() == plan.len
             && self
                 .stages
                 .iter()
-                .zip(descs.iter())
-                .all(|(s, (kind, _, extra))| s.kind == *kind && s.delay_len == base_delay + *extra)
+                .zip(plan.stages[..plan.len].iter())
+                .all(|(s, desc)| {
+                    s.kind == desc.kind && s.delay_len == base_delay + desc.sat_latency
+                })
             && self.stages.iter().all(|s| s.base_delay == base_delay);
 
         if same_layout {
             // Same stages and latency: update kernels in place with a crossfade.
-            for (stage, (_, kernel, _)) in self.stages.iter_mut().zip(descs.iter()) {
-                stage.conv.set_kernel(kernel);
+            for (stage, desc) in self.stages.iter_mut().zip(plan.stages[..plan.len].iter()) {
+                let kernel =
+                    build_stage_kernel(desc.kind, keys, fs, global_half, &mut static_kernel);
+                stage.conv.set_kernel(&kernel);
             }
         } else {
-            self.stages = descs
-                .into_iter()
-                .map(|(kind, kernel, extra)| LinStage::new(kind, kernel, base_delay, extra))
-                .collect();
+            let mut stages = Vec::with_capacity(plan.len);
+            for desc in &plan.stages[..plan.len] {
+                let kernel =
+                    build_stage_kernel(desc.kind, keys, fs, global_half, &mut static_kernel);
+                stages.push(LinStage::new(
+                    desc.kind,
+                    &kernel,
+                    base_delay,
+                    desc.sat_latency,
+                ));
+            }
+            self.stages = stages;
             for state in &mut self.states {
-                for s in state.pre_sat.iter_mut().chain(state.post_sat.iter_mut()) {
-                    s.reset();
-                }
+                state.sat.reset_state();
             }
         }
         self.latency_samples = plan.latency;
-    }
-
-    /// Plan key of `band` in the current block's `scratch_keys`.
-    fn key_of(&self, band: usize) -> BandKey {
-        self.scratch_keys
-            .iter()
-            .find(|k| k.band == band)
-            .copied()
-            .expect("planned stage references an active linear-phase band")
     }
 
     /// Process one sample through the linear-phase section. `x` is the output of the
@@ -558,9 +573,10 @@ impl LinearEngine {
                 }
                 StageKind::StaticBand(band) => {
                     let state = &mut states[band];
-                    let pre = state.sat.pre;
-                    let post = state.sat.post;
-                    let u = state.pre_sat[ch].process(x, &pre);
+                    let sat = state.sat.current();
+                    let pre = sat.pre;
+                    let post = sat.post;
+                    let u = state.sat.pre[ch].process(x, &pre);
                     let conv = stage.conv.process(ch, u);
                     let u_del = stage.delay_u[ch].process(u);
                     let x_del = stage.delay_x[ch].process(x);
@@ -568,15 +584,16 @@ impl LinearEngine {
                         x_del,
                         conv - u_del,
                         state.mix,
-                        &mut state.post_sat[ch],
+                        &mut state.sat.post[ch],
                         &post,
                     );
                 }
                 StageKind::Gain(band) => {
                     let state = &mut states[band];
-                    let pre = state.sat.pre;
-                    let post = state.sat.post;
-                    let u = state.pre_sat[ch].process(x, &pre);
+                    let sat = state.sat.current();
+                    let pre = sat.pre;
+                    let post = sat.post;
+                    let u = state.sat.pre[ch].process(x, &pre);
                     let conv = stage.conv.process(ch, u);
                     let x_del = stage.delay_x[ch].process(x);
                     let kind = state.core.kind;
@@ -593,7 +610,7 @@ impl LinearEngine {
                         effective_value_db(static_value, r, GAIN_MAX_DB)
                     };
                     let effect = (gain_control_unit(kind, value_eff) - 1.0) * conv;
-                    x = dry_effect_sum(x_del, effect, state.mix, &mut state.post_sat[ch], &post);
+                    x = dry_effect_sum(x_del, effect, state.mix, &mut state.sat.post[ch], &post);
                 }
             }
         }
@@ -604,8 +621,7 @@ impl LinearEngine {
 /// Shared kernel: product of all static linear-phase band magnitudes, zero-phase and windowed.
 fn build_static_kernel(keys: &[BandKey], fs: f64, half: usize) -> Vec<f64> {
     let designs: Vec<BandDesign> = keys.iter().map(|k| design_band(&k.core, fs)).collect();
-    design_zero_phase_fir(half, fs, |f| {
-        let fq = f.clamp(1.0, 0.4999 * fs);
+    design_magnitude_fir(half, fs, move |fq| {
         let db: f64 = designs.iter().map(|d| d.response_db(fq, fs)).sum();
         10f64.powf((db / 20.0).clamp(-60.0, 60.0))
     })
@@ -615,8 +631,7 @@ fn build_static_kernel(keys: &[BandKey], fs: f64, half: usize) -> Vec<f64> {
 /// their own stage (saturation active).
 fn build_band_kernel(key: &BandKey, fs: f64, half: usize) -> Vec<f64> {
     let design = design_band(&key.core, fs);
-    design_zero_phase_fir(half, fs, |f| {
-        let fq = f.clamp(1.0, 0.4999 * fs);
+    design_magnitude_fir(half, fs, move |fq| {
         10f64.powf(design.response_db(fq, fs) / 20.0)
     })
 }
@@ -628,24 +643,42 @@ fn build_band_kernel(key: &BandKey, fs: f64, half: usize) -> Vec<f64> {
 fn build_gain_kernel(key: &BandKey, fs: f64, half: usize) -> Vec<f64> {
     let kind = key.core.kind;
     let u0 = gain_control_unit(kind, key.core.gain_db);
-    if (u0 - 1.0).abs() > 1e-6 {
-        let design = design_band(&key.core, fs);
-        let denom = u0 - 1.0;
-        design_zero_phase_fir(half, fs, move |f| {
-            let fq = f.clamp(1.0, 0.4999 * fs);
-            let h0 = 10f64.powf(design.response_db(fq, fs) / 20.0);
-            (h0 - 1.0) / denom
-        })
+    let (core, denom) = if (u0 - 1.0).abs() > 1e-6 {
+        (key.core, u0 - 1.0)
     } else {
         let mut delta_core = key.core;
         delta_core.gain_db = key.core.gain_db + 0.01;
-        let design = design_band(&delta_core, fs);
-        let denom = gain_control_unit(kind, delta_core.gain_db) - u0;
-        design_zero_phase_fir(half, fs, move |f| {
-            let fq = f.clamp(1.0, 0.4999 * fs);
-            let h = 10f64.powf(design.response_db(fq, fs) / 20.0);
-            (h - 1.0) / denom
-        })
+        (delta_core, gain_control_unit(kind, delta_core.gain_db) - u0)
+    };
+    let design = design_band(&core, fs);
+    design_magnitude_fir(half, fs, move |fq| {
+        let h = 10f64.powf(design.response_db(fq, fs) / 20.0);
+        (h - 1.0) / denom
+    })
+}
+
+/// Key of an active linear-phase band in the current block's scratch keys.
+fn key_of(keys: &[BandKey], band: usize) -> BandKey {
+    keys.iter()
+        .find(|k| k.band == band)
+        .copied()
+        .expect("planned stage references an active linear-phase band")
+}
+
+/// Kernel for one planned stage. `static_kernel` is consumed by the single `Static` stage.
+fn build_stage_kernel(
+    kind: StageKind,
+    keys: &[BandKey],
+    fs: f64,
+    global_half: usize,
+    static_kernel: &mut Option<Vec<f64>>,
+) -> Vec<f64> {
+    match kind {
+        StageKind::Static => static_kernel
+            .take()
+            .expect("static stage implies static bands"),
+        StageKind::StaticBand(band) => build_band_kernel(&key_of(keys, band), fs, global_half),
+        StageKind::Gain(band) => build_gain_kernel(&key_of(keys, band), fs, global_half),
     }
 }
 

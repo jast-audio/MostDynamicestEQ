@@ -30,8 +30,8 @@ pub use dynamics::{
     SidechainMatrix, SidechainRole, Weighting, LEVEL_FLOOR_DB, SC_EQ_MAX_BANDS, SC_MAX_DB,
 };
 pub use linear::{
-    design_zero_phase_fir, fft, gain_control_unit, gain_delta_mix, zero_phase_response,
-    zero_phase_response_db, DelayLine, FirConvolver, StereoConvolver, HOP,
+    design_magnitude_fir, design_zero_phase_fir, fft, gain_control_unit, gain_delta_mix,
+    zero_phase_response, zero_phase_response_db, DelayLine, FirConvolver, StereoConvolver, HOP,
 };
 pub use params::{BandKind, BandParams, KernelPreset, PhaseMode, F_MAX, F_MIN, NEUTRAL_Q};
 pub use process::{dry_effect_sum, BandProcessor};

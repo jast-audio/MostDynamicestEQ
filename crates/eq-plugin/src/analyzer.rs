@@ -185,10 +185,6 @@ pub struct DelayRing {
 }
 
 impl DelayRing {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Resize to `len` samples and clear. Allocates if the length differs.
     pub fn reset(&mut self, len: usize) {
         if self.len != len {
@@ -218,6 +214,53 @@ impl DelayRing {
         let next = p + 1;
         self.pos[ch] = if next == self.len { 0 } else { next };
         delayed
+    }
+}
+
+/// A [`DelayRing`] paired with the transient listening mode that owns it. Activation resets the
+/// ring to the mode's latency when the mode was off or the latency changed; deactivation only
+/// marks it off so a host reset can clear the samples without freeing the buffer.
+#[derive(Default)]
+pub struct ModeDelay {
+    ring: DelayRing,
+    active: bool,
+}
+
+impl ModeDelay {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Mark the owning mode active with the given delay length and return the ring.
+    pub fn activate(&mut self, len: usize) -> &mut DelayRing {
+        if !self.active || self.ring.len() != len {
+            self.ring.reset(len);
+        }
+        self.active = true;
+        &mut self.ring
+    }
+
+    /// Mark the owning mode inactive without touching the ring's contents.
+    pub fn deactivate(&mut self) {
+        self.active = false;
+    }
+
+    /// Clear the ring's samples, keeping its allocation, and mark the mode inactive.
+    pub fn reset(&mut self) {
+        let len = self.ring.len();
+        self.ring.reset(len);
+        self.active = false;
+    }
+
+    /// Release the ring's buffer and mark the mode inactive (new sample rate / activation).
+    pub fn clear(&mut self) {
+        self.ring.reset(0);
+        self.active = false;
+    }
+
+    #[inline]
+    pub fn process(&mut self, ch: usize, x: f64) -> f64 {
+        self.ring.process(ch, x)
     }
 }
 
@@ -328,7 +371,7 @@ mod tests {
 
     #[test]
     fn delay_ring_delays_by_its_length_and_wraps() {
-        let mut d = DelayRing::new();
+        let mut d = DelayRing::default();
         d.reset(4);
         let out: Vec<f64> = (0..10).map(|i| d.process(0, i as f64)).collect();
         assert_eq!(out, vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);

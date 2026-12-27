@@ -3,6 +3,7 @@
 //! (including the full-band reset).
 
 use egui::{Align2, Color32, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+use eq_core::params::slope_to_order;
 use eq_core::BandParams as CoreBandParams;
 use nice_plug::context::gui::ParamSetter;
 use nice_plug::prelude::*;
@@ -134,6 +135,44 @@ pub(super) fn choice_row<T: Copy + PartialEq>(
         }
     });
     picked
+}
+
+/// Frequency readout shared by the band list, band labels and the sidechain EQ editor.
+pub(super) fn fmt_freq(f: f64) -> String {
+    if f < 1000.0 {
+        format!("{f:.0} Hz")
+    } else {
+        format!("{:.2} kHz", f / 1000.0)
+    }
+}
+
+/// Slope ladder row: previous arrow, dropdown and next arrow. Returns the newly chosen slope when
+/// it differs from `current`.
+pub(super) fn slope_row(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    options: &[f64],
+    current: f64,
+) -> Option<f64> {
+    let mut chosen = current;
+    ui.horizontal(|ui| {
+        label_cell(ui, "Slope");
+        if step_arrow(ui, "⏴", "Previous slope") {
+            chosen = step_slope(options, current, -1);
+        }
+        egui::ComboBox::from_id_salt(id_salt)
+            .selected_text(format!("{:.0} dB/oct", current))
+            .width(100.0)
+            .show_ui(ui, |ui| {
+                for s in options {
+                    ui.selectable_value(&mut chosen, *s, format!("{s:.0} dB/oct"));
+                }
+            });
+        if step_arrow(ui, "⏵", "Next slope") {
+            chosen = step_slope(options, current, 1);
+        }
+    });
+    ((chosen - current).abs() > 1e-6).then_some(chosen)
 }
 
 /// One step along the slope ladder with wraparound (`dir` = −1 previous, +1 next). Unknown
@@ -372,6 +411,31 @@ fn drag_value_speed(value: f32, min: f32, max: f32, logarithmic: bool) -> f64 {
     }
 }
 
+/// Draggable numeric field with skew-aware drag speed and fixed decimals. `min_width` widens the
+/// field to a fixed column width when set (used to align compact fields with the slider rows).
+#[allow(clippy::too_many_arguments)]
+fn drag_value_field(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    suffix: &str,
+    min: f32,
+    max: f32,
+    logarithmic: bool,
+    decimals: usize,
+    min_width: Option<f32>,
+) -> egui::Response {
+    let speed = drag_value_speed(*value, min, max, logarithmic);
+    let mut drag = egui::DragValue::new(value)
+        .range(min..=max)
+        .speed(speed)
+        .suffix(suffix)
+        .fixed_decimals(decimals);
+    if let Some(width) = min_width {
+        drag = drag.min_size(Vec2::new(width, ui.spacing().interact_size.y));
+    }
+    ui.add(drag)
+}
+
 /// Compact parameter field: a plain label followed by a draggable numeric text field (no
 /// slider), for rows that pack several controls side by side. Uses the same skew-aware drag speed
 /// and formatting as the slider rows.
@@ -390,15 +454,16 @@ pub(super) fn compact_param_field(
     let logarithmic = range_is_logarithmic(param.range());
     let mut value = param.value().clamp(min, max);
     let decimals = display_decimals(precision, value);
-    let speed = drag_value_speed(value, min, max, logarithmic);
     compact_label(ui, label);
-    let response = ui.add(
-        egui::DragValue::new(&mut value)
-            .range(min..=max)
-            .speed(speed)
-            .suffix(suffix)
-            .fixed_decimals(decimals)
-            .min_size(Vec2::new(width, ui.spacing().interact_size.y)),
+    let response = drag_value_field(
+        ui,
+        &mut value,
+        suffix,
+        min,
+        max,
+        logarithmic,
+        decimals,
+        Some(width),
     );
     let response = if tip.is_empty() {
         response
@@ -451,15 +516,73 @@ pub(super) fn slider_row_with_range(
     min: f32,
     max: f32,
 ) {
+    slider_row_impl(
+        ui,
+        label,
+        suffix,
+        precision,
+        tip,
+        param.value(),
+        min,
+        max,
+        range_is_logarithmic(param.range()),
+        param.default_plain_value(),
+        |v| set_f32(setter, param, v),
+    );
+}
+
+/// One "label + slider" row for a value that is not a host parameter (e.g. persisted sidechain
+/// EQ settings). Mirrors [`slider_row_with_range`] including double-click reset, the value field
+/// and the reset/copy/paste context menu.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn value_slider_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    suffix: &str,
+    precision: Precision,
+    tip: &str,
+    value: f32,
+    min: f32,
+    max: f32,
+    logarithmic: bool,
+    default: f32,
+    set: impl FnMut(f32),
+) {
+    slider_row_impl(
+        ui,
+        label,
+        suffix,
+        precision,
+        tip,
+        value,
+        min,
+        max,
+        logarithmic,
+        default,
+        set,
+    );
+}
+
+/// Shared body of the "label + slider + value field" rows. Three fixed columns: label | expanding
+/// slider rail | right-aligned value field. The rail width is derived from the available row
+/// width minus the two fixed columns, so the row always fits exactly (no panel-widening feedback
+/// loop) and values line up on the right.
+#[allow(clippy::too_many_arguments)]
+fn slider_row_impl(
+    ui: &mut egui::Ui,
+    label: &str,
+    suffix: &str,
+    precision: Precision,
+    tip: &str,
+    value: f32,
+    min: f32,
+    max: f32,
+    logarithmic: bool,
+    default: f32,
+    mut set: impl FnMut(f32),
+) {
     let range = min..=max;
-    let logarithmic = range_is_logarithmic(param.range());
-    let value = param.value();
-    // Three fixed columns: label | expanding slider rail | right-aligned value field. The rail
-    // width is derived from the available row width minus the two fixed columns, so the row
-    // always fits exactly (no panel-widening feedback loop) and values line up on the right.
-    let row_width = ui.available_width();
-    let spacing = ui.spacing().item_spacing.x;
-    let rail = (row_width - LABEL_COL_WIDTH - VALUE_COL_WIDTH - 2.0 * spacing).max(40.0);
+    let rail = slider_rail_width(ui);
     ui.horizontal(|ui| {
         label_cell(ui, label);
         ui.spacing_mut().slider_width = rail;
@@ -484,10 +607,8 @@ pub(super) fn slider_row_with_range(
                     .button_double_clicked(egui::PointerButton::Primary)
                     && i.pointer.interact_pos().is_some_and(|p| r.rect.contains(p))
             });
-        if let Some(new_value) =
-            slider_commit(double_clicked, r.changed(), v, param.default_plain_value())
-        {
-            set_f32(setter, param, new_value);
+        if let Some(new_value) = slider_commit(double_clicked, r.changed(), v, default) {
+            set(new_value);
             v = new_value;
         }
         if double_clicked {
@@ -505,92 +626,9 @@ pub(super) fn slider_row_with_range(
                 .max_rect(value_rect)
                 .layout(egui::Layout::right_to_left(egui::Align::Center)),
             |ui| {
-                let speed = drag_value_speed(v, min, max, logarithmic);
                 let mut dv = v;
-                let dr = ui.add(
-                    egui::DragValue::new(&mut dv)
-                        .range(range.clone())
-                        .speed(speed)
-                        .suffix(suffix)
-                        .fixed_decimals(decimals),
-                );
-                if dr.changed() {
-                    set_f32(setter, param, dv);
-                }
-                attach_value_context_menu(&dr, dv, param.default_plain_value(), min, max, |v| {
-                    set_f32(setter, param, v)
-                });
-            },
-        );
-    });
-}
-
-/// One "label + slider" row for a value that is not a host parameter (e.g. persisted sidechain
-/// EQ settings). Mirrors [`slider_row_with_range`] including double-click reset, the value field
-/// and the reset/copy/paste context menu.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn value_slider_row(
-    ui: &mut egui::Ui,
-    label: &str,
-    suffix: &str,
-    precision: Precision,
-    tip: &str,
-    value: f32,
-    min: f32,
-    max: f32,
-    logarithmic: bool,
-    default: f32,
-    mut set: impl FnMut(f32),
-) {
-    let range = min..=max;
-    let row_width = ui.available_width();
-    let spacing = ui.spacing().item_spacing.x;
-    let rail = (row_width - LABEL_COL_WIDTH - VALUE_COL_WIDTH - 2.0 * spacing).max(40.0);
-    ui.horizontal(|ui| {
-        label_cell(ui, label);
-        ui.spacing_mut().slider_width = rail;
-        let mut v = value.clamp(min, max);
-        let mut r = ui.add(
-            egui::Slider::new(&mut v, range.clone())
-                .logarithmic(logarithmic)
-                .smart_aim(false)
-                .show_value(false),
-        );
-        if !tip.is_empty() {
-            r = r.on_hover_text(tip);
-        }
-        let double_clicked = r.double_clicked()
-            || ui.input(|i| {
-                i.pointer
-                    .button_double_clicked(egui::PointerButton::Primary)
-                    && i.pointer.interact_pos().is_some_and(|p| r.rect.contains(p))
-            });
-        if let Some(new_value) = slider_commit(double_clicked, r.changed(), v, default) {
-            set(new_value);
-            v = new_value;
-        }
-        if double_clicked {
-            ui.ctx().request_repaint();
-        }
-        let decimals = display_decimals(precision, v);
-        let (value_rect, _) = ui.allocate_exact_size(
-            Vec2::new(VALUE_COL_WIDTH, ui.spacing().interact_size.y),
-            Sense::hover(),
-        );
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(value_rect)
-                .layout(egui::Layout::right_to_left(egui::Align::Center)),
-            |ui| {
-                let speed = drag_value_speed(v, min, max, logarithmic);
-                let mut dv = v;
-                let dr = ui.add(
-                    egui::DragValue::new(&mut dv)
-                        .range(range.clone())
-                        .speed(speed)
-                        .suffix(suffix)
-                        .fixed_decimals(decimals),
-                );
+                let dr =
+                    drag_value_field(ui, &mut dv, suffix, min, max, logarithmic, decimals, None);
                 if dr.changed() {
                     set(dv);
                 }
@@ -598,6 +636,12 @@ pub(super) fn value_slider_row(
             },
         );
     });
+}
+
+/// Width available to the slider rail in a label + slider + value-field row.
+fn slider_rail_width(ui: &egui::Ui) -> f32 {
+    let spacing = ui.spacing().item_spacing.x;
+    (ui.available_width() - LABEL_COL_WIDTH - VALUE_COL_WIDTH - 2.0 * spacing).max(40.0)
 }
 
 /// Read text from the system clipboard for the parameter context menu's Paste action.
@@ -700,7 +744,7 @@ pub(super) fn apply_core(setter: &ParamSetter, b: &BandParamSet, core: &CoreBand
     set_f32(setter, &b.freq, p.freq as f32);
     set_f32(setter, &b.gain, p.gain_db as f32);
     set_f32(setter, &b.q, p.q as f32);
-    b.set_order((p.slope_db_oct / 6.0).round() as i32);
+    b.set_order(slope_to_order(p.slope_db_oct) as i32);
 }
 
 /// Write every host parameter in one field list (grouped by setter kind) from `$d` into `$b`.
@@ -1050,10 +1094,7 @@ mod tests {
                 ("Own band ×", 1.0, ""),
                 ("Fullband in ×", 0.0, ""),
             ] {
-                let row_width = ui.available_width();
-                let spacing = ui.spacing().item_spacing.x;
-                let rail =
-                    (row_width - LABEL_COL_WIDTH - VALUE_COL_WIDTH - 2.0 * spacing).max(40.0);
+                let rail = slider_rail_width(ui);
                 ui.horizontal(|ui| {
                     label_cell(ui, label);
                     ui.spacing_mut().slider_width = rail;

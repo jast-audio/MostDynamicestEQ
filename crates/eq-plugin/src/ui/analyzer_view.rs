@@ -23,12 +23,18 @@ pub(super) const ANALYZER_DEFAULT_RANGE_DB: f32 = 80.0;
 /// Tick step of the analyzer's right-hand dB axis.
 const ANALYZER_TICK_STEP_DB: f32 = 20.0;
 
-/// Analyzer axis ticks from 0 dBFS down to the configured floor, inclusive.
-fn analyzer_ticks_db(range_db: f32) -> Vec<f32> {
-    let floor_db = -range_db.clamp(
+/// Clamp an analyzer range setting to the selectable options and return the configured floor in
+/// dB below 0 dBFS.
+fn clamped_range_db(range_db: f32) -> f32 {
+    range_db.clamp(
         ANALYZER_RANGE_OPTIONS_DB[0],
         ANALYZER_RANGE_OPTIONS_DB[ANALYZER_RANGE_OPTIONS_DB.len() - 1],
-    );
+    )
+}
+
+/// Analyzer axis ticks from 0 dBFS down to the configured floor, inclusive.
+fn analyzer_ticks_db(range_db: f32) -> Vec<f32> {
+    let floor_db = -clamped_range_db(range_db);
     let mut ticks = Vec::new();
     let mut db = 0.0f32;
     while db >= floor_db - 0.01 {
@@ -36,6 +42,15 @@ fn analyzer_ticks_db(range_db: f32) -> Vec<f32> {
         db -= ANALYZER_TICK_STEP_DB;
     }
     ticks
+}
+
+/// Peak follower for the analyzer display: jumps up immediately, decays smoothly.
+fn peak_follow(raw: f32, state: &mut f32) {
+    if raw >= *state {
+        *state = raw;
+    } else {
+        *state += (raw - *state) * 0.25;
+    }
 }
 
 /// Box-average `values` over nearby points in pixel x (inclusive radius) into `out`.
@@ -145,10 +160,7 @@ impl EqUi {
     /// configured floor (`-analyzer_range_db`) to 0 dBFS, independent of the EQ's ±dB axis.
     /// When shown, a dBFS axis is drawn inside the right edge of the graph.
     pub(super) fn draw_analyzer(&mut self, painter: &egui::Painter, rect: Rect, fs: f64) {
-        let floor_db = -self.analyzer_range_db.clamp(
-            ANALYZER_RANGE_OPTIONS_DB[0],
-            ANALYZER_RANGE_OPTIONS_DB[ANALYZER_RANGE_OPTIONS_DB.len() - 1],
-        );
+        let floor_db = -clamped_range_db(self.analyzer_range_db);
         let n = ANALYZER_FFT_SIZE;
         let bins = n / 2 + 1;
         if let Some(target) = self.sidechain_eq_editor {
@@ -187,18 +199,8 @@ impl EqUi {
         for k in 0..bins {
             let raw_in = self.an_db_in[k].clamp(floor_db, 6.0);
             let raw_out = self.an_db_out[k].clamp(floor_db, 6.0);
-            let si = &mut self.an_smooth_in[k];
-            if raw_in >= *si {
-                *si = raw_in;
-            } else {
-                *si += (raw_in - *si) * 0.25;
-            }
-            let so = &mut self.an_smooth_out[k];
-            if raw_out >= *so {
-                *so = raw_out;
-            } else {
-                *so += (raw_out - *so) * 0.25;
-            }
+            peak_follow(raw_in, &mut self.an_smooth_in[k]);
+            peak_follow(raw_out, &mut self.an_smooth_out[k]);
         }
         let k_start = ((F_MIN * n as f64 / fs).ceil() as usize).clamp(1, bins - 1);
         let k_end =

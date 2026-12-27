@@ -8,8 +8,8 @@ use nice_plug::prelude::*;
 
 use super::{
     DetectorParam, DynamicsModeParam, Persisted, PersistedSidechain, ScEntry, ScSection,
-    ScSourcePreset, ShapeParam, WeightingParam, MAX_DYN_INSTANCES, NUM_SC_SOURCES, SC_SRC_EXT,
-    SC_SRC_FULL, SC_SRC_OWN,
+    ScSourcePreset, ShapeParam, MAX_DYN_INSTANCES, NUM_SC_SOURCES, SC_SRC_EXT, SC_SRC_FULL,
+    SC_SRC_OWN,
 };
 
 /// Parameters of one dynamics mode instance.
@@ -199,11 +199,8 @@ impl DynamicsParamSet {
                 self.sc_matrix.set_entry(section, source, ScEntry::empty());
             }
         }
-        self.sc_matrix.set_entry(
-            ScSection::Additive,
-            SC_SRC_OWN,
-            ScEntry::new(DetectorParam::Rms, 5.0, WeightingParam::None),
-        );
+        self.sc_matrix
+            .set_entry(ScSection::Additive, SC_SRC_OWN, ScEntry::own_band());
         self.sc_matrix.clear_eq_chains();
     }
 
@@ -285,7 +282,7 @@ impl DynamicsParamSet {
             add: self.sc_entries_for(ScSection::Additive),
             rel: self.sc_entries_for(ScSection::Relative),
             eq_chains: std::array::from_fn(|idx| {
-                let (section, source) = sc_eq_slot(idx);
+                let (section, source) = SC_EQ_SLOTS[idx];
                 self.sc_matrix.eq_chain(section, source)
             }),
         }
@@ -293,19 +290,17 @@ impl DynamicsParamSet {
 }
 
 /// The four chain-capable `(section, source)` slots, indexed by the `DynSnap::eq_chains` array.
-fn sc_eq_slot(idx: usize) -> (ScSection, usize) {
-    match idx {
-        0 => (ScSection::Additive, SC_SRC_FULL),
-        1 => (ScSection::Additive, SC_SRC_EXT),
-        2 => (ScSection::Relative, SC_SRC_FULL),
-        _ => (ScSection::Relative, SC_SRC_EXT),
-    }
-}
+const SC_EQ_SLOTS: [(ScSection, usize); 4] = [
+    (ScSection::Additive, SC_SRC_FULL),
+    (ScSection::Additive, SC_SRC_EXT),
+    (ScSection::Relative, SC_SRC_FULL),
+    (ScSection::Relative, SC_SRC_EXT),
+];
 
 fn default_sc_entries(section: ScSection) -> [ScEntry; NUM_SC_SOURCES] {
     let mut entries = [ScEntry::empty(); NUM_SC_SOURCES];
     if section == ScSection::Additive {
-        entries[SC_SRC_OWN] = ScEntry::new(DetectorParam::Rms, 5.0, WeightingParam::None);
+        entries[SC_SRC_OWN] = ScEntry::own_band();
     }
     entries
 }
@@ -350,14 +345,13 @@ impl DynSnap {
 
     /// Sidechain EQ chain for one contributor section/source.
     pub fn eq_chain(&self, section: ScSection, source: usize) -> SidechainEqChain {
-        let idx = match (section, source) {
-            (ScSection::Additive, SC_SRC_FULL) => 0,
-            (ScSection::Additive, SC_SRC_EXT) => 1,
-            (ScSection::Relative, SC_SRC_FULL) => 2,
-            (ScSection::Relative, SC_SRC_EXT) => 3,
-            _ => return SidechainEqChain::default(),
-        };
-        self.eq_chains[idx]
+        match SC_EQ_SLOTS
+            .iter()
+            .position(|&slot| slot == (section, source))
+        {
+            Some(idx) => self.eq_chains[idx],
+            None => SidechainEqChain::default(),
+        }
     }
 
     /// Build the core sidechain matrix from the persisted contributor entries.

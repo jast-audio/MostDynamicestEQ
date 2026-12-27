@@ -6,6 +6,34 @@ use eq_core::saturate::{OversampleFactor, SaturationKind};
 use eq_core::BandKind;
 use nice_plug::prelude::*;
 
+/// Generate the `to_core` conversion for a parameter enum whose variants match an `eq_core`
+/// enum by name.
+macro_rules! map_to_core {
+    ($param:ident => $core:ty { $($variant:ident),+ $(,)? }) => {
+        impl $param {
+            pub fn to_core(self) -> $core {
+                match self {
+                    $( $param::$variant => <$core>::$variant, )+
+                }
+            }
+        }
+    };
+}
+
+/// Same as [`map_to_core`], plus the reverse `from_core` conversion.
+macro_rules! map_both_ways {
+    ($param:ident <=> $core:ty { $($variant:ident),+ $(,)? }) => {
+        map_to_core!($param => $core { $($variant),+ });
+        impl $param {
+            pub fn from_core(value: $core) -> Self {
+                match value {
+                    $( <$core>::$variant => $param::$variant, )+
+                }
+            }
+        }
+    };
+}
+
 #[derive(Enum, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BandKindParam {
     LowPass,
@@ -16,6 +44,15 @@ pub enum BandKindParam {
     Tilt,
 }
 
+map_both_ways!(BandKindParam <=> BandKind {
+    LowPass,
+    HighPass,
+    LowShelf,
+    HighShelf,
+    Bell,
+    Tilt,
+});
+
 impl BandKindParam {
     pub const ALL: [BandKindParam; 6] = [
         BandKindParam::LowPass,
@@ -25,28 +62,6 @@ impl BandKindParam {
         BandKindParam::Bell,
         BandKindParam::Tilt,
     ];
-
-    pub fn to_core(self) -> BandKind {
-        match self {
-            BandKindParam::LowPass => BandKind::LowPass,
-            BandKindParam::HighPass => BandKind::HighPass,
-            BandKindParam::LowShelf => BandKind::LowShelf,
-            BandKindParam::HighShelf => BandKind::HighShelf,
-            BandKindParam::Bell => BandKind::Bell,
-            BandKindParam::Tilt => BandKind::Tilt,
-        }
-    }
-
-    pub fn from_core(kind: BandKind) -> Self {
-        match kind {
-            BandKind::LowPass => BandKindParam::LowPass,
-            BandKind::HighPass => BandKindParam::HighPass,
-            BandKind::LowShelf => BandKindParam::LowShelf,
-            BandKind::HighShelf => BandKindParam::HighShelf,
-            BandKind::Bell => BandKindParam::Bell,
-            BandKind::Tilt => BandKindParam::Tilt,
-        }
-    }
 
     pub fn label(self) -> &'static str {
         self.to_core().label()
@@ -72,6 +87,8 @@ pub enum PhaseModeParam {
     Linear,
 }
 
+map_to_core!(PhaseModeParam => PhaseMode { Minimum, Linear });
+
 impl PhaseModeParam {
     pub const ALL: [PhaseModeParam; 2] = [PhaseModeParam::Minimum, PhaseModeParam::Linear];
 
@@ -81,13 +98,6 @@ impl PhaseModeParam {
             .get(v as usize)
             .copied()
             .unwrap_or(PhaseModeParam::Minimum)
-    }
-
-    pub fn to_core(self) -> PhaseMode {
-        match self {
-            PhaseModeParam::Minimum => PhaseMode::Minimum,
-            PhaseModeParam::Linear => PhaseMode::Linear,
-        }
     }
 
     pub fn label(self) -> &'static str {
@@ -113,6 +123,14 @@ pub enum KernelPresetParam {
     Highest,
 }
 
+map_to_core!(KernelPresetParam => KernelPreset {
+    Short,
+    Balanced,
+    Long,
+    Higher,
+    Highest,
+});
+
 impl KernelPresetParam {
     pub const ALL: [KernelPresetParam; 5] = [
         KernelPresetParam::Short,
@@ -128,16 +146,6 @@ impl KernelPresetParam {
             .get(v as usize)
             .copied()
             .unwrap_or(KernelPresetParam::Balanced)
-    }
-
-    pub fn to_core(self) -> KernelPreset {
-        match self {
-            KernelPresetParam::Short => KernelPreset::Short,
-            KernelPresetParam::Balanced => KernelPreset::Balanced,
-            KernelPresetParam::Long => KernelPreset::Long,
-            KernelPresetParam::Higher => KernelPreset::Higher,
-            KernelPresetParam::Highest => KernelPreset::Highest,
-        }
     }
 
     pub fn label(self) -> &'static str {
@@ -160,6 +168,8 @@ pub enum SaturationKindParam {
     Tape,
 }
 
+map_to_core!(SaturationKindParam => SaturationKind { Off, SoftClip, Tube, DiodeFold, Tape });
+
 impl SaturationKindParam {
     pub const ALL: [SaturationKindParam; 5] = [
         SaturationKindParam::Off,
@@ -175,16 +185,6 @@ impl SaturationKindParam {
             .get(v as usize)
             .copied()
             .unwrap_or(SaturationKindParam::Off)
-    }
-
-    pub fn to_core(self) -> SaturationKind {
-        match self {
-            SaturationKindParam::Off => SaturationKind::Off,
-            SaturationKindParam::SoftClip => SaturationKind::SoftClip,
-            SaturationKindParam::Tube => SaturationKind::Tube,
-            SaturationKindParam::DiodeFold => SaturationKind::DiodeFold,
-            SaturationKindParam::Tape => SaturationKind::Tape,
-        }
     }
 
     pub fn label(self) -> &'static str {
@@ -260,6 +260,13 @@ pub enum DynamicsModeParam {
     UpwardExpansion,
 }
 
+map_to_core!(DynamicsModeParam => DynamicsMode {
+    DownwardCompression,
+    UpwardCompression,
+    DownwardExpansion,
+    UpwardExpansion,
+});
+
 impl DynamicsModeParam {
     pub const ALL: [DynamicsModeParam; 4] = [
         DynamicsModeParam::DownwardCompression,
@@ -267,15 +274,6 @@ impl DynamicsModeParam {
         DynamicsModeParam::DownwardExpansion,
         DynamicsModeParam::UpwardExpansion,
     ];
-
-    pub fn to_core(self) -> DynamicsMode {
-        match self {
-            DynamicsModeParam::DownwardCompression => DynamicsMode::DownwardCompression,
-            DynamicsModeParam::UpwardCompression => DynamicsMode::UpwardCompression,
-            DynamicsModeParam::DownwardExpansion => DynamicsMode::DownwardExpansion,
-            DynamicsModeParam::UpwardExpansion => DynamicsMode::UpwardExpansion,
-        }
-    }
 
     pub fn label(self) -> &'static str {
         self.to_core().label()
@@ -338,6 +336,8 @@ pub enum WeightingParam {
     C,
 }
 
+map_to_core!(WeightingParam => Weighting { None, K, A, C });
+
 impl WeightingParam {
     pub const ALL: [WeightingParam; 4] = [
         WeightingParam::None,
@@ -345,15 +345,6 @@ impl WeightingParam {
         WeightingParam::A,
         WeightingParam::C,
     ];
-
-    pub fn to_core(self) -> Weighting {
-        match self {
-            WeightingParam::None => Weighting::None,
-            WeightingParam::K => Weighting::K,
-            WeightingParam::A => Weighting::A,
-            WeightingParam::C => Weighting::C,
-        }
-    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -382,16 +373,10 @@ pub enum ShapeParam {
     Vca,
 }
 
+map_to_core!(ShapeParam => BallisticsShape { Exponential, Opto, Vca });
+
 impl ShapeParam {
     pub const ALL: [ShapeParam; 3] = [ShapeParam::Exponential, ShapeParam::Opto, ShapeParam::Vca];
-
-    pub fn to_core(self) -> BallisticsShape {
-        match self {
-            ShapeParam::Exponential => BallisticsShape::Exponential,
-            ShapeParam::Opto => BallisticsShape::Opto,
-            ShapeParam::Vca => BallisticsShape::Vca,
-        }
-    }
 
     pub fn label(self) -> &'static str {
         self.to_core().label()

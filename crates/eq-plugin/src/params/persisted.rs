@@ -60,23 +60,23 @@ impl<T: PersistedValue> PersistentField<'_, u32> for Persisted<T> {
     }
 }
 
-macro_rules! impl_persisted_value {
+macro_rules! impl_persisted_enum {
     ($ty:ty) => {
         impl PersistedValue for $ty {
             fn decode(bits: u32) -> Self {
                 Self::from_u32(bits)
             }
             fn encode(self) -> u32 {
-                self as u32
+                <$ty>::ALL.iter().position(|&v| v == self).unwrap_or(0) as u32
             }
         }
     };
 }
 
-impl_persisted_value!(PhaseModeParam);
-impl_persisted_value!(KernelPresetParam);
-impl_persisted_value!(SaturationKindParam);
-impl_persisted_value!(OversampleParam);
+impl_persisted_enum!(PhaseModeParam);
+impl_persisted_enum!(KernelPresetParam);
+impl_persisted_enum!(SaturationKindParam);
+impl_persisted_enum!(OversampleParam);
 
 impl PersistedValue for bool {
     fn decode(bits: u32) -> Self {
@@ -107,7 +107,7 @@ impl PersistedValue for BandKindParam {
         BandKindParam::ALL
             .iter()
             .position(|&kind| kind == self)
-            .unwrap_or(4) as u32
+            .unwrap_or(0) as u32
     }
 }
 

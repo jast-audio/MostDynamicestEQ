@@ -5,16 +5,19 @@ use std::sync::atomic::Ordering;
 
 use egui::Color32;
 use eq_core::dynamics::{SidechainEqBand, SidechainEqChain, SC_EQ_MAX_BANDS};
-use eq_core::params::{F_MAX, F_MIN, GAIN_MAX_DB, NEUTRAL_Q, Q_MAX, Q_MIN, TILT_MAX_GAIN_DB};
+use eq_core::params::{
+    slope_to_order, F_MAX, F_MIN, GAIN_MAX_DB, NEUTRAL_Q, Q_MAX, Q_MIN, SLOPE_STEP_DB_OCT,
+    TILT_MAX_GAIN_DB,
+};
 use eq_core::BandKind;
 use nice_plug::context::gui::{GuiContext, ParamSetter};
 
 use super::theme::{band_color, COL_TEXT};
 use super::widgets::{
     attach_value_context_menu, chevron_button, choice_row, choices, compact_button_spacing,
-    compact_label, compact_param_field, headphones_button, label_cell, reset_dynamics_instance,
-    set_bool, set_enum, set_f32, slider_row, slider_row_with_range, step_arrow, step_slope,
-    toggle_button, trash_button, value_slider_row, Precision,
+    compact_label, compact_param_field, fmt_freq, headphones_button, label_cell,
+    reset_dynamics_instance, set_bool, set_enum, set_f32, slider_row, slider_row_with_range,
+    slope_row, toggle_button, trash_button, value_slider_row, Precision,
 };
 use super::{EqUi, SettingsTab, SidechainEqTarget};
 use crate::params::{
@@ -24,20 +27,10 @@ use crate::params::{
     NUM_SC_SOURCES, SC_BAND_BASE, SC_SRC_EXT, SC_SRC_FULL, SC_SRC_OWN,
 };
 
-fn fmt_freq(f: f64) -> String {
-    if f < 1000.0 {
-        format!("{f:.0} Hz")
-    } else {
-        format!("{:.2} kHz", f / 1000.0)
-    }
-}
-
 fn sat_summary(b: &BandParamSet, pre: bool) -> String {
-    let (kind, drive, os) = if pre {
-        (b.sat_pre_type(), b.sat_pre_drive.value(), b.sat_pre_os())
-    } else {
-        (b.sat_post_type(), b.sat_post_drive.value(), b.sat_post_os())
-    };
+    let kind = b.sat_kind(pre);
+    let drive = b.sat_drive(pre).value();
+    let os = b.sat_os(pre);
     if kind == SaturationKindParam::Off {
         "Off".to_owned()
     } else {
@@ -52,7 +45,7 @@ fn sat_summary(b: &BandParamSet, pre: bool) -> String {
 /// Whether the Filter tab shows the Q slider: order-1 LP/HP and shelves are a single real pole
 /// with no resonance control, and tilt has no Q. Bell keeps Q at every order.
 fn q_control_visible(kind: BandKind, order: i32) -> bool {
-    kind.uses_q() && !(order == 1 && kind != BandKind::Bell)
+    !(order == 1 && kind != BandKind::Bell)
 }
 
 fn post_sat_warning(b: &BandParamSet) -> Option<&'static str> {
@@ -377,21 +370,9 @@ impl EqUi {
         pre: bool,
         post_warning: Option<&'static str>,
     ) {
-        let kind = if pre {
-            b.sat_pre_type()
-        } else {
-            b.sat_post_type()
-        };
-        let label = if pre {
-            "Pre-saturation"
-        } else {
-            "Post-saturation"
-        };
-        let id_salt = if pre {
-            ("pre_sat", band)
-        } else {
-            ("post_sat", band)
-        };
+        let kind = b.sat_kind(pre);
+        let label = BandParamSet::sat_label(pre);
+        let id_salt = BandParamSet::sat_id_salt(band, pre);
         if kind == SaturationKindParam::Off {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(label).strong());
@@ -412,11 +393,7 @@ impl EqUi {
                             );
                         state.set_open(true);
                         state.store(ui.ctx());
-                        if pre {
-                            b.set_sat_pre_type(option);
-                        } else {
-                            b.set_sat_post_type(option);
-                        }
+                        b.set_sat_kind(pre, option);
                     }
                 }
             });
@@ -441,32 +418,14 @@ impl EqUi {
     }
 
     fn draw_sat_slot(ui: &mut egui::Ui, setter: &ParamSetter, b: &BandParamSet, pre: bool) {
-        let (kind_of, drive_p, mix_p, trim_p) = if pre {
-            (
-                b.sat_pre_type(),
-                &b.sat_pre_drive,
-                &b.sat_pre_mix,
-                &b.sat_pre_trim,
-            )
-        } else {
-            (
-                b.sat_post_type(),
-                &b.sat_post_drive,
-                &b.sat_post_mix,
-                &b.sat_post_trim,
-            )
-        };
+        let kind_of = b.sat_kind(pre);
         let options = choices(
             SaturationKindParam::ALL,
             SaturationKindParam::short_label,
             SaturationKindParam::label,
         );
         if let Some(kind) = choice_row(ui, "Type", kind_of, &options) {
-            if pre {
-                b.set_sat_pre_type(kind);
-            } else {
-                b.set_sat_post_type(kind);
-            }
+            b.set_sat_kind(pre, kind);
         }
         // Hide drive/mix/trim while the slot is Off.
         if kind_of == SaturationKindParam::Off {
@@ -479,7 +438,7 @@ impl EqUi {
             Precision::General,
             "Input drive into the nonlinearity, in dB",
             setter,
-            drive_p,
+            b.sat_drive(pre),
         );
         slider_row(
             ui,
@@ -488,7 +447,7 @@ impl EqUi {
             Precision::General,
             "Blend between clean (0) and saturated (1)",
             setter,
-            mix_p,
+            b.sat_mix(pre),
         );
         slider_row(
             ui,
@@ -497,20 +456,15 @@ impl EqUi {
             Precision::General,
             "Output trim after saturation, in dB",
             setter,
-            trim_p,
+            b.sat_trim(pre),
         );
         let os_options = choices(
             OversampleParam::ALL,
             OversampleParam::short_label,
             OversampleParam::label,
         );
-        let (os, set_os): (OversampleParam, fn(&BandParamSet, OversampleParam)) = if pre {
-            (b.sat_pre_os(), BandParamSet::set_sat_pre_os)
-        } else {
-            (b.sat_post_os(), BandParamSet::set_sat_post_os)
-        };
-        if let Some(picked) = choice_row(ui, "Oversample", os, &os_options) {
-            set_os(b, picked);
+        if let Some(picked) = choice_row(ui, "Oversample", b.sat_os(pre), &os_options) {
+            b.set_sat_os(pre, picked);
         }
     }
 
@@ -570,43 +524,14 @@ impl EqUi {
         }
 
         // --- Q ------------------------------------------------------------------------------
-        if q_control_visible(core_kind, order_of(b)) {
-            slider_row(
-                ui,
-                "Q",
-                "",
-                Precision::Q,
-                "",
-                setter,
-                &b.q,
-            );
+        if q_control_visible(core_kind, b.order()) {
+            slider_row(ui, "Q", "", Precision::Q, "", setter, &b.q);
         }
 
         // --- Slope (fixed ladder): dropdown plus previous/next arrows with wraparound ---------
-        if core_kind.uses_slope() {
-            let options = core_kind.slope_options();
-            let current = b.to_core().slope_db_oct;
-            let mut chosen = current;
-            ui.horizontal(|ui| {
-                label_cell(ui, "Slope");
-                if step_arrow(ui, "⏴", "Previous slope") {
-                    chosen = step_slope(&options, current, -1);
-                }
-                egui::ComboBox::from_id_salt("band_slope")
-                    .selected_text(format!("{:.0} dB/oct", current))
-                    .width(100.0)
-                    .show_ui(ui, |ui| {
-                        for s in &options {
-                            ui.selectable_value(&mut chosen, *s, format!("{s:.0} dB/oct"));
-                        }
-                    });
-                if step_arrow(ui, "⏵", "Next slope") {
-                    chosen = step_slope(&options, current, 1);
-                }
-            });
-            if (chosen - current).abs() > 1e-6 {
-                b.set_order((chosen / 6.0).round() as i32);
-            }
+        let options = core_kind.slope_options();
+        if let Some(chosen) = slope_row(ui, "band_slope", &options, b.to_core().slope_db_oct) {
+            b.set_order(slope_to_order(chosen) as i32);
         }
 
         // --- Phase --------------------------------------------------------------------------
@@ -1702,37 +1627,22 @@ impl EqUi {
                 );
             }
 
-            if kind.uses_slope() {
-                let options = kind.slope_options();
-                let current = band.order as f64 * 6.0;
-                let mut chosen = current;
-                ui.horizontal(|ui| {
-                    label_cell(ui, "Slope");
-                    if step_arrow(ui, "◀", "Previous slope") {
-                        chosen = step_slope(&options, current, -1);
-                    }
-                    egui::ComboBox::from_id_salt((
-                        "sc_eq_slope",
-                        target.band,
-                        target.instance,
-                        target.section,
-                        target.source,
-                        sel,
-                    ))
-                    .selected_text(format!("{:.0} dB/oct", current))
-                    .width(100.0)
-                    .show_ui(ui, |ui| {
-                        for s in &options {
-                            ui.selectable_value(&mut chosen, *s, format!("{s:.0} dB/oct"));
-                        }
-                    });
-                    if step_arrow(ui, "▶", "Next slope") {
-                        chosen = step_slope(&options, current, 1);
-                    }
-                });
-                if (chosen - current).abs() > 1e-6 {
-                    band.order = (chosen / 6.0).round() as u8;
-                }
+            let options = kind.slope_options();
+            let current = band.order as f64 * SLOPE_STEP_DB_OCT;
+            if let Some(chosen) = slope_row(
+                ui,
+                (
+                    "sc_eq_slope",
+                    target.band,
+                    target.instance,
+                    target.section,
+                    target.source,
+                    sel,
+                ),
+                &options,
+                current,
+            ) {
+                band.order = slope_to_order(chosen) as u8;
             }
 
             let band = band.clamped();
@@ -1854,10 +1764,6 @@ fn move_dynamics_instance(b: &BandParamSet, slot: usize, dir: isize) {
         }
     }
     b.set_dynamics_order(new_order);
-}
-
-fn order_of(b: &BandParamSet) -> i32 {
-    b.order()
 }
 
 #[cfg(test)]

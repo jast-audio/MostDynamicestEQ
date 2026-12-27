@@ -31,7 +31,7 @@ mod params;
 mod sidechain;
 mod ui;
 
-use analyzer::{AnalyzerShared, AuditionState, CaptureRing, DelayRing, ListenMode};
+use analyzer::{AnalyzerShared, AuditionState, CaptureRing, DelayRing, ListenMode, ModeDelay};
 use dynamics_slot::DynamicsSlot;
 use sidechain::SidechainSourceBank;
 
@@ -339,8 +339,7 @@ pub struct EqPlugin {
     /// Transient solo/delta listening state shared UI → audio.
     audition: Arc<AuditionState>,
     /// Latency-aligned dry input delay used while delta listening is active.
-    delta_delay: DelayRing,
-    delta_was_on: bool,
+    delta_delay: ModeDelay,
     /// True after a block with no enabled bands has synced all engines to idle. Lets completely
     /// empty plugin instances bypass the per-block snapshot/linear sync work.
     idle_ready: bool,
@@ -349,11 +348,9 @@ pub struct EqPlugin {
     /// Audition zero-phase FIR filter for a linear-phase band and its key.
     audition_fir: Option<(CoreBandParams, KernelPreset, StereoConvolver)>,
     /// Extra delay that pads the audition output up to the reported (full-chain) latency.
-    audition_delay: DelayRing,
-    audition_was_on: bool,
+    audition_delay: ModeDelay,
     /// Extra delay that pads a soloed output up to the reported (full-chain) latency.
-    solo_delay: DelayRing,
-    solo_was_on: bool,
+    solo_delay: ModeDelay,
     egui_state: Arc<EguiEditorState>,
 }
 
@@ -376,15 +373,12 @@ impl Default for EqPlugin {
             sources: Box::new(SidechainSourceBank::new()),
             analyzer: Arc::new(AnalyzerShared::new()),
             audition: Arc::new(AuditionState::new()),
-            delta_delay: DelayRing::new(),
-            delta_was_on: false,
+            delta_delay: ModeDelay::new(),
             idle_ready: false,
             audition_iir: None,
             audition_fir: None,
-            audition_delay: DelayRing::new(),
-            audition_was_on: false,
-            solo_delay: DelayRing::new(),
-            solo_was_on: false,
+            audition_delay: ModeDelay::new(),
+            solo_delay: ModeDelay::new(),
             egui_state: EguiEditorState::from_size(
                 nice_plug::editor::dpi::Size::Logical(nice_plug::editor::dpi::LogicalSize::new(
                     1040.0, 640.0,
@@ -542,15 +536,12 @@ impl Plugin for EqPlugin {
             band.reset_all();
         }
         self.sources.reset();
-        self.delta_delay.reset(0);
-        self.delta_was_on = false;
+        self.delta_delay.clear();
         self.idle_ready = false;
         self.audition_iir = None;
         self.audition_fir = None;
-        self.audition_delay.reset(0);
-        self.audition_was_on = false;
-        self.solo_delay.reset(0);
-        self.solo_was_on = false;
+        self.audition_delay.clear();
+        self.solo_delay.clear();
         self.analyzer.input.clear();
         self.analyzer.output.clear();
         self.analyzer.ext_input.clear();
@@ -573,18 +564,12 @@ impl Plugin for EqPlugin {
         }
         self.linear.reset();
         self.sources.reset();
-        let delay_len = self.delta_delay.len();
-        if delay_len > 0 {
-            self.delta_delay.reset(delay_len);
-        }
-        self.delta_was_on = false;
+        self.delta_delay.reset();
         self.idle_ready = false;
         self.audition_iir = None;
         self.audition_fir = None;
-        self.audition_delay.reset(0);
-        self.audition_was_on = false;
-        self.solo_delay.reset(0);
-        self.solo_was_on = false;
+        self.audition_delay.reset();
+        self.solo_delay.reset();
     }
 
     fn process(
@@ -676,10 +661,7 @@ impl Plugin for EqPlugin {
             // it, so toggling audition never changes host latency (which would restart the plugin).
             let reference = self.reference_latency(fs);
             let extra_delay = reference.saturating_sub(filter_latency);
-            if !self.audition_was_on || self.audition_delay.len() != extra_delay {
-                self.audition_delay.reset(extra_delay);
-            }
-            self.audition_was_on = true;
+            let delay = self.audition_delay.activate(extra_delay);
             let latency_u32 = reference.min(u32::MAX as usize) as u32;
             if latency_u32 != self.last_reported_latency {
                 context.set_latency_samples(latency_u32);
@@ -689,29 +671,30 @@ impl Plugin for EqPlugin {
             match phase {
                 PhaseMode::Minimum => {
                     if let Some((_, proc_)) = self.audition_iir.as_mut() {
-                        for (ch, channel) in channels[..num_channels].iter_mut().enumerate() {
-                            let data: &mut [f32] = &mut channel[..samples];
-                            for s in data.iter_mut() {
-                                let y = proc_.process(ch & 1, *s as f64);
-                                *s = self.audition_delay.process(ch, y) as f32;
-                            }
-                        }
+                        render_filter(
+                            channels,
+                            num_channels,
+                            samples,
+                            |ch, x| proc_.process(ch, x),
+                            delay,
+                        );
                     }
                 }
                 PhaseMode::Linear => {
                     if let Some((_, _, conv)) = self.audition_fir.as_mut() {
-                        for (ch, channel) in channels[..num_channels].iter_mut().enumerate() {
-                            let data: &mut [f32] = &mut channel[..samples];
-                            for s in data.iter_mut() {
-                                let y = conv.process(ch & 1, *s as f64);
-                                *s = self.audition_delay.process(ch, y) as f32;
-                            }
-                        }
+                        render_filter(
+                            channels,
+                            num_channels,
+                            samples,
+                            |ch, x| conv.process(ch, x),
+                            delay,
+                        );
                     }
                 }
             }
             return self.finish_passthrough(analyzer_on, channels, num_channels, samples);
         }
+        self.audition_delay.deactivate();
 
         // Transient listening modes: solo bypasses every other band, delta subtracts the
         // latency-aligned plugin input from the output; SoloDelta is both (the soloed band's
@@ -794,23 +777,16 @@ impl Plugin for EqPlugin {
         self.latency_bits.store(latency, Ordering::Relaxed);
         let extra_delay = reference.saturating_sub(path_latency);
         if extra_delay > 0 {
-            if !self.solo_was_on || self.solo_delay.len() != extra_delay {
-                self.solo_delay.reset(extra_delay);
-            }
-            self.solo_was_on = true;
+            self.solo_delay.activate(extra_delay);
         } else {
-            self.solo_was_on = false;
+            self.solo_delay.deactivate();
         }
 
         // Delta listening needs the dry lead input delayed by the current total latency.
         if delta_on {
-            let want = latency as usize;
-            if !self.delta_was_on || self.delta_delay.len() != want {
-                self.delta_delay.reset(want);
-            }
-            self.delta_was_on = true;
+            self.delta_delay.activate(latency as usize);
         } else {
-            self.delta_was_on = false;
+            self.delta_delay.deactivate();
         }
 
         if self.params.bypass.value() {
@@ -928,6 +904,23 @@ impl Plugin for EqPlugin {
         }
         self.publish_reductions(&run);
         ProcessStatus::Normal
+    }
+}
+
+/// Run a mono per-sample filter over the (up to two) channels, then the audition output delay.
+fn render_filter(
+    channels: &mut [&mut [f32]],
+    num_channels: usize,
+    samples: usize,
+    mut process: impl FnMut(usize, f64) -> f64,
+    delay: &mut DelayRing,
+) {
+    for (ch, channel) in channels[..num_channels].iter_mut().enumerate() {
+        let data: &mut [f32] = &mut channel[..samples];
+        for s in data.iter_mut() {
+            let y = process(ch & 1, *s as f64);
+            *s = delay.process(ch, y) as f32;
+        }
     }
 }
 

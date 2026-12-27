@@ -138,12 +138,7 @@ impl BandKind {
     /// Selectable slopes for this band type. LP/HP, shelves and bell use the full 6–96 dB/oct
     /// ladder; tilt (a low-shelf + high-shelf pair) stops at 48 dB/oct.
     pub fn slope_options(self) -> Vec<f64> {
-        let max = if matches!(self, BandKind::Tilt) {
-            TILT_ORDER_MAX
-        } else {
-            ORDER_MAX
-        };
-        (ORDER_MIN..=max).map(order_to_slope).collect()
+        (ORDER_MIN..=self.max_order()).map(order_to_slope).collect()
     }
 
     /// Default slope of a freshly created band (also used by the graph's hover ghost).
@@ -171,17 +166,6 @@ impl BandKind {
     /// tilt) qualify; LP/HP are static (the former LP/HP depth dynamics were removed).
     pub fn supports_dynamics(self) -> bool {
         !matches!(self, BandKind::LowPass | BandKind::HighPass)
-    }
-
-    /// Q is meaningful for every band type (tilt's width/transition resonance; ignored on
-    /// single-section order-1 filters, where the UI hides it).
-    pub fn uses_q(self) -> bool {
-        true
-    }
-
-    /// Every band type exposes the slope ladder (tilt up to 48 dB/oct).
-    pub fn uses_slope(self) -> bool {
-        true
     }
 
     /// Maximum pole order supported by this kind's slope ladder.

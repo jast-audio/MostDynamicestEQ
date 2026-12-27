@@ -71,6 +71,11 @@ impl ScEntry {
         }
     }
 
+    /// Fresh-instance default contributor: the band's own signal, RMS 5 ms, unweighted.
+    pub fn own_band() -> Self {
+        Self::new(DetectorParam::Rms, 5.0, WeightingParam::None)
+    }
+
     pub fn is_active(&self) -> bool {
         self.present && self.enabled && self.weight.is_finite() && self.weight > 0.0
     }
@@ -192,7 +197,7 @@ impl Default for SidechainState {
             version: SIDECHAIN_STATE_VERSION,
             add: vec![StoredContributor {
                 source: SC_SRC_OWN,
-                entry: ScEntry::new(DetectorParam::Rms, 5.0, WeightingParam::None),
+                entry: ScEntry::own_band(),
                 eq: None,
             }],
             rel: Vec::new(),

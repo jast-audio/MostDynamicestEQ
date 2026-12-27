@@ -49,12 +49,12 @@ fn stages_for(factor: usize) -> usize {
 
 /// Natural base-rate latency of the cascade for `factor` (before padding to `OS_LATENCY`).
 fn natural_latency(factor: usize) -> usize {
-    let stages = stages_for(factor);
-    let mut latency = 0.0;
-    for (j, &d) in STAGE_D.iter().take(stages).enumerate() {
-        latency += d as f64 / (1u32 << j) as f64;
-    }
-    latency.round() as usize
+    STAGE_D
+        .iter()
+        .take(stages_for(factor))
+        .enumerate()
+        .map(|(j, &d)| d >> j)
+        .sum()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

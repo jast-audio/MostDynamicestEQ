@@ -5,15 +5,9 @@ use eq_core::BandKind;
 use nice_plug::context::gui::ParamSetter;
 
 use super::theme::{band_color, COL_TEXT};
+use super::widgets::fmt_freq;
 use super::EqUi;
 use crate::params::NUM_BANDS;
-fn fmt_freq(f: f64) -> String {
-    if f < 1000.0 {
-        format!("{f:.0} Hz")
-    } else {
-        format!("{:.2} kHz", f / 1000.0)
-    }
-}
 
 impl EqUi {
     pub(super) fn draw_band_list(&mut self, ui: &mut egui::Ui, setter: &ParamSetter) {

@@ -267,6 +267,81 @@ impl BandParamSet {
     pub fn set_sat_post_os(&self, v: OversampleParam) {
         self.sat_post_os_factor.set(v);
     }
+
+    /// Saturation type of the pre- (`pre = true`) or post-filter slot.
+    pub fn sat_kind(&self, pre: bool) -> SaturationKindParam {
+        if pre {
+            self.sat_pre_type()
+        } else {
+            self.sat_post_type()
+        }
+    }
+
+    pub fn set_sat_kind(&self, pre: bool, kind: SaturationKindParam) {
+        if pre {
+            self.set_sat_pre_type(kind);
+        } else {
+            self.set_sat_post_type(kind);
+        }
+    }
+
+    pub fn sat_drive(&self, pre: bool) -> &FloatParam {
+        if pre {
+            &self.sat_pre_drive
+        } else {
+            &self.sat_post_drive
+        }
+    }
+
+    pub fn sat_mix(&self, pre: bool) -> &FloatParam {
+        if pre {
+            &self.sat_pre_mix
+        } else {
+            &self.sat_post_mix
+        }
+    }
+
+    pub fn sat_trim(&self, pre: bool) -> &FloatParam {
+        if pre {
+            &self.sat_pre_trim
+        } else {
+            &self.sat_post_trim
+        }
+    }
+
+    pub fn sat_os(&self, pre: bool) -> OversampleParam {
+        if pre {
+            self.sat_pre_os()
+        } else {
+            self.sat_post_os()
+        }
+    }
+
+    pub fn set_sat_os(&self, pre: bool, os: OversampleParam) {
+        if pre {
+            self.set_sat_pre_os(os);
+        } else {
+            self.set_sat_post_os(os);
+        }
+    }
+
+    /// Section title for the pre- or post-filter saturation slot.
+    pub fn sat_label(pre: bool) -> &'static str {
+        if pre {
+            "Pre-saturation"
+        } else {
+            "Post-saturation"
+        }
+    }
+
+    /// Persistent-ID salt of the pre- or post-filter saturation section of `band`.
+    pub fn sat_id_salt(band: usize, pre: bool) -> (&'static str, usize) {
+        if pre {
+            ("pre_sat", band)
+        } else {
+            ("post_sat", band)
+        }
+    }
     /// Whether this slot holds a band (set when a band is added, cleared when it is deleted).
     pub fn is_used(&self) -> bool {
         self.used_state.get()

@@ -397,6 +397,29 @@ fn range_is_logarithmic(range: FloatRange) -> bool {
     }
 }
 
+/// Fill the area between a screen-space polyline and a horizontal line `floor_y` with a flat
+/// colour using a triangle strip (the curve is generally concave, so convex-polygon shapes are
+/// unsuitable).
+pub(super) fn fill_between(painter: &egui::Painter, pts: &[Pos2], floor_y: f32, color: Color32) {
+    if pts.len() < 2 {
+        return;
+    }
+    let mut mesh = egui::Mesh::default();
+    for p in pts {
+        mesh.colored_vertex(*p, color);
+        mesh.colored_vertex(Pos2::new(p.x, floor_y), color);
+    }
+    for i in 0..pts.len() - 1 {
+        let a = (2 * i) as u32;
+        let b = a + 1;
+        let c = a + 2;
+        let d = a + 3;
+        mesh.add_triangle(a, b, c);
+        mesh.add_triangle(b, d, c);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
 /// Drag sensitivity for a numeric field. Linear ranges use a constant speed. Skewed ranges whose
 /// values are all positive use a value-proportional (logarithmic) speed, so one pixel changes the
 /// same percentage at every point instead of jumping wildly at the low end (e.g. Release 1 ms).

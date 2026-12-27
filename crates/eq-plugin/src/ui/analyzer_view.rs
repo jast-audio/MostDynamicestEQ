@@ -1,11 +1,12 @@
 //! FFT analyzer overlay drawn on top of the graph.
 
-use egui::{Align2, Color32, FontId, Mesh, Pos2, Rect, Shape, Stroke};
+use egui::{Align2, Color32, FontId, Pos2, Rect, Shape, Stroke};
 use eq_core::params::{F_MAX, F_MIN};
 use eq_core::{design_band, BandDesign};
 
 use super::graph::freq_to_x;
 use super::theme::COL_TEXT;
+use super::widgets::fill_between;
 use super::EqUi;
 use crate::analyzer::{spectrum_db, ANALYZER_FFT_SIZE};
 use crate::params::SC_SRC_FULL;
@@ -133,39 +134,16 @@ fn append_cubic_curve(xs: &[f32], yvals: &[f32], y_min: f32, y_max: f32, out: &m
     }
 }
 
-/// Fill the area between a screen-space polyline and a horizontal floor line using a triangle
-/// strip (the spectrum curve is generally concave, so convex-polygon shapes are unsuitable).
-fn fill_to_floor(painter: &egui::Painter, pts: &[Pos2], floor_y: f32, color: Color32) {
-    if pts.len() < 2 {
-        return;
-    }
-    let mut mesh = Mesh::default();
-    for p in pts {
-        mesh.colored_vertex(*p, color);
-        mesh.colored_vertex(Pos2::new(p.x, floor_y), color);
-    }
-    for i in 0..pts.len() - 1 {
-        let a = (2 * i) as u32;
-        let b = a + 1;
-        let c = a + 2;
-        let d = a + 3;
-        mesh.add_triangle(a, b, c);
-        mesh.add_triangle(b, d, c);
-    }
-    painter.add(Shape::mesh(mesh));
-}
-
 impl EqUi {
-    /// Overlay the input and output FFT spectra on the graph. Vertical scale is dBFS from the
-    /// configured floor (`-analyzer_range_db`) to 0 dBFS, independent of the EQ's ±dB axis.
-    /// When shown, a dBFS axis is drawn inside the right edge of the graph.
-    pub(super) fn draw_analyzer(&mut self, painter: &egui::Painter, rect: Rect, fs: f64) {
-        let floor_db = -clamped_range_db(self.analyzer_range_db);
-        let n = ANALYZER_FFT_SIZE;
-        let bins = n / 2 + 1;
+    /// Capture the pre/post dB spectra into `an_db_in`/`an_db_out`: the input/output rings
+    /// normally, or the sidechain source with the chain response added while editing a sidechain
+    /// EQ.
+    fn capture_spectra(&mut self, fs: f64) {
         if let Some(target) = self.sidechain_eq_editor {
             // Sidechain EQ view: pre-chain source spectrum and the chain-filtered post spectrum
             // (magnitude response added in dB), both from the same mono-mixdown capture.
+            let n = ANALYZER_FFT_SIZE;
+            let bins = n / 2 + 1;
             let params = self.params.clone();
             let ring = if target.source == SC_SRC_FULL {
                 &self.analyzer.input
@@ -196,6 +174,16 @@ impl EqUi {
             spectrum_db(&self.an_raw_in, &mut self.an_fft, &mut self.an_db_in);
             spectrum_db(&self.an_raw_out, &mut self.an_fft, &mut self.an_db_out);
         }
+    }
+
+    /// Overlay the input and output FFT spectra on the graph. Vertical scale is dBFS from the
+    /// configured floor (`-analyzer_range_db`) to 0 dBFS, independent of the EQ's ±dB axis.
+    /// When shown, a dBFS axis is drawn inside the right edge of the graph.
+    pub(super) fn draw_analyzer(&mut self, painter: &egui::Painter, rect: Rect, fs: f64) {
+        let floor_db = -clamped_range_db(self.analyzer_range_db);
+        let n = ANALYZER_FFT_SIZE;
+        let bins = n / 2 + 1;
+        self.capture_spectra(fs);
         for k in 0..bins {
             let raw_in = self.an_db_in[k].clamp(floor_db, 6.0);
             let raw_out = self.an_db_out[k].clamp(floor_db, 6.0);
@@ -203,8 +191,7 @@ impl EqUi {
             peak_follow(raw_out, &mut self.an_smooth_out[k]);
         }
         let k_start = ((F_MIN * n as f64 / fs).ceil() as usize).clamp(1, bins - 1);
-        let k_end =
-            (((F_MAX * n as f64 / fs).floor() as usize).clamp(k_start, bins - 1)).min(bins - 1);
+        let k_end = ((F_MAX * n as f64 / fs).floor() as usize).clamp(k_start, bins - 1);
         let to_y = |db: f32| -> f32 {
             let t = ((db - floor_db) / (0.0 - floor_db)).clamp(0.0, 1.0);
             rect.bottom() - t * rect.height()
@@ -249,7 +236,7 @@ impl EqUi {
         append_cubic_curve(xs, &out_y, y_min, y_max, &mut out_pts);
         if out_pts.len() >= 2 {
             // 25% opacity floor fill under the output curve, drawn before the curves themselves.
-            fill_to_floor(
+            fill_between(
                 painter,
                 &out_pts,
                 rect.bottom(),

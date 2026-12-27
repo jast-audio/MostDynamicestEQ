@@ -12,7 +12,7 @@ use nice_plug::context::gui::GuiContext;
 use super::theme::{
     band_color, COL_BG, COL_GRID, COL_GRID_STRONG, COL_OVERALL, COL_PHASE, COL_TEXT,
 };
-use super::widgets::set_f32;
+use super::widgets::{fill_between, set_f32};
 use super::{EqUi, SidechainEqTarget};
 use crate::params::{PhaseModeParam, NUM_BANDS};
 /// Fraction of the graph height (from the bottom) that acts as the HP/LP hot strip.
@@ -299,6 +299,21 @@ fn handle_position(core: &CoreBandParams, rect: Rect, range: f32) -> Pos2 {
     Pos2::new(x, y)
 }
 
+/// Map a dB curve sampled evenly across `rect` to screen points.
+fn curve_points(rect: Rect, range: f32, curve: &[f32]) -> Vec<Pos2> {
+    let n = curve.len().saturating_sub(1).max(1) as f32;
+    curve
+        .iter()
+        .enumerate()
+        .map(|(k, &db)| {
+            Pos2::new(
+                rect.left() + rect.width() * k as f32 / n,
+                db_to_y(db, rect, range),
+            )
+        })
+        .collect()
+}
+
 /// Fill a response curve down to the 0 dB line with a translucent band colour.
 fn fill_curve_to_zero(
     painter: &egui::Painter,
@@ -307,26 +322,8 @@ fn fill_curve_to_zero(
     range: f32,
     color: Color32,
 ) {
-    if curve.len() < 2 {
-        return;
-    }
-    let n = (curve.len() - 1) as f32;
-    let zero_y = db_to_y(0.0, rect, range);
-    let mut mesh = egui::Mesh::default();
-    for (k, &db) in curve.iter().enumerate() {
-        let x = rect.left() + rect.width() * k as f32 / n;
-        mesh.colored_vertex(Pos2::new(x, db_to_y(db, rect, range)), color);
-        mesh.colored_vertex(Pos2::new(x, zero_y), color);
-    }
-    for k in 0..(curve.len() - 1) {
-        let top0 = (2 * k) as u32;
-        let bottom0 = top0 + 1;
-        let top1 = top0 + 2;
-        let bottom1 = top0 + 3;
-        mesh.add_triangle(top0, bottom0, top1);
-        mesh.add_triangle(top1, bottom0, bottom1);
-    }
-    painter.add(Shape::mesh(mesh));
+    let pts = curve_points(rect, range, curve);
+    fill_between(painter, &pts, db_to_y(0.0, rect, range), color);
 }
 
 /// Draw the hover cursor readout as a small dark pill, clamped inside the graph.
@@ -394,11 +391,7 @@ impl EqUi {
         }
         let color = band_color(target.band);
         let draw_curve = |painter: &egui::Painter, curve: &[f32], stroke: Stroke| {
-            let mut pts = Vec::with_capacity(curve.len());
-            for (k, &db) in curve.iter().enumerate() {
-                let x = rect.left() + rect.width() * k as f32 / n as f32;
-                pts.push(Pos2::new(x, db_to_y(db, rect, range)));
-            }
+            let pts = curve_points(rect, range, curve);
             if pts.len() >= 2 {
                 painter.add(Shape::line(pts, stroke));
             }
@@ -769,31 +762,12 @@ impl EqUi {
             } else {
                 1.3
             };
-            let pts: Vec<Pos2> = v
-                .curve
-                .iter()
-                .enumerate()
-                .map(|(k, &db)| {
-                    Pos2::new(
-                        rect.left() + rect.width() * k as f32 / n as f32,
-                        db_to_y(db, rect, range),
-                    )
-                })
-                .collect();
+            let pts = curve_points(rect, range, &v.curve);
             painter.add(Shape::line(pts, Stroke::new(width, color)));
         }
 
         // Overall magnitude curve.
-        let pts: Vec<Pos2> = overall
-            .iter()
-            .enumerate()
-            .map(|(k, &db)| {
-                Pos2::new(
-                    rect.left() + rect.width() * k as f32 / n as f32,
-                    db_to_y(db, rect, range),
-                )
-            })
-            .collect();
+        let pts = curve_points(rect, range, &overall);
         painter.add(Shape::line(pts, Stroke::new(2.4, COL_OVERALL)));
 
         // Ghost curve + handle for the hovered hot zone. The curve shape previews what a
@@ -801,16 +775,11 @@ impl EqUi {
         if let Some((_, _, core)) = ghost {
             let design = design_band(&core, fs);
             let ghost_color = Color32::from_rgba_unmultiplied(150, 195, 255, 120);
-            let pts: Vec<Pos2> = freqs
+            let ghost_curve: Vec<f32> = freqs
                 .iter()
-                .enumerate()
-                .map(|(k, &f)| {
-                    Pos2::new(
-                        rect.left() + rect.width() * k as f32 / n as f32,
-                        db_to_y(design.response_db(f, fs) as f32, rect, range),
-                    )
-                })
+                .map(|&f| design.response_db(f, fs) as f32)
                 .collect();
+            let pts = curve_points(rect, range, &ghost_curve);
             painter.add(Shape::line(pts, Stroke::new(1.6, ghost_color)));
             let hp = handle_position(&core, rect, range);
             painter.circle_stroke(hp, 7.0, Stroke::new(1.6, ghost_color));

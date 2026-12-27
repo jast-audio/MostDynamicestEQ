@@ -34,7 +34,9 @@ output, whereas LP/HP filters pretty much always have difference output that cov
 _removed_ by the band.
 
 As long as you don't use any saturation, this makes no difference at all mathematically speaking,
-in the end you'll get the exact same output. Which brings us to the next topic:
+in the end you'll get the exact same output (aside from some tiny tiny rounding differences maybe,
+but we process everything with 64-bit floating point accuracy internally so this is outside the
+realm of real-world concerns). Which brings us to the next topic:
 
 ## Saturation
 

@@ -99,7 +99,8 @@ A few examples for different band types:
 ### Phase cancellation issues when cutting
 
 It's worth keeping in mind that because we're working on differences, wherever a filter reduces the
-overall gain, the harmonics are phase inverted which will tend to give you an odd hollow sound.
+overall gain, the harmonics are phase inverted which will tend to give you an odd hollow sound that
+becomes particularly noticeable while dynamics processing is doing something in the band.
 This is due to the overall design and it can't be avoided. I see it as a quirk that you can embrace…
 or not. Saturation tends to work well despite this if you crank it up quite a lot. For gain
 increases, saturation tends to work quite well either way.

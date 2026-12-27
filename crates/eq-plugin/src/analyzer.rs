@@ -46,7 +46,9 @@ impl CaptureRing {
         let w = self.write.load(Ordering::Acquire);
         let start = w.wrapping_sub(n);
         for (i, slot) in out[..n].iter_mut().enumerate() {
-            *slot = f32::from_bits(self.buf[(start + i) & RING_MASK].load(Ordering::Relaxed));
+            *slot = f32::from_bits(
+                self.buf[(start.wrapping_add(i)) & RING_MASK].load(Ordering::Relaxed),
+            );
         }
         n
     }

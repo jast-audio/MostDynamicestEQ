@@ -18,7 +18,7 @@ use crate::params::{PhaseModeParam, NUM_BANDS};
 /// Fraction of the graph height (from the bottom) that acts as the HP/LP hot strip.
 const BOTTOM_STRIP: f32 = 0.22;
 /// Fraction of the graph width on each side that acts as the shelf zone.
-const SIDE_ZONE: f32 = 0.3;
+const SIDE_ZONE: f32 = 0.2;
 
 /// Handle hit radius in pixels.
 const HANDLE_HIT_RADIUS: f32 = 14.0;
@@ -774,7 +774,7 @@ impl EqUi {
         // double-click would create; no text hint is drawn (it collided with the cursor readout).
         if let Some((_, _, core)) = ghost {
             let design = design_band(&core, fs);
-            let ghost_color = Color32::from_rgba_unmultiplied(150, 195, 255, 120);
+            let ghost_color = Color32::from_rgba_unmultiplied(255, 255, 255, 32);
             let ghost_curve: Vec<f32> = freqs
                 .iter()
                 .map(|&f| design.response_db(f, fs) as f32)

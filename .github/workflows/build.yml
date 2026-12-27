@@ -56,7 +56,12 @@ jobs:
 
       - name: Build installer
         shell: pwsh
-        run: makensis "/DVERSION=${{ steps.version.outputs.version }}" "${{ github.workspace }}\installer\windows.nsi"
+        run: |
+          $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (-not (Test-Path -LiteralPath $makensis)) {
+            $makensis = (Get-Command makensis -ErrorAction Stop).Source
+          }
+          & $makensis "/DVERSION=${{ steps.version.outputs.version }}" "${{ github.workspace }}\installer\windows.nsi"
 
       - uses: actions/upload-artifact@v7
         with:

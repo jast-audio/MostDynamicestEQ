@@ -1156,12 +1156,13 @@ mod tests {
         assert_eq!(zone_at(at(r, 0.10, 0.95), r), Zone::HighPass);
         assert_eq!(zone_at(at(r, 0.90, 0.95), r), Zone::LowPass);
         assert_eq!(zone_at(at(r, 0.50, 0.95), r), Zone::Bell);
-        // Sides: shelves; middle: bell.
+        // Outer 20% on each side: shelves; middle: bell.
         assert_eq!(zone_at(at(r, 0.10, 0.50), r), Zone::LowShelf);
         assert_eq!(zone_at(at(r, 0.90, 0.50), r), Zone::HighShelf);
         assert_eq!(zone_at(at(r, 0.50, 0.50), r), Zone::Bell);
         assert_eq!(zone_at(at(r, 0.30, 0.50), r), Zone::Bell);
-        assert_eq!(zone_at(at(r, 0.75, 0.50), r), Zone::HighShelf);
+        assert_eq!(zone_at(at(r, 0.75, 0.50), r), Zone::Bell);
+        assert_eq!(zone_at(at(r, 0.85, 0.50), r), Zone::HighShelf);
         // Just above the bottom strip on the side is still the shelf zone.
         assert_eq!(zone_at(at(r, 0.10, 0.70), r), Zone::LowShelf);
     }

@@ -90,8 +90,8 @@ pub(super) fn compact_label(ui: &mut egui::Ui, label: &str) {
 /// One option of a [`choice_row`]: value, abbreviated button label, full tooltip text.
 pub(super) type Choice<T> = (T, &'static str, &'static str);
 
-/// Build the option list for [`choice_row`] from an enum's values: abbreviated button labels now,
-/// with the original full labels in tooltips (icons replace the text later).
+/// Build the option list for [`choice_row`] from an enum's values: abbreviated button labels,
+/// with the original full labels in tooltips.
 pub(super) fn choices<T: Copy>(
     values: impl IntoIterator<Item = T>,
     short: fn(T) -> &'static str,
@@ -135,6 +135,98 @@ pub(super) fn choice_row<T: Copy + PartialEq>(
         }
     });
     picked
+}
+
+/// Row of band-type icon buttons in [`BandKindParam::ALL`] order. Returns the newly picked
+/// kind when the user selects a different option than `current`.
+pub(super) fn band_kind_row(ui: &mut egui::Ui, current: BandKindParam) -> Option<BandKindParam> {
+    let mut picked = None;
+    ui.horizontal(|ui| {
+        label_cell(ui, "Type");
+        compact_button_spacing(ui);
+        for kind in BandKindParam::ALL {
+            let selected = kind == current;
+            let resp = band_kind_button(ui, selected, kind).on_hover_text(kind.label());
+            if resp.clicked() && !selected {
+                picked = Some(kind);
+            }
+        }
+    });
+    picked
+}
+
+/// Selectable button showing only a curve preview for a band type.
+fn band_kind_button(ui: &mut egui::Ui, selected: bool, kind: BandKindParam) -> egui::Response {
+    let height = ui.spacing().interact_size.y;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(32.0, height), Sense::click());
+    let fg = paint_toggle_frame(ui, rect, &response, selected, None);
+    draw_band_kind_icon(ui.painter(), rect, kind, fg);
+    response
+}
+
+/// Sample a normalized curve `y(x)` into a polyline inside `plot` (`y = 0` top, `1` bottom).
+/// Curves may extend outside the plot; the painter clips them to `plot`.
+fn sample_curve(plot: Rect, curve: impl Fn(f32) -> f32) -> Vec<Pos2> {
+    const STEPS: usize = 28;
+    (0..=STEPS)
+        .map(|i| {
+            let x = i as f32 / STEPS as f32;
+            Pos2::new(
+                plot.left() + x * plot.width(),
+                plot.top() + curve(x) * plot.height(),
+            )
+        })
+        .collect()
+}
+
+fn smoothstep(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Draw a small curve preview for a band type inside a button.
+fn draw_band_kind_icon(painter: &egui::Painter, rect: Rect, kind: BandKindParam, color: Color32) {
+    // Normalized vertical positions: boost plateau near the top, baseline/floor near the bottom.
+    const TOP: f32 = 0.15;
+    const BOTTOM: f32 = 0.85;
+    let plot = rect.shrink2(Vec2::new(4.0, 3.0));
+    let stroke = Stroke::new(1.5, color);
+    // Shelf boost hides the baseline in the boosted region; keep a dimmed ghost line underneath.
+    if matches!(kind, BandKindParam::LowShelf | BandKindParam::HighShelf) {
+        let y = plot.top() + BOTTOM * plot.height();
+        painter.line_segment(
+            [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
+            Stroke::new(1.5, color.gamma_multiply(0.35)),
+        );
+    }
+    // LP/HP: plateau with a rounded knee into a 60° straight line that runs off the bottom.
+    let hp_lp_slope = 60.0_f32.to_radians().tan() * plot.width() / plot.height();
+    let hp_lp_curve = |x: f32| {
+        const KNEE: f32 = 0.45;
+        const SOFTNESS: f32 = 0.06;
+        let t = (x - KNEE) / SOFTNESS;
+        TOP + hp_lp_slope * SOFTNESS * (1.0 + t.exp()).ln()
+    };
+    let curve = |x: f32| match kind {
+        BandKindParam::HighPass => hp_lp_curve(1.0 - x),
+        BandKindParam::LowPass => hp_lp_curve(x),
+        BandKindParam::LowShelf => {
+            let s = smoothstep((x - 0.30) / 0.40);
+            TOP + (BOTTOM - TOP) * s
+        }
+        BandKindParam::HighShelf => {
+            let s = smoothstep((1.0 - x - 0.30) / 0.40);
+            TOP + (BOTTOM - TOP) * s
+        }
+        BandKindParam::Bell => {
+            let d = (x - 0.5) / 0.19;
+            BOTTOM - (BOTTOM - TOP) * (-d * d).exp()
+        }
+        BandKindParam::Tilt => BOTTOM + (TOP - BOTTOM) * smoothstep(x),
+    };
+    painter
+        .with_clip_rect(plot)
+        .add(Shape::line(sample_curve(plot, curve), stroke));
 }
 
 /// Frequency readout shared by the band list, band labels and the sidechain EQ editor.

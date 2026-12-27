@@ -14,10 +14,10 @@ use nice_plug::context::gui::{GuiContext, ParamSetter};
 
 use super::theme::{band_color, COL_TEXT};
 use super::widgets::{
-    attach_value_context_menu, chevron_button, choice_row, choices, compact_button_spacing,
-    compact_label, compact_param_field, fmt_freq, headphones_button, label_cell,
-    reset_dynamics_instance, set_bool, set_enum, set_f32, slider_row, slider_row_with_range,
-    slope_row, toggle_button, trash_button, value_slider_row, Precision,
+    attach_value_context_menu, band_kind_row, chevron_button, choice_row, choices,
+    compact_button_spacing, compact_label, compact_param_field, fmt_freq, headphones_button,
+    label_cell, reset_dynamics_instance, set_bool, set_enum, set_f32, slider_row,
+    slider_row_with_range, slope_row, toggle_button, trash_button, value_slider_row, Precision,
 };
 use super::{EqUi, SettingsTab, SidechainEqTarget};
 use crate::params::{
@@ -473,12 +473,7 @@ impl EqUi {
         let b = &self.params.bands[i];
 
         // --- Type ---------------------------------------------------------------------------
-        let kind_options = choices(
-            BandKindParam::ALL,
-            BandKindParam::short_label,
-            BandKindParam::label,
-        );
-        if let Some(kind) = choice_row(ui, "Type", b.kind(), &kind_options) {
+        if let Some(kind) = band_kind_row(ui, b.kind()) {
             b.set_kind(kind);
             // Tilt uses the gain control as the maximum tilt gain in dB.
             if kind == BandKindParam::Tilt {
@@ -1551,17 +1546,7 @@ impl EqUi {
             let sel = self.sidechain_eq_selected.min(chain.len as usize - 1);
             let mut band = chain.bands[sel];
 
-            let kind_options = choices(
-                BandKindParam::ALL,
-                BandKindParam::short_label,
-                BandKindParam::label,
-            );
-            if let Some(kind) = choice_row(
-                ui,
-                "Type",
-                BandKindParam::from_core(band.kind),
-                &kind_options,
-            ) {
+            if let Some(kind) = band_kind_row(ui, BandKindParam::from_core(band.kind)) {
                 band.kind = kind.to_core();
                 band = band.clamped();
             }

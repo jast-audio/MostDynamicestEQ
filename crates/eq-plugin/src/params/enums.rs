@@ -55,11 +55,11 @@ map_both_ways!(BandKindParam <=> BandKind {
 
 impl BandKindParam {
     pub const ALL: [BandKindParam; 6] = [
-        BandKindParam::LowPass,
         BandKindParam::HighPass,
         BandKindParam::LowShelf,
-        BandKindParam::HighShelf,
         BandKindParam::Bell,
+        BandKindParam::HighShelf,
+        BandKindParam::LowPass,
         BandKindParam::Tilt,
     ];
 

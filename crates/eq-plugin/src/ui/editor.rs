@@ -210,7 +210,7 @@ impl EqUi {
                         }
                         SettingsTab::Appearance => {
                             ui.checkbox(&mut self.band_list_fixed, "Pin band list")
-                                .on_hover_text("Keep the band list fixed at the bottom of the sidebar; resize it with the splitter above it");
+                                .on_hover_text("Keep the band list always visible at the bottom of the sidebar");
                             ui.small(if self.band_list_fixed {
                                 "The band list stays visible while the band editor scrolls."
                             } else {
@@ -576,7 +576,7 @@ impl EqUi {
                 "Q",
                 "",
                 Precision::Q,
-                "Q / resonance. 0.707 is neutral for LP/HP and shelves; controls width/resonance for bell and tilt",
+                "",
                 setter,
                 &b.q,
             );
@@ -784,7 +784,7 @@ impl EqUi {
                 if ui
                     .button("Sidechain EQ...")
                     .on_hover_text(
-                        "Edit the minimum-phase filter chain applied to this source before weighting and detection",
+                        "Edit the filters applied to this source before weighting and detection",
                     )
                     .clicked()
                 {
@@ -799,7 +799,7 @@ impl EqUi {
                     let bands = chain.len as usize;
                     ui.small(format!("{bands} band{}", if bands == 1 { "" } else { "s" }));
                     if trash_button(ui)
-                        .on_hover_text("Delete the whole sidechain EQ chain")
+                        .on_hover_text("Delete sidechain EQ filters")
                         .clicked()
                     {
                         b.set_sc_eq(section, source, &SidechainEqChain::default());
@@ -915,7 +915,7 @@ impl EqUi {
             ui.horizontal(|ui| {
                 if ui
                     .checkbox(&mut e.enabled, "")
-                    .on_hover_text("Bypass / enable this contributor")
+                    .on_hover_text("Enable / bypass this contributor")
                     .changed()
                 {
                     b.set_sc_entry(section, s, e);
@@ -1034,7 +1034,6 @@ impl EqUi {
             .filter(|&slot| self.params.bands[i].dynamics[slot].is_present())
             .collect();
         if present_order.is_empty() {
-            ui.small("No dynamics instances. Click Add to create one.");
             return;
         }
         let total = present_order.len();
@@ -1060,7 +1059,7 @@ impl EqUi {
                         let mut on = d.on.value();
                         if ui
                             .checkbox(&mut on, "")
-                            .on_hover_text("Bypass / enable this dynamics instance")
+                            .on_hover_text("Enable / bypass this dynamics instance")
                             .changed()
                         {
                             set_bool(setter, &d.on, on);
@@ -1175,7 +1174,6 @@ impl EqUi {
         let params = self.params.clone();
         let b = &params.bands[band_idx].dynamics[slot];
         if !b.on.value() {
-            ui.small("Instance bypassed.");
             return;
         }
         let mut open_target: Option<SidechainEqTarget> = None;
@@ -1545,7 +1543,7 @@ impl EqUi {
 
         ui.horizontal(|ui| {
             if toggle_button(ui, chain.enabled, "Enabled")
-                .on_hover_text("Bypass or enable this sidechain EQ chain")
+                .on_hover_text("Enable or bypass this sidechain EQ")
                 .clicked()
             {
                 chain.enabled = !chain.enabled;
@@ -1555,7 +1553,7 @@ impl EqUi {
                 let can_add = (chain.len as usize) < SC_EQ_MAX_BANDS;
                 let add = ui.add_enabled(can_add, egui::Button::new("+ Add band"));
                 let add = if can_add {
-                    add.on_hover_text("Add a band to the sidechain EQ chain")
+                    add.on_hover_text("Add a band to the sidechain EQ")
                 } else {
                     add.on_disabled_hover_text(format!(
                         "Maximum of {SC_EQ_MAX_BANDS} sidechain EQ bands"
@@ -1570,13 +1568,8 @@ impl EqUi {
                 }
             });
         });
-        ui.small("Applied to the source before weighting and detection. Minimum phase only.");
-        ui.add_space(6.0);
-        ui.separator();
-        ui.add_space(6.0);
 
         if chain.is_empty() {
-            ui.small("No sidechain EQ bands. The raw source is detected unchanged.");
             if changed {
                 dyn_params.set_sc_eq(target.section, target.source, &chain);
             }
@@ -1699,7 +1692,7 @@ impl EqUi {
                     "Q",
                     "",
                     Precision::Q,
-                    "Q / resonance. 0.707 is neutral for LP/HP and shelves; controls width/resonance for bell and tilt",
+                    "",
                     band.q,
                     Q_MIN as f32,
                     Q_MAX as f32,
@@ -1715,7 +1708,7 @@ impl EqUi {
                 let mut chosen = current;
                 ui.horizontal(|ui| {
                     label_cell(ui, "Slope");
-                    if step_arrow(ui, "?", "Previous slope") {
+                    if step_arrow(ui, "◀", "Previous slope") {
                         chosen = step_slope(&options, current, -1);
                     }
                     egui::ComboBox::from_id_salt((
@@ -1733,7 +1726,7 @@ impl EqUi {
                             ui.selectable_value(&mut chosen, *s, format!("{s:.0} dB/oct"));
                         }
                     });
-                    if step_arrow(ui, "?", "Next slope") {
+                    if step_arrow(ui, "▶", "Next slope") {
                         chosen = step_slope(&options, current, 1);
                     }
                 });
@@ -1784,9 +1777,9 @@ fn derive_sc_preset(b: &DynamicsParamSet) -> ScSourcePreset {
 
 fn dynamics_summary(d: &DynamicsParamSet) -> String {
     let symbol = match d.mode.value() {
-        DynamicsModeParam::DownwardCompression => "C-",
+        DynamicsModeParam::DownwardCompression => "C",
         DynamicsModeParam::UpwardCompression => "C+",
-        DynamicsModeParam::DownwardExpansion => "E-",
+        DynamicsModeParam::DownwardExpansion => "E",
         DynamicsModeParam::UpwardExpansion => "E+",
     };
     let preset = match derive_sc_preset(d) {

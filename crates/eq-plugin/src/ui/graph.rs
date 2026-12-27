@@ -388,7 +388,7 @@ impl EqUi {
         let mut overall_phase = vec![0.0f32; freqs.len()];
         for i in 0..NUM_BANDS {
             let b = &self.params.bands[i];
-            let enabled = b.enabled.value();
+            let enabled = b.is_enabled();
             // Configured bands stay visible (greyed, draggable) while switched off; untouched
             // disabled slots are not drawn.
             if !enabled && !self.disabled_band_visible(i) {
@@ -397,8 +397,7 @@ impl EqUi {
             let core = b.to_core();
             let solo_silenced = enabled && solo_target.is_some_and(|s| s != i);
             let inactive = !enabled || solo_silenced;
-            let dyn_active =
-                !self.audition_on && !inactive && b.dyn_on.value() && core.kind.supports_dynamics();
+            let dyn_active = !self.audition_on && !inactive && b.any_dynamics_on();
             // Curves are cached per band and recomputed only when the band parameters, phase mode,
             // sample rate, graph resolution or live reduction change (not on every repaint).
             let linear_phase = b.phase() == PhaseModeParam::Linear;
@@ -481,7 +480,7 @@ impl EqUi {
         if response.dragged() {
             if let (Some(i), Some(pos)) = (self.drag, response.interact_pointer_pos()) {
                 let b = &self.params.bands[i];
-                let kind = b.kind.value().to_core();
+                let kind = b.kind().to_core();
                 let freq = x_to_freq(pos.x, rect).clamp(F_MIN, F_MAX);
                 set_f32(&setter, &b.freq, freq as f32);
                 if kind.uses_gain() || kind.uses_tilt() {
@@ -530,7 +529,7 @@ impl EqUi {
             // always on this band here.
             let soloed = self.solo_on;
             // Solo needs an enabled band and at least one other active band.
-            let band_enabled = self.params.bands[i].enabled.value();
+            let band_enabled = self.params.bands[i].is_enabled();
             let show_solo = band_enabled && self.active_band_count() > 1;
             let solo_enabled = !self.audition_on;
             let _ = response.context_menu(|ui| {
@@ -573,7 +572,7 @@ impl EqUi {
             _ => None,
         };
         if let Some(i) = self.drag {
-            let kind = self.params.bands[i].kind.value().to_core();
+            let kind = self.params.bands[i].kind().to_core();
             let icon = if matches!(kind, BandKind::LowPass | BandKind::HighPass) {
                 CursorIcon::ResizeVertical
             } else {

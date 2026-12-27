@@ -24,9 +24,9 @@ use nice_plug::context::gui::{GuiContext, ParamSetter};
 use nice_plug_egui::{Frame, NiceEguiApp};
 
 use crate::analyzer::{AnalyzerShared, AuditionState, ListenMode, ANALYZER_FFT_SIZE};
-use crate::params::{EqParams, NUM_BANDS};
+use crate::params::{EqParams, MAX_DYN_INSTANCES, NUM_BANDS};
 use analyzer_view::ANALYZER_DEFAULT_RANGE_DB;
-use widgets::{apply_core, release_transient_focus, reset_band, set_bool};
+use widgets::{apply_core, release_transient_focus, reset_band};
 pub struct EqUi {
     params: Arc<EqParams>,
     /// Actual sample rate, shared with the audio thread (f32 bits).
@@ -67,9 +67,10 @@ pub struct EqUi {
     /// Audition (headphones) toggle for the focused band: listen only to that band's isolated
     /// contribution. Mutually exclusive with Solo and Delta; unavailable for tilt bands.
     audition_on: bool,
-    /// Per-band UI-local flag: the sidechain source row is in Custom mode (weights may still
-    /// equal a preset value right after clicking Custom; editing them keeps Custom selected).
-    sidechain_custom: [bool; NUM_BANDS],
+    /// Per-band, per-instance UI-local flag: the sidechain source row is in Custom mode
+    /// (weights may still equal a preset value right after clicking Custom; editing them keeps
+    /// Custom selected).
+    sidechain_custom: [[bool; MAX_DYN_INSTANCES]; NUM_BANDS],
     // Analyzer scratch buffers and per-band curve cache (allocated once).
     curves: graph::CurveCache,
     an_raw_in: Vec<f32>,
@@ -118,7 +119,7 @@ impl EqUi {
             delta: false,
             solo_on: false,
             audition_on: false,
-            sidechain_custom: [false; NUM_BANDS],
+            sidechain_custom: [[false; MAX_DYN_INSTANCES]; NUM_BANDS],
             curves: graph::CurveCache::default(),
             an_raw_in: vec![0.0; ANALYZER_FFT_SIZE],
             an_raw_out: vec![0.0; ANALYZER_FFT_SIZE],
@@ -142,24 +143,31 @@ impl EqUi {
         self.latency_bits.load(Ordering::Relaxed)
     }
 
-    fn live_reduction(&self, band: usize) -> f64 {
+    fn live_instance_reduction(&self, band: usize, instance: usize) -> f64 {
         self.live_reduction_bits
-            .get(band)
+            .get(band * MAX_DYN_INSTANCES + instance)
             .map(|a| f32::from_bits(a.load(Ordering::Relaxed)) as f64)
             .unwrap_or(0.0)
+    }
+
+    /// Total live dynamics reduction `R` in dB across all instances of `band`.
+    fn live_reduction(&self, band: usize) -> f64 {
+        (0..MAX_DYN_INSTANCES)
+            .map(|instance| self.live_instance_reduction(band, instance))
+            .sum()
     }
 
     /// Number of enabled bands.
     fn active_band_count(&self) -> usize {
         (0..NUM_BANDS)
-            .filter(|&i| self.params.bands[i].enabled.value())
+            .filter(|&i| self.params.bands[i].is_enabled())
             .count()
     }
 
     /// The focused band, if it is enabled. Solo and audition are locked to this band.
     fn focused_enabled_band(&self) -> Option<usize> {
         self.selected
-            .filter(|&i| i < NUM_BANDS && self.params.bands[i].enabled.value())
+            .filter(|&i| i < NUM_BANDS && self.params.bands[i].is_enabled())
     }
 
     /// Mark bands enabled from outside the UI (e.g. host automation) as used so they show up.
@@ -169,7 +177,7 @@ impl EqUi {
     /// marked used again (leaving it behind as a greyed-out disabled band).
     fn reconcile_used_flags(&mut self) {
         for b in &self.params.bands {
-            if b.enabled.value() && !b.is_used() {
+            if b.is_enabled() && !b.is_used() {
                 b.set_used(true);
             }
         }
@@ -189,7 +197,7 @@ impl EqUi {
             self.solo_on = false;
         }
         let focused_is_tilt =
-            focused.is_some_and(|i| self.params.bands[i].kind.value().to_core() == BandKind::Tilt);
+            focused.is_some_and(|i| self.params.bands[i].kind().to_core() == BandKind::Tilt);
         if focused.is_none() || focused_is_tilt {
             self.audition_on = false;
         }
@@ -237,7 +245,7 @@ impl EqUi {
         if self.menu_band == Some(i) {
             self.menu_band = None;
         }
-        self.sidechain_custom[i] = false;
+        self.sidechain_custom[i] = [false; MAX_DYN_INSTANCES];
     }
 
     /// Create a band from a zone ghost in the first inactive slot.
@@ -245,14 +253,14 @@ impl EqUi {
         // Prefer an untouched inactive slot so a configured (greyed-out) disabled band is not
         // overwritten by a double-click on empty graph space.
         let idx = (0..NUM_BANDS)
-            .find(|&i| !self.params.bands[i].enabled.value() && !self.disabled_band_visible(i))
-            .or_else(|| (0..NUM_BANDS).find(|&i| !self.params.bands[i].enabled.value()));
+            .find(|&i| !self.params.bands[i].is_enabled() && !self.disabled_band_visible(i))
+            .or_else(|| (0..NUM_BANDS).find(|&i| !self.params.bands[i].is_enabled()));
         let Some(idx) = idx else {
             return false;
         };
         let b = &self.params.bands[idx];
         apply_core(setter, b, core);
-        set_bool(setter, &b.enabled, true);
+        b.set_enabled(true);
         b.set_used(true);
         self.selected = Some(idx);
         true
@@ -313,10 +321,8 @@ impl NiceEguiApp for EqUi {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().inner_margin(panel_margin))
             .show(ui, |ui| self.draw_graph(ui, &gui_context));
-        let any_dynamics = (0..NUM_BANDS).any(|i| {
-            let b = &self.params.bands[i];
-            b.enabled.value() && b.dyn_on.value() && b.to_core().kind.supports_dynamics()
-        });
+        let any_dynamics = (0..NUM_BANDS)
+            .any(|i| self.params.bands[i].is_enabled() && self.params.bands[i].any_dynamics_on());
         // Publish button clicks made this frame and clear modes whose target became invalid.
         self.sync_listening_state();
         if any_dynamics || self.analyzer_on {
@@ -354,13 +360,10 @@ mod tests {
     }
 
     #[test]
-    fn removing_a_band_is_not_undone_by_the_stale_parameter_value() {
+    fn removing_a_band_clears_used_flag_and_reconcile_tracks_enabled() {
         use nice_plug::context::gui::GuiContextInner;
         use nice_plug::prelude::{ParamPtr, PluginApi, PluginState};
 
-        // ParamSetter updates are queued to the host: like the CLAP/VST3 wrappers, this mock does
-        // not change the parameter values synchronously, so `enabled.value()` stays true until
-        // the next audio cycle.
         struct MockCtx;
         impl GuiContextInner for MockCtx {
             fn plugin_api(&self) -> PluginApi {
@@ -376,8 +379,8 @@ mod tests {
             fn request_restart(&self) {}
         }
 
-        let mut params = EqParams::default();
-        params.bands[0].enabled = BoolParam::new("On", true);
+        let params = EqParams::default();
+        params.bands[0].set_enabled(true);
         params.bands[0].set_used(true);
         let params = Arc::new(params);
         let mut ui = EqUi::new(
@@ -393,18 +396,16 @@ mod tests {
         let setter = ParamSetter::new(&ctx);
         ui.remove_band(&setter, 0);
         assert!(!params.bands[0].is_used(), "remove clears the used flag");
-        // End-of-frame sync must not mistake the stale `enabled == true` for host automation.
         ui.sync_listening_state();
         assert!(
             !params.bands[0].is_used(),
             "removed band stayed marked used"
         );
 
-        // Once the host applies the queued disable the band is off and unused; reconcile leaves it
-        // hidden, while a band enabled from outside the UI (host automation) is still picked up.
-        let mut params = EqParams::default();
-        params.bands[0].enabled = BoolParam::new("On", false);
-        params.bands[1].enabled = BoolParam::new("On", true);
+        // Reconcile marks enabled bands as used and leaves disabled ones hidden.
+        let params = EqParams::default();
+        params.bands[0].set_enabled(false);
+        params.bands[1].set_enabled(true);
         let params = Arc::new(params);
         let mut ui = EqUi::new(
             params.clone(),
@@ -423,7 +424,7 @@ mod tests {
     #[test]
     fn listening_modes_are_locked_to_focus_and_mutually_exclusive() {
         let make_ui = |enabled: [bool; 3]| -> (EqUi, Arc<EqParams>, Arc<AuditionState>) {
-            let mut params = EqParams::default();
+            let params = EqParams::default();
             for (i, kind) in [
                 BandKindParam::Bell,
                 BandKindParam::Bell,
@@ -432,8 +433,8 @@ mod tests {
             .into_iter()
             .enumerate()
             {
-                params.bands[i].enabled = BoolParam::new("On", enabled[i]);
-                params.bands[i].kind = EnumParam::new("Type", kind);
+                params.bands[i].set_enabled(enabled[i]);
+                params.bands[i].set_kind(kind);
             }
             let params = Arc::new(params);
             let audition = Arc::new(AuditionState::new());

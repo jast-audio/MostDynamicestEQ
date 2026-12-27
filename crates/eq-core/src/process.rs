@@ -118,16 +118,18 @@ impl BandProcessor {
     }
 }
 
-/// Output of a band's dry + effect branch: the latency-aligned dry signal plus the effect signal
-/// after optional post-saturation. `effect` is the band's filtered-minus-input difference
-/// (already scaled by dynamics gain where applicable). Used by the minimum-phase band
-/// slots and the linear-phase stages so the branch arithmetic is defined once.
+/// Output of a band's dry + effect branch: the latency-aligned dry signal plus the band's
+/// effect signal after optional post-saturation, scaled by `mix` (0 = clean dry, 1 = fully
+/// processed). `effect` is the band's filtered-minus-input difference (already scaled by
+/// dynamics gain where applicable). Used by the minimum-phase band slots and the linear-phase
+/// stages so the branch arithmetic is defined once.
 #[inline]
 pub fn dry_effect_sum(
     x_delayed: f64,
     effect: f64,
+    mix: f64,
     post: &mut SatSlot,
     post_params: &SaturatorParams,
 ) -> f64 {
-    x_delayed + post.process(effect, post_params)
+    x_delayed + mix.clamp(0.0, 1.0) * post.process(effect, post_params)
 }

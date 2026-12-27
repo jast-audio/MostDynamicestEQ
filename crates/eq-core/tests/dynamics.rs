@@ -139,7 +139,7 @@ fn soft_knee_is_continuous_and_monotonic() {
 
 /// Simulate a step from 0 towards `target` and return (t10 in ms, t90 in ms, max overshoot in %).
 fn step_metrics(shape: BallisticsShape, time_ms: f64, target: f64) -> (f64, f64, f64) {
-    let mut b = Ballistics::new(time_ms, time_ms, shape, FS);
+    let mut b = Ballistics::new(time_ms, time_ms, shape, 0.0, FS);
     let (mut t10, mut t90) = (None, None);
     let mut max_over = 0.0f64;
     let n = (FS * 0.5) as usize;
@@ -182,8 +182,8 @@ fn ballistics_step_response_times() {
         }
     }
     // Opto is a slow-start curve: at 25 % of the time it has moved less than the exponential.
-    let mut e = Ballistics::new(20.0, 20.0, BallisticsShape::Exponential, FS);
-    let mut o = Ballistics::new(20.0, 20.0, BallisticsShape::Opto, FS);
+    let mut e = Ballistics::new(20.0, 20.0, BallisticsShape::Exponential, 0.0, FS);
+    let mut o = Ballistics::new(20.0, 20.0, BallisticsShape::Opto, 0.0, FS);
     for _ in 0..(FS * 0.005) as usize {
         e.process(12.0);
         o.process(12.0);
@@ -198,10 +198,52 @@ fn ballistics_step_response_times() {
 }
 
 #[test]
+fn ballistics_skew_shapes_opto_and_vca_only() {
+    // Exponential ignores skew.
+    let mut e0 = Ballistics::new(20.0, 20.0, BallisticsShape::Exponential, 0.0, FS);
+    let mut e1 = Ballistics::new(20.0, 20.0, BallisticsShape::Exponential, 1.0, FS);
+    for _ in 0..1000 {
+        e0.process(12.0);
+        e1.process(12.0);
+    }
+    assert!((e0.value() - e1.value()).abs() < 1e-12);
+
+    // Opto: positive skew front-loads the onset, so it moves faster after 5 ms of a 20 ms attack.
+    let mut opto_neg = Ballistics::new(20.0, 20.0, BallisticsShape::Opto, -1.0, FS);
+    let mut opto_pos = Ballistics::new(20.0, 20.0, BallisticsShape::Opto, 1.0, FS);
+    for _ in 0..(FS * 0.005) as usize {
+        opto_neg.process(12.0);
+        opto_pos.process(12.0);
+    }
+    assert!(
+        opto_pos.value() > opto_neg.value() + 0.02,
+        "opto skew should change the onset: {} vs {}",
+        opto_pos.value(),
+        opto_neg.value()
+    );
+
+    // VCA: negative skew is springier (more overshoot) than positive skew.
+    let overshoot = |skew: f64| {
+        let mut b = Ballistics::new(20.0, 20.0, BallisticsShape::Vca, skew, FS);
+        let mut max = 0.0f64;
+        for _ in 0..(FS * 0.05) as usize {
+            max = max.max(b.process(12.0));
+        }
+        max / 12.0 - 1.0
+    };
+    let over_neg = overshoot(-1.0);
+    let over_pos = overshoot(1.0);
+    assert!(
+        over_neg > over_pos + 0.05,
+        "VCA skew should change overshoot: {over_neg} vs {over_pos}"
+    );
+}
+
+#[test]
 fn vca_ballistics_is_stable_at_every_sample_rate_and_fast_time() {
     for fs in [44_100.0, 96_000.0, 192_000.0, 768_000.0] {
         for time_ms in [0.05, 0.1, 5.0] {
-            let mut b = Ballistics::new(time_ms, time_ms, BallisticsShape::Vca, fs);
+            let mut b = Ballistics::new(time_ms, time_ms, BallisticsShape::Vca, 0.0, fs);
             for _ in 0..(fs * 0.05) as usize {
                 let y = b.process(12.0);
                 assert!(
@@ -259,7 +301,7 @@ fn vca_compressor_with_peak_detector_does_not_pump_or_boost() {
 #[test]
 fn ballistics_attack_release_direction_and_reset() {
     // Attack while the target rises, release while it falls.
-    let mut b = Ballistics::new(5.0, 200.0, BallisticsShape::Exponential, FS);
+    let mut b = Ballistics::new(5.0, 200.0, BallisticsShape::Exponential, 0.0, FS);
     for _ in 0..(FS * 0.05) as usize {
         b.process(10.0);
     }
@@ -277,7 +319,7 @@ fn ballistics_attack_release_direction_and_reset() {
     );
 
     // Negative targets (boosts) behave symmetrically: moving more negative is the "attack" side.
-    let mut b = Ballistics::new(5.0, 200.0, BallisticsShape::Exponential, FS);
+    let mut b = Ballistics::new(5.0, 200.0, BallisticsShape::Exponential, 0.0, FS);
     for _ in 0..(FS * 0.05) as usize {
         b.process(-10.0);
     }
@@ -440,6 +482,7 @@ fn fast_params(mode: DynamicsMode) -> DynamicsParams {
         attack_ms: 2.0,
         release_ms: 20.0,
         shape: BallisticsShape::Exponential,
+        skew: 0.0,
         max_range_db: 48.0,
     }
 }

@@ -151,7 +151,7 @@ impl BallisticsShape {
 
 const LN9: f64 = 2.197_224_577_361_893;
 
-/// Damping ratio of the VCA/FET second-order tracker.
+/// Neutral damping ratio of the VCA/FET second-order tracker.
 const VCA_ZETA: f64 = 0.55;
 
 /// Precomputed smoothing coefficients for one time constant (attack or release). `t` is the
@@ -161,9 +161,9 @@ const VCA_ZETA: f64 = 0.55;
 struct BallisticsCoeffs {
     /// Exponential single pole: `1 − exp(−LN9/(t·fs))`.
     exp: f64,
-    /// Opto cascade: first stage `1 − exp(−LN9/(0.4·t·fs))`.
+    /// Opto cascade: first stage coefficient.
     opto_a: f64,
-    /// Opto cascade: second stage `1 − exp(−LN9/(0.6·t·fs))`.
+    /// Opto cascade: second stage coefficient.
     opto_b: f64,
     /// VCA/FET tracker natural frequency `1.9 / t` (rad/s).
     w: f64,
@@ -174,25 +174,42 @@ struct BallisticsCoeffs {
 }
 
 impl BallisticsCoeffs {
-    fn new(t: f64, fs: f64) -> Self {
+    fn new(t: f64, fs: f64, shape: BallisticsShape, skew: f64) -> Self {
         let c = |frac: f64| 1.0 - (-LN9 / (frac * t * fs)).exp();
-        // VCA/FET tracker natural frequency `1.9 / t`, critically-ish damped (ζ = VCA_ZETA).
+        let skew = skew.clamp(-1.0, 1.0);
+        // Opto: skew spreads the two cascaded poles. Negative values make both stages similar
+        // (rounder onset), positive values front-load the onset and lengthen the tail.
+        let spread = if skew <= 0.0 {
+            0.2 * (1.0 + skew)
+        } else {
+            0.2 + 0.4 * skew
+        };
+        let opto_a = c(0.5 * (1.0 - spread));
+        let opto_b = c(0.5 * (1.0 + spread));
+        // VCA/FET: skew maps damping from springier (under-damped) to smoother (closer to
+        // critically damped), with the neutral value keeping VCA_ZETA.
+        let zeta = if shape == BallisticsShape::Vca {
+            (VCA_ZETA + 0.15 * skew).clamp(0.1, 0.95)
+        } else {
+            VCA_ZETA
+        };
+        // VCA/FET tracker natural frequency `1.9 / t`; damping ratio varies with skew.
         let w = 1.9 / t;
         let dt = 1.0 / fs;
-        let wd = w * (1.0 - VCA_ZETA * VCA_ZETA).sqrt();
-        let decay = (-VCA_ZETA * w * dt).exp();
+        let wd = w * (1.0 - zeta * zeta).sqrt();
+        let decay = (-zeta * w * dt).exp();
         let cos = (wd * dt).cos();
         let sin = (wd * dt).sin();
         // e(t) = exp(-ζωt) (e0 cos(ωd t) + (v0 + ζω e0) sin(ωd t) / ωd)
         // v(t) = exp(-ζωt) (v0 cos(ωd t) - (ω² e0 + ζω v0) sin(ωd t) / ωd)
         let a = decay * cos;
         let b = decay * sin / wd;
-        let zw = VCA_ZETA * w;
+        let zw = zeta * w;
         let vca = [[a + b * zw, b], [-b * w * w, a - b * zw]];
         Self {
             exp: c(1.0),
-            opto_a: c(0.4),
-            opto_b: c(0.6),
+            opto_a,
+            opto_b,
             w,
             vca,
         }
@@ -202,9 +219,10 @@ impl BallisticsCoeffs {
 /// Gain-reduction smoothing. Attack applies while the target reduction is rising (more cut, or
 /// less boost); release applies while it falls (recovering from a cut, or boosting more).
 ///
-/// Times are 10 %–90 % step-response times in milliseconds. `Exponential` uses one pole;
-/// `Opto` cascades two poles with 0.4/0.6 of the time each; `Vca` is an under-damped second-order
-/// tracker (ζ = 0.55) with its natural frequency chosen for a similar 10–90 % time.
+/// Times are 10 %-90 % step-response times in milliseconds. `Exponential` uses one pole;
+/// `Opto` cascades two poles whose split is controlled by `skew`; `Vca` is a second-order
+/// tracker whose damping is controlled by `skew` (neutral 0 keeps the base tuning). For
+/// `Exponential` the skew value is ignored.
 ///
 /// The per-sample `process` only integrates the precomputed [`BallisticsCoeffs`].
 #[derive(Clone, Debug)]
@@ -224,13 +242,19 @@ pub struct Ballistics {
 }
 
 impl Ballistics {
-    pub fn new(attack_ms: f64, release_ms: f64, shape: BallisticsShape, sample_rate: f64) -> Self {
+    pub fn new(
+        attack_ms: f64,
+        release_ms: f64,
+        shape: BallisticsShape,
+        skew: f64,
+        sample_rate: f64,
+    ) -> Self {
         let fs = sample_rate.max(1.0);
         let mut b = Self {
             sample_rate: fs,
             shape,
-            attack: BallisticsCoeffs::new(attack_ms.max(0.01) * 1e-3, fs),
-            release: BallisticsCoeffs::new(release_ms.max(0.01) * 1e-3, fs),
+            attack: BallisticsCoeffs::new(attack_ms.max(0.01) * 1e-3, fs, shape, skew),
+            release: BallisticsCoeffs::new(release_ms.max(0.01) * 1e-3, fs, shape, skew),
             y: 0.0,
             aux: 0.0,
             vel: 0.0,
@@ -247,11 +271,12 @@ impl Ballistics {
         self.dir = 0;
     }
 
-    /// Update the times and shape; precomputes the smoothing coefficients for the next samples.
-    pub fn set(&mut self, attack_ms: f64, release_ms: f64, shape: BallisticsShape) {
+    /// Update the times, shape and curve skew; precomputes the smoothing coefficients for the
+    /// next samples.
+    pub fn set(&mut self, attack_ms: f64, release_ms: f64, shape: BallisticsShape, skew: f64) {
         let fs = self.sample_rate;
-        self.attack = BallisticsCoeffs::new(attack_ms.max(0.01) * 1e-3, fs);
-        self.release = BallisticsCoeffs::new(release_ms.max(0.01) * 1e-3, fs);
+        self.attack = BallisticsCoeffs::new(attack_ms.max(0.01) * 1e-3, fs, shape, skew);
+        self.release = BallisticsCoeffs::new(release_ms.max(0.01) * 1e-3, fs, shape, skew);
         self.shape = shape;
     }
 
@@ -646,6 +671,8 @@ pub struct DynamicsParams {
     pub attack_ms: f64,
     pub release_ms: f64,
     pub shape: BallisticsShape,
+    /// Ballistics curve skew in -1..=1 (shape-dependent; ignored for `Exponential`).
+    pub skew: f64,
     /// Maximum magnitude of the reduction in dB.
     pub max_range_db: f64,
 }
@@ -660,6 +687,7 @@ impl Default for DynamicsParams {
             attack_ms: 10.0,
             release_ms: 100.0,
             shape: BallisticsShape::Exponential,
+            skew: 0.0,
             max_range_db: 12.0,
         }
     }
@@ -718,7 +746,13 @@ impl DynamicsUnit {
             offset_db: 0.0,
             has_add: false,
             has_rel: false,
-            ballistics: Ballistics::new(params.attack_ms, params.release_ms, params.shape, fs),
+            ballistics: Ballistics::new(
+                params.attack_ms,
+                params.release_ms,
+                params.shape,
+                params.skew,
+                fs,
+            ),
         };
         unit.set_sidechain(matrix);
         unit
@@ -739,8 +773,12 @@ impl DynamicsUnit {
     /// Update continuous dynamics parameters in place (also precomputes ballistics coeffs).
     pub fn set_params(&mut self, params: DynamicsParams) {
         self.params = params;
-        self.ballistics
-            .set(params.attack_ms, params.release_ms, params.shape);
+        self.ballistics.set(
+            params.attack_ms,
+            params.release_ms,
+            params.shape,
+            params.skew,
+        );
     }
 
     /// Update the sidechain matrix. Same-topology changes (weights, Amount, Offset, per-contributor

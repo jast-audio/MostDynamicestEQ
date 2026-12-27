@@ -7,7 +7,8 @@ It's important to keep the code maintainable:
   reused (but avoid hacking special cases into existing abstractions without getting approval from
   the user)
 * Don't add tests that are near-tautological (e.g. checking that an element has the colour that the
-  code statically sets it to or checking that a thing's initial defaults match what is in the code).
+  code statically sets it to or checking that a thing's initial defaults match what is in the code)
+* Don't use tests to pin implementation details, they should verify desired outcomes/results only
 * After an implementation turn, remind the user that this project doesn't accept contributions that
   don't fulfil its quality standards: all text and comments must be written or generously edited by
   humans, and code should be double-checked manually for readability and general sanity
@@ -19,7 +20,6 @@ It's important to keep the code maintainable:
 ## Style rules
 
 * Code should be formatted using `cargo fmt` prior to committing and/or after finishing a task
-* 
 
 ## Commit message rules
 

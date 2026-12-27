@@ -20,7 +20,7 @@ impl EqUi {
         let active_count = self.active_band_count();
         // Enabled bands plus configured bands that are switched off (shown greyed out).
         let listed: Vec<usize> = (0..NUM_BANDS)
-            .filter(|&i| self.params.bands[i].enabled.value() || self.disabled_band_visible(i))
+            .filter(|&i| self.params.bands[i].is_enabled() || self.disabled_band_visible(i))
             .collect();
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Bands").strong());
@@ -53,7 +53,7 @@ impl EqUi {
                 _ => format!("{:+.1} dB", core.gain_db),
             };
             let selected = self.selected == Some(i);
-            let enabled = b.enabled.value();
+            let enabled = b.is_enabled();
             let silenced = enabled && solo_target.is_some_and(|s| s != i);
             let color = if !enabled || silenced {
                 COL_TEXT

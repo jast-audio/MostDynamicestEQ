@@ -36,10 +36,11 @@ use dynamics_slot::DynamicsSlot;
 use sidechain::SidechainSourceBank;
 
 pub use params::{
-    sc_band_source, BandKindParam, BandParamSet, DetectorParam, DynSnap, DynStructure,
+    sc_band_source, BandDynSnap, BandKindParam, BandParamSet, DetectorParam, DynSnap, DynStructure,
     DynamicsModeParam, EqParams, KernelPresetParam, OversampleParam, PhaseModeParam,
-    SaturationKindParam, ScEntry, ScSection, ScSourcePreset, ShapeParam, WeightingParam, NUM_BANDS,
-    NUM_SC_SOURCES, SC_BAND_BASE, SC_SRC_EXT, SC_SRC_FULL, SC_SRC_FULL_EQ, SC_SRC_OWN,
+    SaturationKindParam, ScEntry, ScSection, ScSourcePreset, ShapeParam, WeightingParam,
+    MAX_DYN_INSTANCES, NUM_BANDS, NUM_SC_SOURCES, SC_BAND_BASE, SC_SRC_EXT, SC_SRC_FULL,
+    SC_SRC_FULL_EQ, SC_SRC_OWN,
 };
 
 use linear_phase::{snapshot_latency, BandInput, LinearEngine, SatBandSnap};
@@ -198,7 +199,7 @@ impl BandSlot {
     /// Process one sample of a static minimum-phase band using the dry + effect branch
     /// (pre-saturation before the filter, post-saturation on the effect signal).
     #[inline]
-    fn process_static_sample(&mut self, ch: usize, x: f64, sat: &SatBandSnap) -> f64 {
+    fn process_static_sample(&mut self, ch: usize, x: f64, sat: &SatBandSnap, mix: f64) -> f64 {
         let dry = x;
         let u = self.pre_sat[ch].process(x, &sat.pre);
         let filtered = self.processor.process(ch, u);
@@ -207,7 +208,7 @@ impl BandSlot {
             Some(d) => d[ch].process(dry),
             None => dry,
         };
-        dry_effect_sum(x_del, effect, &mut self.post_sat[ch], &sat.post)
+        dry_effect_sum(x_del, effect, mix, &mut self.post_sat[ch], &sat.post)
     }
 
     /// Process one sample of a dynamic minimum-phase gain band using the dry + effect branch.
@@ -221,14 +222,14 @@ impl BandSlot {
         sat: &SatBandSnap,
         kind: BandKind,
         static_value: f64,
+        mix: f64,
     ) -> f64 {
         let dry = x;
         let u = self.pre_sat[ch].process(x, &sat.pre);
         // Feedforward own-band detector tap: fixed-reference band effect signal before the
         // dynamics gain, gain-independent and non-zero even at 0 dB base gain.
         let own = self.detector.process(ch, u) - u;
-        sources[params::SC_SRC_OWN] = own;
-        let r = self.dynamics.process(ch, sources);
+        let r = self.dynamics.process(ch, sources, own);
         let value = if kind == BandKind::Tilt {
             effective_tilt_db_oct(static_value, r)
         } else {
@@ -243,26 +244,25 @@ impl BandSlot {
             Some(d) => d[ch].process(dry),
             None => dry,
         };
-        dry_effect_sum(x_del, effect, &mut self.post_sat[ch], &sat.post)
+        dry_effect_sum(x_del, effect, mix, &mut self.post_sat[ch], &sat.post)
     }
 
-    /// Bring the dynamics unit in line with the current controls. Returns whether the band's
+    /// Bring the dynamics instances in line with the current controls. Returns whether the band's
     /// dynamic gain path is active.
     ///
     /// Dynamics are available on gain-type bands (bell, shelves, tilt). The sidechain has two
     /// level-path sources: the band's own effect signal (previous sample) and the fullband input.
-    /// Structural changes (mode, weighting, detector, weights) rebuild the unit; continuous
-    /// controls are updated in place so dragging them is smooth.
+    /// Structural changes (mode, weighting, detector, weights) rebuild the affected instance;
+    /// continuous controls are updated in place so dragging them is smooth.
     #[inline]
     fn sync_dynamics(
         &mut self,
         active: bool,
-        dyn_on: bool,
-        snap: &DynSnap,
+        snap: &BandDynSnap,
         core: &CoreBandParams,
         sample_rate: f64,
     ) -> bool {
-        let eligible = active && dyn_on && core.kind.supports_dynamics();
+        let eligible = active && core.kind.supports_dynamics() && snap.any_on();
         if !eligible {
             if self.detector_core.is_some()
                 || self.gain_filter.is_some()
@@ -365,7 +365,11 @@ impl Default for EqPlugin {
             sample_rate: 48_000.0,
             sample_rate_bits: Arc::new(AtomicU32::new(48_000.0f32.to_bits())),
             latency_bits: Arc::new(AtomicU32::new(0)),
-            live_reduction_bits: Arc::new((0..NUM_BANDS).map(|_| AtomicU32::new(0)).collect()),
+            live_reduction_bits: Arc::new(
+                (0..NUM_BANDS * MAX_DYN_INSTANCES)
+                    .map(|_| AtomicU32::new(0))
+                    .collect(),
+            ),
             last_reported_latency: 0,
             bands: (0..NUM_BANDS).map(|_| BandSlot::new()).collect(),
             linear: LinearEngine::new(48_000.0),
@@ -394,11 +398,20 @@ impl Default for EqPlugin {
 impl EqPlugin {
     fn publish_reductions(&self, run: &[BandRun; NUM_BANDS]) {
         for i in 0..NUM_BANDS {
-            let r = match run[i] {
-                BandRun::Dynamic { .. } => self.bands[i].dynamics.reduction_db().unwrap_or(0.0),
-                _ => self.linear.reduction_db(i).unwrap_or(0.0),
-            };
-            self.live_reduction_bits[i].store((r as f32).to_bits(), Ordering::Relaxed);
+            for instance in 0..MAX_DYN_INSTANCES {
+                let r = match run[i] {
+                    BandRun::Dynamic { .. } => self.bands[i]
+                        .dynamics
+                        .instance_reduction_db(instance)
+                        .unwrap_or(0.0),
+                    _ => self
+                        .linear
+                        .instance_reduction_db(i, instance)
+                        .unwrap_or(0.0),
+                };
+                self.live_reduction_bits[i * MAX_DYN_INSTANCES + instance]
+                    .store((r as f32).to_bits(), Ordering::Relaxed);
+            }
         }
     }
 
@@ -431,20 +444,21 @@ impl EqPlugin {
         let off = BandInput::default();
         std::array::from_fn(|i| {
             let b = &self.params.bands[i];
-            if !b.enabled.value() {
+            if !b.is_enabled() {
                 return off;
             }
             let core = b.to_core();
-            // LP/HP bands are static: ignore a stale/automated dyn_on flag so no dynamics
-            // units or stages are built for them.
-            let dyn_on = b.dyn_on.value() && core.kind.supports_dynamics();
-            // Only read the persisted dynamics/sidechain matrix when dynamics are enabled; a
-            // disabled band needs none of the heavy per-contributor atomic loads.
-            let snap = if dyn_on {
+            // LP/HP bands are static: ignore stale dynamics state so no dynamics units or
+            // stages are built for them.
+            let supports_dynamics = core.kind.supports_dynamics();
+            // Only read the persisted dynamics/sidechain matrices when the band can run
+            // dynamics; a static band needs none of the heavy per-contributor atomic loads.
+            let snap = if supports_dynamics {
                 b.dynamics_snapshot()
             } else {
-                DynSnap::default()
+                BandDynSnap::default()
             };
+            let dyn_on = supports_dynamics && snap.any_on();
             BandInput {
                 enabled: true,
                 phase: b.phase().to_core(),
@@ -456,6 +470,7 @@ impl EqPlugin {
                     pre: b.pre_sat(),
                     post: b.post_sat(),
                 },
+                mix: b.mix.value() as f64,
             }
         })
     }
@@ -598,7 +613,7 @@ impl Plugin for EqPlugin {
             ListenMode::Audition(band) if (band as usize) < NUM_BANDS => {
                 let b = &self.params.bands[band as usize];
                 let core = b.to_core();
-                (b.enabled.value() && core.kind != BandKind::Tilt)
+                (b.is_enabled() && core.kind != BandKind::Tilt)
                     .then(|| (core, b.phase().to_core(), b.kernel().to_core()))
             }
             _ => None,
@@ -696,7 +711,7 @@ impl Plugin for EqPlugin {
         let (solo_band, delta_on) = match listen {
             ListenMode::Solo(band) | ListenMode::SoloDelta(band) => {
                 let idx = band as usize;
-                let valid = idx < NUM_BANDS && self.params.bands[idx].enabled.value();
+                let valid = idx < NUM_BANDS && self.params.bands[idx].is_enabled();
                 (
                     valid.then_some(idx),
                     matches!(listen, ListenMode::SoloDelta(_)),
@@ -709,7 +724,7 @@ impl Plugin for EqPlugin {
         // Completely empty instance: once the engines have been synced to idle, skip the whole
         // per-block snapshot/sync path (the editor's parameter polling keeps bands enabled flags
         // live, so enabling a band on a later block drops back into the full path).
-        let any_enabled = self.params.bands.iter().any(|b| b.enabled.value());
+        let any_enabled = self.params.bands.iter().any(|b| b.is_enabled());
         if !any_enabled && !delta_on && self.idle_ready {
             return self.finish_passthrough(analyzer_on, channels, num_channels, samples);
         }
@@ -738,13 +753,13 @@ impl Plugin for EqPlugin {
             if enabled && input.phase == PhaseMode::Linear {
                 // Linear-phase bands are handled by the FIR engine below, never by the IIR slot.
                 slot.sync(false, &core, fs);
-                slot.sync_dynamics(false, false, &input.snap, &core, fs);
+                slot.sync_dynamics(false, &input.snap, &core, fs);
                 slot.sync_sat(false, &input.sat);
                 run[i] = BandRun::Off;
                 continue;
             }
             let active = slot.sync(enabled, &core, fs);
-            let dynamic = slot.sync_dynamics(active, input.dyn_on, &input.snap, &core, fs);
+            let dynamic = slot.sync_dynamics(active, &input.snap, &core, fs);
             let band_latency = slot.sync_sat(active, &input.sat);
             if active {
                 min_phase_latency += band_latency;
@@ -851,7 +866,12 @@ impl Plugin for EqPlugin {
                     match run[i] {
                         BandRun::Off => {}
                         BandRun::Static => {
-                            x = self.bands[i].process_static_sample(ch & 1, x, &inputs[i].sat);
+                            x = self.bands[i].process_static_sample(
+                                ch & 1,
+                                x,
+                                &inputs[i].sat,
+                                inputs[i].mix,
+                            );
                         }
                         BandRun::Dynamic { kind, static_value } => {
                             let mut src = [0.0; NUM_SC_SOURCES];
@@ -863,6 +883,7 @@ impl Plugin for EqPlugin {
                                 &inputs[i].sat,
                                 kind,
                                 static_value,
+                                inputs[i].mix,
                             );
                         }
                     }
@@ -946,6 +967,13 @@ mod tests {
     use core::f64::consts::PI;
     use eq_core::dynamics::DynamicsParams;
 
+    fn single_dyn_snap(snap: DynSnap) -> BandDynSnap {
+        let mut out = BandDynSnap::default();
+        out.present[0] = true;
+        out.instances[0] = snap;
+        out
+    }
+
     #[test]
     fn dynamic_minphase_filter_state_is_per_channel() {
         let fs = 44_100.0;
@@ -957,13 +985,13 @@ mod tests {
             slope_db_oct: 12.0,
         }
         .clamped();
-        let snap = DynSnap {
+        let snap = single_dyn_snap(DynSnap {
             on: true,
             ..DynSnap::default()
-        };
+        });
         let mut slot = BandSlot::new();
         assert!(slot.sync(true, &core, fs));
-        assert!(slot.sync_dynamics(true, true, &snap, &core, fs));
+        assert!(slot.sync_dynamics(true, &snap, &core, fs));
 
         let filters = slot.gain_filter.as_mut().expect("dynamic filters");
         // Drive the left channel hard at the bell centre.
@@ -1008,9 +1036,10 @@ mod tests {
             ..DynSnap::default()
         };
         snap.add[0].detector = params::DetectorParam::Peak;
+        let snap = single_dyn_snap(snap);
         let mut slot = BandSlot::new();
         assert!(slot.sync(true, &core, fs));
-        assert!(slot.sync_dynamics(true, true, &snap, &core, fs));
+        assert!(slot.sync_dynamics(true, &snap, &core, fs));
         let sat = SatBandSnap::default();
         assert_eq!(slot.sync_sat(true, &sat), 0);
 
@@ -1019,7 +1048,8 @@ mod tests {
             let x = 0.5 * (2.0 * PI * 1000.0 * i as f64 / fs).sin();
             let mut src = [0.0; NUM_SC_SOURCES];
             src[params::SC_SRC_FULL] = x;
-            last_y = slot.process_dynamic_sample(0, x, &mut src, &sat, core.kind, core.gain_db);
+            last_y =
+                slot.process_dynamic_sample(0, x, &mut src, &sat, core.kind, core.gain_db, 1.0);
         }
         // With compression engaged the 1 kHz tone must be well below the 0.5 input amplitude.
         assert!(
@@ -1051,7 +1081,7 @@ mod tests {
             let x = 0.4 * (2.0 * PI * 1000.0 * i as f64 / fs).sin()
                 + 0.1 * (2.0 * PI * 2500.0 * i as f64 / fs).sin();
             let y_clean = clean.process(0, x);
-            let y_sat = slot.process_static_sample(0, x, &sat);
+            let y_sat = slot.process_static_sample(0, x, &sat, 1.0);
             worst = worst.max((y_clean - y_sat).abs());
         }
         assert!(
@@ -1079,7 +1109,7 @@ mod tests {
         for i in 0..3000 {
             let x = 0.5 * (2.0 * PI * 1000.0 * i as f64 / fs).sin();
             let y_clean = clean2.process(0, x);
-            let y_sat = slot2.process_static_sample(0, x, &driven);
+            let y_sat = slot2.process_static_sample(0, x, &driven, 1.0);
             if i >= latency + 500 {
                 max_diff = max_diff.max((y_clean - y_sat).abs());
             }
@@ -1124,7 +1154,7 @@ mod tests {
         let mut first_nonzero = None;
         for i in 0..(expected + 64) {
             let x = if i == 0 { 1.0 } else { 0.0 };
-            let y = slot.process_static_sample(0, x, &sat);
+            let y = slot.process_static_sample(0, x, &sat, 1.0);
             if first_nonzero.is_none() && y.abs() > 1e-12 {
                 first_nonzero = Some(i);
             }
@@ -1133,6 +1163,36 @@ mod tests {
             first_nonzero.map(|i| i >= expected).unwrap_or(false),
             "latency {expected} not respected, first non-zero at {first_nonzero:?}"
         );
+    }
+
+    #[test]
+    fn band_mix_blends_the_minphase_effect_with_dry() {
+        let fs = 48_000.0;
+        let core = CoreBandParams {
+            kind: BandKind::Bell,
+            freq: 1000.0,
+            gain_db: 9.0,
+            q: eq_core::NEUTRAL_Q,
+            slope_db_oct: 12.0,
+        }
+        .clamped();
+        let sat = SatBandSnap::default();
+        let mut full = BandSlot::new();
+        let mut half = BandSlot::new();
+        let mut clean = BandProcessor::new(design_band(&core, fs));
+        assert!(full.sync(true, &core, fs));
+        assert!(half.sync(true, &core, fs));
+        assert_eq!(full.sync_sat(true, &sat), 0);
+        assert_eq!(half.sync_sat(true, &sat), 0);
+
+        for i in 0..2000 {
+            let x = 0.5 * (2.0 * PI * 1000.0 * i as f64 / fs).sin();
+            let y_clean = clean.process(0, x);
+            let y_full = full.process_static_sample(0, x, &sat, 1.0);
+            let y_half = half.process_static_sample(0, x, &sat, 0.5);
+            assert!((y_full - y_clean).abs() < 1e-12);
+            assert!((y_half - (x + 0.5 * (y_full - x))).abs() < 1e-12);
+        }
     }
 
     #[test]

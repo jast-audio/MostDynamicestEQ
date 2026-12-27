@@ -10,16 +10,16 @@ use nice_plug::context::gui::{GuiContext, ParamSetter};
 
 use super::theme::{band_color, COL_TEXT};
 use super::widgets::{
-    choice_row, choices, compact_button_spacing, headphones_button, label_cell, set_bool, set_enum,
-    set_f32, set_i32, slider_row, slider_row_with_range, step_arrow, step_slope, toggle_button,
-    trash_button, Precision,
+    choice_row, choices, compact_button_spacing, headphones_button, label_cell,
+    reset_dynamics_instance, set_bool, set_enum, set_f32, slider_row, slider_row_with_range,
+    step_arrow, step_slope, toggle_button, trash_button, Precision,
 };
 use super::EqUi;
 use crate::params::{
     sc_band_source, BandKindParam, BandParamSet, DetectorParam, DynamicsModeParam,
-    KernelPresetParam, OversampleParam, PhaseModeParam, SaturationKindParam, ScEntry, ScSection,
-    ScSourcePreset, ShapeParam, WeightingParam, NUM_BANDS, NUM_SC_SOURCES, SC_SRC_EXT, SC_SRC_FULL,
-    SC_SRC_FULL_EQ, SC_SRC_OWN,
+    DynamicsParamSet, KernelPresetParam, OversampleParam, PhaseModeParam, SaturationKindParam,
+    ScEntry, ScSection, ScSourcePreset, ShapeParam, WeightingParam, MAX_DYN_INSTANCES, NUM_BANDS,
+    NUM_SC_SOURCES, SC_SRC_EXT, SC_SRC_FULL, SC_SRC_FULL_EQ, SC_SRC_OWN,
 };
 
 fn fmt_freq(f: f64) -> String {
@@ -85,7 +85,7 @@ impl EqUi {
         let focused = self.focused_enabled_band();
         let active = self.active_band_count();
         let focused_is_tilt =
-            focused.is_some_and(|i| self.params.bands[i].kind.value().to_core() == BandKind::Tilt);
+            focused.is_some_and(|i| self.params.bands[i].kind().to_core() == BandKind::Tilt);
 
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("MostDynamicestEQ").strong().size(16.0));
@@ -214,14 +214,14 @@ impl EqUi {
         // A band bypassed by Solo (not the soloed focused band) or switched off is greyed out.
         let soloed_out = self.solo_on && self.focused_enabled_band().is_some_and(|s| s != i);
         ui.horizontal(|ui| {
-            let mut on = b.enabled.value();
+            let mut on = b.is_enabled();
             if ui.checkbox(&mut on, "").changed() {
-                set_bool(setter, &b.enabled, on);
+                b.set_enabled(on);
                 if !on && self.drag == Some(i) {
                     self.drag = None;
                 }
             }
-            let title_color = if soloed_out || !b.enabled.value() {
+            let title_color = if soloed_out || !b.is_enabled() {
                 COL_TEXT
             } else {
                 band_color(i)
@@ -274,10 +274,7 @@ impl EqUi {
             ui.add_space(6.0);
             ui.separator();
             ui.add_space(6.0);
-            egui::CollapsingHeader::new(egui::RichText::new("Dynamics").strong())
-                .id_salt(("dynamics", i))
-                .default_open(true)
-                .show_unindented(ui, |ui| self.draw_dynamics_tab(ui, setter, i));
+            self.draw_dynamics_tab(ui, setter, i);
         }
         ui.add_space(6.0);
         ui.separator();
@@ -298,6 +295,18 @@ impl EqUi {
                     ui.small(msg);
                 }
             });
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
+        slider_row(
+            ui,
+            "Mix",
+            "",
+            Precision::General,
+            "Blend between the dry band (0) and the processed band (1)",
+            setter,
+            &self.params.bands[i].mix,
+        );
     }
 
     fn draw_sat_slot(ui: &mut egui::Ui, setter: &ParamSetter, b: &BandParamSet, pre: bool) {
@@ -384,8 +393,8 @@ impl EqUi {
             BandKindParam::short_label,
             BandKindParam::label,
         );
-        if let Some(kind) = choice_row(ui, "Type", b.kind.value(), &kind_options) {
-            set_enum(setter, &b.kind, kind);
+        if let Some(kind) = choice_row(ui, "Type", b.kind(), &kind_options) {
+            b.set_kind(kind);
             // Tilt uses the gain control as the maximum tilt gain in dB.
             if kind == BandKindParam::Tilt {
                 let g = b.gain.value();
@@ -398,7 +407,7 @@ impl EqUi {
                 }
             }
         }
-        let kind = b.kind.value();
+        let kind = b.kind();
         let core_kind = kind.to_core();
 
         // --- Frequency ----------------------------------------------------------------------
@@ -465,7 +474,7 @@ impl EqUi {
                 }
             });
             if (chosen - current).abs() > 1e-6 {
-                set_i32(setter, &b.order, (chosen / 6.0).round() as i32);
+                b.set_order((chosen / 6.0).round() as i32);
             }
         }
 
@@ -528,7 +537,7 @@ impl EqUi {
     /// Detector (Peak/RMS + window), weighting and (in Custom) weight controls of one contributor.
     fn draw_contributor_settings(
         ui: &mut egui::Ui,
-        b: &BandParamSet,
+        b: &DynamicsParamSet,
         section: ScSection,
         source: usize,
         show_weight: bool,
@@ -577,7 +586,7 @@ impl EqUi {
         }
     }
 
-    fn add_sc_source(b: &BandParamSet, section: ScSection, source: usize) {
+    fn add_sc_source(b: &DynamicsParamSet, section: ScSection, source: usize) {
         let old = b.sc_entry(section, source);
         b.set_sc_entry(
             section,
@@ -593,7 +602,7 @@ impl EqUi {
 
     fn draw_add_source_menu(
         ui: &mut egui::Ui,
-        b: &BandParamSet,
+        b: &DynamicsParamSet,
         section: ScSection,
         available_bands: &[(usize, String)],
     ) {
@@ -638,7 +647,7 @@ impl EqUi {
 
     fn draw_sc_section(
         ui: &mut egui::Ui,
-        b: &BandParamSet,
+        b: &DynamicsParamSet,
         section: ScSection,
         title: &str,
         band_labels: &[String],
@@ -722,24 +731,7 @@ impl EqUi {
         }
     }
 
-    fn derive_sc_preset(b: &BandParamSet) -> ScSourcePreset {
-        let add: Vec<usize> = (0..NUM_SC_SOURCES)
-            .filter(|&s| b.sc_entry(ScSection::Additive, s).is_active())
-            .collect();
-        let rel: Vec<usize> = (0..NUM_SC_SOURCES)
-            .filter(|&s| b.sc_entry(ScSection::Relative, s).is_active())
-            .collect();
-        match (add.as_slice(), rel.as_slice()) {
-            ([SC_SRC_OWN], []) => ScSourcePreset::Band,
-            ([SC_SRC_FULL], []) => ScSourcePreset::Full,
-            ([SC_SRC_EXT], []) => ScSourcePreset::Ext,
-            ([SC_SRC_OWN], [SC_SRC_FULL]) => ScSourcePreset::Rel,
-            ([SC_SRC_OWN], [SC_SRC_EXT]) => ScSourcePreset::RelExt,
-            _ => ScSourcePreset::Custom,
-        }
-    }
-
-    /// Dynamics tab: one gain-reduction mode instance per band (gain-like bands only).
+    /// Dynamics section: fixed-slot instance cards in the band's persisted order.
     fn draw_dynamics_tab(&mut self, ui: &mut egui::Ui, setter: &ParamSetter, i: usize) {
         let band_labels: Vec<String> = (0..NUM_BANDS)
             .map(|k| {
@@ -748,7 +740,7 @@ impl EqUi {
                 format!(
                     "B{} · {} · {} · Q {:.2} · {:+.1} dB",
                     k + 1,
-                    kb.kind.value().short_label(),
+                    kb.kind().short_label(),
                     fmt_freq(core.freq),
                     core.q,
                     core.gain_db
@@ -759,30 +751,147 @@ impl EqUi {
             .filter(|&k| k != i && self.params.bands[k].is_used())
             .map(|k| (k, band_labels[k].clone()))
             .collect();
-        self.draw_dynamics_tab_inner(ui, setter, i, &band_labels, &available_bands)
+
+        let present_count = (0..MAX_DYN_INSTANCES)
+            .filter(|&slot| self.params.bands[i].dynamics[slot].is_present())
+            .count();
+        let mut add_slot = None;
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Dynamics")
+                    .strong()
+                    .color(Color32::WHITE),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        present_count < MAX_DYN_INSTANCES,
+                        egui::Button::new("+ Add"),
+                    )
+                    .on_hover_text("Add a dynamics instance")
+                    .clicked()
+                {
+                    add_slot = (0..MAX_DYN_INSTANCES)
+                        .find(|&slot| !self.params.bands[i].dynamics[slot].is_present());
+                }
+            });
+        });
+        if let Some(slot) = add_slot {
+            let b = &self.params.bands[i];
+            b.dynamics[slot].set_present(true);
+            set_bool(setter, &b.dynamics[slot].on, true);
+            let mut order = b.dynamics_order();
+            append_dyn_order(&mut order, slot);
+            b.set_dynamics_order(order);
+        }
+
+        let order = self.params.bands[i].dynamics_order();
+        let present_order: Vec<usize> = order
+            .iter()
+            .map(|&slot| slot as usize)
+            .filter(|&slot| self.params.bands[i].dynamics[slot].is_present())
+            .collect();
+        if present_order.is_empty() {
+            ui.small("No dynamics instances. Click Add to create one.");
+            return;
+        }
+        let total = present_order.len();
+        ui.add_space(4.0);
+
+        for (position, slot) in present_order.into_iter().enumerate() {
+            let mut action = DynCardAction::None;
+            let id = ui.make_persistent_id(("dyn_card", i, slot));
+            let header = egui::collapsing_header::CollapsingState::load_with_default_open(
+                ui.ctx(),
+                id,
+                true,
+            )
+            .show_header(ui, |ui| {
+                ui.spacing_mut().item_spacing.x *= 0.5;
+                let d = &self.params.bands[i].dynamics[slot];
+                let mut on = d.on.value();
+                if ui
+                    .checkbox(&mut on, "")
+                    .on_hover_text("Bypass / enable this dynamics instance")
+                    .changed()
+                {
+                    set_bool(setter, &d.on, on);
+                }
+                let live_r = self.live_instance_reduction(i, slot);
+                ui.label(
+                    egui::RichText::new(format!("D{} {}", slot + 1, dynamics_summary(d, live_r)))
+                        .small(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if trash_button(ui)
+                        .on_hover_text("Remove dynamics instance")
+                        .clicked()
+                    {
+                        action = DynCardAction::Remove;
+                    }
+                    if ui
+                        .add_enabled(position + 1 < total, egui::Button::new("v").small())
+                        .on_hover_text("Move down")
+                        .clicked()
+                    {
+                        action = DynCardAction::Down;
+                    }
+                    if ui
+                        .add_enabled(position > 0, egui::Button::new("^").small())
+                        .on_hover_text("Move up")
+                        .clicked()
+                    {
+                        action = DynCardAction::Up;
+                    }
+                });
+            });
+            header.body(|ui| {
+                if action != DynCardAction::Remove {
+                    self.draw_dynamics_tab_inner(
+                        ui,
+                        setter,
+                        i,
+                        slot,
+                        &band_labels,
+                        &available_bands,
+                    );
+                }
+            });
+            match action {
+                DynCardAction::Up => {
+                    move_dynamics_instance(&self.params.bands[i], slot, -1);
+                }
+                DynCardAction::Down => {
+                    move_dynamics_instance(&self.params.bands[i], slot, 1);
+                }
+                DynCardAction::Remove => {
+                    let d = &self.params.bands[i].dynamics[slot];
+                    reset_dynamics_instance(setter, d, i, slot);
+                    self.sidechain_custom[i][slot] = false;
+                }
+                DynCardAction::None => {}
+            }
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_dynamics_tab_inner(
         &mut self,
         ui: &mut egui::Ui,
         setter: &ParamSetter,
-        i: usize,
+        band_idx: usize,
+        slot: usize,
         band_labels: &[String],
         available_bands: &[(usize, String)],
     ) {
-        let b = &self.params.bands[i];
-        let mut on = b.dyn_on.value();
-        if ui.checkbox(&mut on, "Enable dynamics").changed() {
-            set_bool(setter, &b.dyn_on, on);
-        }
-        // Hide all sub-controls while dynamics are off.
-        if !on {
+        let b = &self.params.bands[band_idx].dynamics[slot];
+        if !b.on.value() {
+            ui.small("Instance bypassed.");
             return;
         }
-        ui.add_space(4.0);
 
         // Mode: Compress / Expand plus an Upwards toggle.
-        let mode = b.dyn_mode.value();
+        let mode = b.mode.value();
         let expand = mode.is_expansion();
         let upward = mode.is_upward();
         ui.horizontal(|ui| {
@@ -793,20 +902,29 @@ impl EqUi {
                 .clicked()
                 && expand
             {
-                set_enum(setter, &b.dyn_mode, DynamicsModeParam::from_parts(false, upward));
+                set_enum(setter, &b.mode, DynamicsModeParam::from_parts(false, upward));
             }
             if toggle_button(ui, expand, "Expand")
                 .on_hover_text("Expansion: reduce gain below the threshold (or boost above it when Upwards is on)")
                 .clicked()
                 && !expand
             {
-                set_enum(setter, &b.dyn_mode, DynamicsModeParam::from_parts(true, upward));
+                set_enum(setter, &b.mode, DynamicsModeParam::from_parts(true, upward));
             }
             if toggle_button(ui, upward, "Upwards")
                 .on_hover_text("Upwards: boost quiet signals (upward compression) or loud signals (upward expansion)")
                 .clicked()
             {
-                set_enum(setter, &b.dyn_mode, DynamicsModeParam::from_parts(expand, !upward));
+                set_enum(setter, &b.mode, DynamicsModeParam::from_parts(expand, !upward));
+            }
+            if b.has_own_band() {
+                let feedback = b.feedback.value();
+                if toggle_button(ui, feedback, "FB")
+                    .on_hover_text("Feedback: detect this band after the instance's gain reduction instead of before it")
+                    .clicked()
+                {
+                    set_bool(setter, &b.feedback, !feedback);
+                }
             }
         });
 
@@ -818,17 +936,9 @@ impl EqUi {
             Precision::General,
             "",
             setter,
-            &b.dyn_threshold,
+            &b.threshold,
         );
-        slider_row(
-            ui,
-            "Ratio",
-            ":1",
-            Precision::General,
-            "",
-            setter,
-            &b.dyn_ratio,
-        );
+        slider_row(ui, "Ratio", ":1", Precision::General, "", setter, &b.ratio);
         slider_row(
             ui,
             "Soft knee",
@@ -836,7 +946,7 @@ impl EqUi {
             Precision::General,
             "",
             setter,
-            &b.dyn_knee,
+            &b.knee,
         );
         slider_row(
             ui,
@@ -845,7 +955,7 @@ impl EqUi {
             Precision::General,
             "Maximum gain change in dB.",
             setter,
-            &b.dyn_range,
+            &b.range,
         );
 
         ui.add_space(4.0);
@@ -854,31 +964,44 @@ impl EqUi {
             "Attack",
             " ms",
             Precision::General,
-            "Attack time (10–90 %) in ms.",
+            "Attack time (10-90 %) in ms.",
             setter,
-            &b.dyn_attack,
+            &b.attack,
         );
         slider_row(
             ui,
             "Release",
             " ms",
             Precision::General,
-            "Release time (10–90 %) in ms.",
+            "Release time (10-90 %) in ms.",
             setter,
-            &b.dyn_release,
+            &b.release,
         );
 
         // Ballistics shape.
         let shape_options = choices(ShapeParam::ALL, ShapeParam::short_label, ShapeParam::label);
-        if let Some(shape) = choice_row(ui, "Ballistics", b.dyn_shape.value(), &shape_options) {
-            set_enum(setter, &b.dyn_shape, shape);
+        let shape = b.shape.value();
+        if let Some(new_shape) = choice_row(ui, "Ballistics", shape, &shape_options) {
+            set_enum(setter, &b.shape, new_shape);
+        }
+        if shape != ShapeParam::Exponential {
+            let tip = match shape {
+                ShapeParam::Opto => {
+                    "Ballistics curve: negative values even out the two stages for a rounder onset; positive values quicken the onset with a longer tail"
+                }
+                ShapeParam::Vca => {
+                    "Ballistics curve: negative values make the response springier with more overshoot; positive values damp it for a smoother response"
+                }
+                ShapeParam::Exponential => "",
+            };
+            slider_row(ui, "Skew", "", Precision::General, tip, setter, &b.skew);
         }
 
         // Sidechain source preset and contributor settings.
         ui.add_space(6.0);
         ui.label(egui::RichText::new("Sidechain").strong());
-        let derived = Self::derive_sc_preset(b);
-        let source = if derived == ScSourcePreset::Custom || self.sidechain_custom[i] {
+        let derived = derive_sc_preset(b);
+        let source = if derived == ScSourcePreset::Custom || self.sidechain_custom[band_idx][slot] {
             ScSourcePreset::Custom
         } else {
             derived
@@ -929,7 +1052,7 @@ impl EqUi {
             }
         });
         if new_source != source {
-            self.sidechain_custom[i] = new_source == ScSourcePreset::Custom;
+            self.sidechain_custom[band_idx][slot] = new_source == ScSourcePreset::Custom;
             b.set_sc_preset(new_source);
         }
         let source = if new_source != source {
@@ -999,7 +1122,7 @@ impl EqUi {
                 Precision::Percent,
                 amount_tip,
                 setter,
-                &b.dyn_amount,
+                &b.amount,
             );
             slider_row(
                 ui,
@@ -1008,7 +1131,7 @@ impl EqUi {
                 Precision::General,
                 "Centre of the relative difference in dB; where the detector level ends up if both are the same level",
                 setter,
-                &b.dyn_offset,
+                &b.offset,
             );
         }
     }
@@ -1016,8 +1139,108 @@ impl EqUi {
     // -----------------------------------------------------------------------------------------
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DynCardAction {
+    None,
+    Up,
+    Down,
+    Remove,
+}
+
+fn derive_sc_preset(b: &DynamicsParamSet) -> ScSourcePreset {
+    let add: Vec<usize> = (0..NUM_SC_SOURCES)
+        .filter(|&s| b.sc_entry(ScSection::Additive, s).is_active())
+        .collect();
+    let rel: Vec<usize> = (0..NUM_SC_SOURCES)
+        .filter(|&s| b.sc_entry(ScSection::Relative, s).is_active())
+        .collect();
+    match (add.as_slice(), rel.as_slice()) {
+        ([SC_SRC_OWN], []) => ScSourcePreset::Band,
+        ([SC_SRC_FULL], []) => ScSourcePreset::Full,
+        ([SC_SRC_EXT], []) => ScSourcePreset::Ext,
+        ([SC_SRC_OWN], [SC_SRC_FULL]) => ScSourcePreset::Rel,
+        ([SC_SRC_OWN], [SC_SRC_EXT]) => ScSourcePreset::RelExt,
+        _ => ScSourcePreset::Custom,
+    }
+}
+
+fn dynamics_summary(d: &DynamicsParamSet, live_r: f64) -> String {
+    let symbol = match d.mode.value() {
+        DynamicsModeParam::DownwardCompression => "C-",
+        DynamicsModeParam::UpwardCompression => "C+",
+        DynamicsModeParam::DownwardExpansion => "E-",
+        DynamicsModeParam::UpwardExpansion => "E+",
+    };
+    let preset = match derive_sc_preset(d) {
+        ScSourcePreset::Band => "Band",
+        ScSourcePreset::Full => "Full",
+        ScSourcePreset::Ext => "Ext",
+        ScSourcePreset::Rel => "Rel",
+        ScSourcePreset::RelExt => "RelExt",
+        ScSourcePreset::Custom => "Custom",
+    };
+    let mut out = format!(
+        "{} {:.1} {:.1}:1 {:.0}/{:.0}ms {}",
+        symbol,
+        d.threshold.value(),
+        d.ratio.value(),
+        d.attack.value(),
+        d.release.value(),
+        preset
+    );
+    if live_r.abs() >= 0.05 {
+        out.push_str(&format!(" {:+.1} dB", -live_r));
+    }
+    out
+}
+
+/// Move `slot` to the end of the persisted instance order.
+fn append_dyn_order(order: &mut [u8; MAX_DYN_INSTANCES], slot: usize) {
+    let mut moved = [0u8; MAX_DYN_INSTANCES];
+    let mut len = 0;
+    for &s in order.iter() {
+        if s as usize != slot {
+            moved[len] = s;
+            len += 1;
+        }
+    }
+    moved[len] = slot as u8;
+    *order = moved;
+}
+
+/// Move a present instance one step up (`dir = -1`) or down (`dir = 1`) in the order.
+fn move_dynamics_instance(b: &BandParamSet, slot: usize, dir: isize) {
+    let order = b.dynamics_order();
+    let mut present: Vec<u8> = order
+        .iter()
+        .copied()
+        .filter(|&s| b.dynamics[s as usize].is_present())
+        .collect();
+    let Some(position) = present.iter().position(|&s| s as usize == slot) else {
+        return;
+    };
+    let target = position as isize + dir;
+    if target < 0 || target as usize >= present.len() {
+        return;
+    }
+    present.swap(position, target as usize);
+    let mut new_order = [0u8; MAX_DYN_INSTANCES];
+    let mut len = 0;
+    for s in present {
+        new_order[len] = s;
+        len += 1;
+    }
+    for &s in order.iter() {
+        if !b.dynamics[s as usize].is_present() {
+            new_order[len] = s;
+            len += 1;
+        }
+    }
+    b.set_dynamics_order(new_order);
+}
+
 fn order_of(b: &BandParamSet) -> i32 {
-    b.order.value()
+    b.order()
 }
 
 #[cfg(test)]
@@ -1039,5 +1262,14 @@ mod tests {
         assert!(!q_control_visible(BandKind::Tilt, 1));
         assert!(q_control_visible(BandKind::Tilt, 2));
         assert!(q_control_visible(BandKind::Tilt, 8));
+    }
+
+    #[test]
+    fn dynamics_summary_shows_signed_gain_change() {
+        let d = DynamicsParamSet::new(0, 0);
+        // A downward compressor's positive reduction is a negative gain change.
+        assert!(dynamics_summary(&d, 6.0).contains("-6.0 dB"));
+        // Upward/boost reduction is negative, so the displayed gain change is positive.
+        assert!(dynamics_summary(&d, -3.0).contains("+3.0 dB"));
     }
 }

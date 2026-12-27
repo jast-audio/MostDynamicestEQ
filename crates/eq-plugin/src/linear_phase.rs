@@ -26,7 +26,7 @@ use eq_core::saturate::{SatSlot, SaturatorParams};
 use eq_core::{design_band, dry_effect_sum, BandDesign};
 
 use crate::dynamics_slot::DynamicsSlot;
-use crate::params::{DynSnap, NUM_BANDS, NUM_SC_SOURCES, SC_SRC_FULL, SC_SRC_OWN};
+use crate::params::{BandDynSnap, NUM_BANDS, NUM_SC_SOURCES, SC_SRC_FULL};
 use crate::sidechain::SidechainSourceBank;
 
 /// Per-band saturation snapshot (pre-filter and post-filter slots).
@@ -56,8 +56,9 @@ pub struct BandInput {
     pub kernel: KernelPreset,
     pub core: CoreBandParams,
     pub dyn_on: bool,
-    pub snap: DynSnap,
+    pub snap: BandDynSnap,
     pub sat: SatBandSnap,
+    pub mix: f64,
 }
 
 impl Default for BandInput {
@@ -68,8 +69,9 @@ impl Default for BandInput {
             kernel: KernelPreset::Balanced,
             core: CoreBandParams::new(BandKind::Bell, 1000.0),
             dyn_on: false,
-            snap: DynSnap::default(),
+            snap: BandDynSnap::default(),
             sat: SatBandSnap::default(),
+            mix: 1.0,
         }
     }
 }
@@ -130,19 +132,20 @@ impl Default for StagePlan {
 /// * all static bands without saturation share one [`StageKind::Static`] stage;
 /// * each dynamic gain band (bell, shelves, tilt) gets its own [`StageKind::Gain`] stage;
 ///   LP/HP have no dynamics and are always treated as static, even if a stale `dyn_on` is set;
-/// * if any active linear-phase band has saturation, every band gets its own stage in band
-///   order (saturators break commutativity) and its oversampling latency is added.
+/// * if any active linear-phase band has saturation or a non-unity band mix, every band gets
+///   its own stage in band order (saturators and per-band mixes break commutativity) and its
+///   oversampling latency is added.
 pub fn plan_stages(inputs: &[BandInput; NUM_BANDS], fs: f64) -> StagePlan {
     let mut plan = StagePlan::default();
     let is_linear = |input: &BandInput| input.enabled && input.phase == PhaseMode::Linear;
     let is_dynamic = |input: &BandInput| input.dyn_on && input.core.kind.supports_dynamics();
     let mut count = 0usize;
-    let mut any_sat = false;
+    let mut any_own_stage = false;
     for input in inputs {
         if is_linear(input) {
             count += 1;
             plan.global_half = plan.global_half.max(input.kernel.half_length_for(fs));
-            any_sat |= input.sat.is_active();
+            any_own_stage |= input.sat.is_active() || input.mix < 1.0;
         }
     }
     if count == 0 {
@@ -155,7 +158,7 @@ pub fn plan_stages(inputs: &[BandInput; NUM_BANDS], fs: f64) -> StagePlan {
         sat_latency: 0,
     }; NUM_BANDS];
     let mut len = 0usize;
-    if any_sat {
+    if any_own_stage {
         for (band, input) in inputs.iter().enumerate() {
             if !is_linear(input) {
                 continue;
@@ -218,6 +221,7 @@ pub fn snapshot_latency(bands: &[BandInput; NUM_BANDS], fs: f64) -> usize {
 struct LinBandState {
     core: CoreBandParams,
     sat: SatBandSnap,
+    mix: f64,
     active_linear: bool,
     dyn_active: bool,
     /// One dynamics unit per channel plus its rebuild keys (shared with the min-phase chain).
@@ -231,6 +235,7 @@ impl Default for LinBandState {
         Self {
             core: CoreBandParams::new(BandKind::Bell, 1000.0),
             sat: SatBandSnap::default(),
+            mix: 1.0,
             active_linear: false,
             dyn_active: false,
             dynamics: DynamicsSlot::new(),
@@ -270,6 +275,8 @@ struct BandKey {
     core: CoreBandParams,
     /// This band has active saturation and therefore needs its own stage.
     sat_stage: bool,
+    /// This band has a non-unity mix and therefore needs its own stage.
+    mix_stage: bool,
     /// Added oversampling latency (base samples) of its active saturators.
     sat_latency: usize,
 }
@@ -340,14 +347,14 @@ impl LinearEngine {
         self.latency_samples
     }
 
-    /// Live smoothed reduction `R` (dB) of a dynamic linear band, if it is currently active.
-    /// Read after a process block by the editor for the live graph curves.
-    pub fn reduction_db(&self, band: usize) -> Option<f64> {
+    /// Live smoothed reduction `R` (dB) of one dynamics instance of a dynamic linear band, if
+    /// it is currently active. Read after a process block by the editor for live readouts.
+    pub fn instance_reduction_db(&self, band: usize, instance: usize) -> Option<f64> {
         self.states.get(band).and_then(|state| {
             if !state.dyn_active {
                 return None;
             }
-            state.dynamics.reduction_db()
+            state.dynamics.instance_reduction_db(instance)
         })
     }
 
@@ -392,6 +399,7 @@ impl LinearEngine {
             state.dyn_active = active_linear && input.dyn_on && input.core.kind.supports_dynamics();
             if active_linear {
                 state.core = input.core;
+                state.mix = input.mix;
             }
 
             if state.sat.pre.kind != input.sat.pre.kind && state.sat.pre.is_active() {
@@ -423,6 +431,7 @@ impl LinearEngine {
                     dynamic: input.dyn_on && input.core.kind.supports_dynamics(),
                     core: input.core,
                     sat_stage: input.sat.is_active(),
+                    mix_stage: input.mix < 1.0,
                     sat_latency: input.sat.latency_samples(),
                 });
             }
@@ -449,11 +458,11 @@ impl LinearEngine {
 
         let global_half = plan.global_half;
         let base_delay = plan.base_delay;
-        let any_sat = self.scratch_keys.iter().any(|k| k.sat_stage);
+        let any_own_stage = self.scratch_keys.iter().any(|k| k.sat_stage || k.mix_stage);
 
-        // Shared kernel of the static bands without saturation, built only when the plan has a
-        // `Static` stage (it is the only stage that uses it).
-        let mut static_kernel = if any_sat {
+        // Shared kernel of the static bands without saturation or non-unity mix, built only
+        // when the plan has a `Static` stage (it is the only stage that uses it).
+        let mut static_kernel = if any_own_stage {
             None
         } else {
             let static_keys: Vec<BandKey> = self
@@ -465,8 +474,9 @@ impl LinearEngine {
             (!static_keys.is_empty()).then(|| build_static_kernel(&static_keys, fs, global_half))
         };
 
-        // One kernel per planned stage, in stage order. Saturators break commutativity, so with
-        // any active saturation every band has its own `StaticBand` or `Gain` stage.
+        // One kernel per planned stage, in stage order. Saturators and per-band mixes break
+        // commutativity, so with either active every band has its own `StaticBand` or `Gain`
+        // stage.
         let mut kernels: Vec<Vec<f64>> = Vec::with_capacity(plan.len);
         for desc in &plan.stages[..plan.len] {
             let kernel = match desc.kind {
@@ -554,7 +564,13 @@ impl LinearEngine {
                     let conv = stage.conv.process(ch, u);
                     let u_del = stage.delay_u[ch].process(u);
                     let x_del = stage.delay_x[ch].process(x);
-                    x = dry_effect_sum(x_del, conv - u_del, &mut state.post_sat[ch], &post);
+                    x = dry_effect_sum(
+                        x_del,
+                        conv - u_del,
+                        state.mix,
+                        &mut state.post_sat[ch],
+                        &post,
+                    );
                 }
                 StageKind::Gain(band) => {
                     let state = &mut states[band];
@@ -570,15 +586,14 @@ impl LinearEngine {
                         Some(bank) => bank.fill_sources(ch, source_delay, &mut src),
                         None => src[SC_SRC_FULL] = full,
                     }
-                    src[SC_SRC_OWN] = conv;
-                    let r = state.dynamics.process(ch, &src);
+                    let r = state.dynamics.process(ch, &mut src, conv);
                     let value_eff = if kind == BandKind::Tilt {
                         effective_tilt_db_oct(static_value, r)
                     } else {
                         effective_value_db(static_value, r, GAIN_MAX_DB)
                     };
                     let effect = (gain_control_unit(kind, value_eff) - 1.0) * conv;
-                    x = dry_effect_sum(x_del, effect, &mut state.post_sat[ch], &post);
+                    x = dry_effect_sum(x_del, effect, state.mix, &mut state.post_sat[ch], &post);
                 }
             }
         }
@@ -637,6 +652,7 @@ fn build_gain_kernel(key: &BandKey, fs: f64, half: usize) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::params::DynSnap;
     use core::f64::consts::PI;
     use eq_core::dynamics::DynamicsParams;
 
@@ -666,18 +682,21 @@ mod tests {
             kernel,
             core,
             dyn_on: false,
-            snap: DynSnap::default(),
+            snap: BandDynSnap::default(),
             sat: SatBandSnap::default(),
+            mix: 1.0,
         }
     }
 
-    fn dyn_snap(on: bool, params: DynamicsParams) -> DynSnap {
-        let mut snap = DynSnap {
+    fn dyn_snap(on: bool, params: DynamicsParams) -> BandDynSnap {
+        let mut snap = BandDynSnap::default();
+        snap.present[0] = true;
+        snap.instances[0] = DynSnap {
             on,
             params,
             ..DynSnap::default()
         };
-        snap.add[0].detector = crate::params::DetectorParam::Peak;
+        snap.instances[0].add[0].detector = crate::params::DetectorParam::Peak;
         snap
     }
 
@@ -762,6 +781,37 @@ mod tests {
         // A min-phase band does not contribute to the linear section.
         inputs[2].phase = PhaseMode::Minimum;
         assert_eq!(plan_stages(&inputs, FS).latency, engine.sync(&inputs));
+    }
+
+    #[test]
+    fn linear_band_mix_blends_the_effect_with_dry() {
+        let core = core_band(BandKind::Bell, 1000.0, 6.0, 1.5, 12.0);
+        let n = 4800;
+        let latency = KernelPreset::Short.half_length() + HOP;
+        let mut full_inputs = [BandInput::default(); NUM_BANDS];
+        full_inputs[0] = linear_input(core, KernelPreset::Short);
+        let mut half_inputs = full_inputs;
+        half_inputs[0].mix = 0.5;
+        let mut zero_inputs = full_inputs;
+        zero_inputs[0].mix = 0.0;
+        let (full, lat_f) = render(LinearEngine::new(FS), &full_inputs, 1000.0, 0.5, n);
+        let (half, lat_h) = render(LinearEngine::new(FS), &half_inputs, 1000.0, 0.5, n);
+        let (zero, lat_z) = render(LinearEngine::new(FS), &zero_inputs, 1000.0, 0.5, n);
+        assert_eq!((lat_f, lat_h, lat_z), (latency, latency, latency));
+        for i in (latency + 200)..n {
+            let dry = 0.5 * (2.0 * PI * 1000.0 * (i - latency) as f64 / FS).sin();
+            assert!(
+                (zero[i] - dry).abs() < 1e-7,
+                "mix = 0 must be delayed dry at sample {i}: {} vs {dry}",
+                zero[i]
+            );
+            assert!(
+                (half[i] - 0.5 * (dry + full[i])).abs() < 1e-7,
+                "mix = 0.5 must average dry and processed at sample {i}: {} vs {}",
+                half[i],
+                0.5 * (dry + full[i])
+            );
+        }
     }
 
     #[test]

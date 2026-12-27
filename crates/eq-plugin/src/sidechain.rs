@@ -123,18 +123,23 @@ impl SidechainSourceBank {
             if !(input.enabled && input.dyn_on) {
                 continue;
             }
-            for entries in [&input.snap.add, &input.snap.rel] {
-                for (source, e) in entries.iter().enumerate() {
-                    if !e.is_active() {
-                        continue;
-                    }
-                    match source {
-                        SC_SRC_FULL_EQ => full_eq_needed = true,
-                        SC_SRC_OWN | SC_SRC_FULL | SC_SRC_EXT => {}
-                        s if (SC_BAND_BASE..SC_BAND_BASE + NUM_BANDS).contains(&s) => {
-                            band_needed[s - SC_BAND_BASE] = true;
+            for instance in &input.snap.instances {
+                if !instance.on {
+                    continue;
+                }
+                for entries in [&instance.add, &instance.rel] {
+                    for (source, e) in entries.iter().enumerate() {
+                        if !e.is_active() {
+                            continue;
                         }
-                        _ => {}
+                        match source {
+                            SC_SRC_FULL_EQ => full_eq_needed = true,
+                            SC_SRC_OWN | SC_SRC_FULL | SC_SRC_EXT => {}
+                            s if (SC_BAND_BASE..SC_BAND_BASE + NUM_BANDS).contains(&s) => {
+                                band_needed[s - SC_BAND_BASE] = true;
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -269,7 +274,7 @@ impl Default for SidechainSourceBank {
 mod tests {
     use super::*;
     use crate::linear_phase::SatBandSnap;
-    use crate::params::{DetectorParam, DynSnap, ScEntry, WeightingParam, SC_BAND_BASE};
+    use crate::params::{BandDynSnap, DetectorParam, ScEntry, WeightingParam, SC_BAND_BASE};
     use eq_core::params::{BandKind, KernelPreset, PhaseMode};
 
     fn bell(freq: f64, gain: f64) -> CoreBandParams {
@@ -290,8 +295,9 @@ mod tests {
             kernel: KernelPreset::Balanced,
             core,
             dyn_on: false,
-            snap: DynSnap::default(),
+            snap: BandDynSnap::default(),
             sat: SatBandSnap::default(),
+            mix: 1.0,
         }
     }
 
@@ -301,9 +307,11 @@ mod tests {
         inputs[0] = base_input(bell(1000.0, 0.0));
         let mut consumer = base_input(bell(2000.0, 0.0));
         consumer.dyn_on = true;
-        consumer.snap.rel[SC_BAND_BASE] =
+        consumer.snap.present[0] = true;
+        consumer.snap.instances[0].on = true;
+        consumer.snap.instances[0].rel[SC_BAND_BASE] =
             ScEntry::new(DetectorParam::Rms, 10.0, WeightingParam::None);
-        consumer.snap.add[SC_SRC_FULL_EQ] =
+        consumer.snap.instances[0].add[SC_SRC_FULL_EQ] =
             ScEntry::new(DetectorParam::Rms, 10.0, WeightingParam::None);
         inputs[1] = consumer;
         let mut bank = SidechainSourceBank::new();

@@ -7,27 +7,23 @@ use eq_core::params::{GAIN_MAX_DB, TILT_MAX_GAIN_DB};
 use eq_core::{BandKind, NEUTRAL_Q};
 use eq_plugin::{
     BandKindParam, BandParamSet, DetectorParam, DynamicsModeParam, EqParams, KernelPresetParam,
-    PhaseModeParam, ScEntry, ScSection, WeightingParam, NUM_BANDS, SC_SRC_FULL, SC_SRC_OWN,
+    PhaseModeParam, ScEntry, ScSection, WeightingParam, MAX_DYN_INSTANCES, NUM_BANDS, SC_SRC_FULL,
+    SC_SRC_OWN,
 };
 use nice_plug::prelude::*;
 
-const FILTER_IDS: [&str; 6] = [
-    "band_on",
-    "band_type",
-    "band_freq",
-    "band_gain",
-    "band_q",
-    "band_order",
-];
-const DYNAMICS_IDS: [&str; 11] = [
+const FILTER_IDS: [&str; 3] = ["band_freq", "band_gain", "band_q"];
+const DYNAMICS_IDS: [&str; 13] = [
     "dyn_on",
     "dyn_mode",
+    "dyn_feedback",
     "dyn_threshold",
     "dyn_ratio",
     "dyn_knee",
     "dyn_attack",
     "dyn_release",
     "dyn_shape",
+    "dyn_skew",
     "dyn_range",
     "dyn_amount",
     "dyn_offset",
@@ -45,10 +41,12 @@ const SAT_IDS: [&str; 6] = [
 fn param_map_lists_every_band_parameter_with_unique_ids() {
     let params = EqParams::default();
     let map = params.param_map();
-    // 1 global bypass + 24 bands × (6 filter + 11 dynamics + 6 saturation) host parameters.
+    // 1 global bypass + 24 bands × (3 filter + 4×13 dynamics + 6 saturation + 1 mix) host
+    // parameters.
     assert_eq!(
         map.len(),
-        1 + NUM_BANDS * (FILTER_IDS.len() + DYNAMICS_IDS.len() + SAT_IDS.len())
+        1 + NUM_BANDS
+            * (FILTER_IDS.len() + MAX_DYN_INSTANCES * DYNAMICS_IDS.len() + SAT_IDS.len() + 1)
     );
     let ids: HashSet<String> = map.iter().map(|(id, _, _)| id.clone()).collect();
     assert_eq!(ids.len(), map.len(), "parameter IDs must be unique");
@@ -57,6 +55,9 @@ fn param_map_lists_every_band_parameter_with_unique_ids() {
     // the host's parameter list at all (so hosts cannot automate or show them).
     for band in 1..=NUM_BANDS {
         for name in [
+            "band_on",
+            "band_type",
+            "band_order",
             "band_phase",
             "band_kernel",
             "sat_pre_type",
@@ -73,17 +74,20 @@ fn param_map_lists_every_band_parameter_with_unique_ids() {
         }
     }
 
-    // ID scheme: "bypass" and "<name>_<band 1..=24>" for the nested band array. Pinned here so
+    // ID scheme: "bypass", "<name>_<band 1..=24>" for filter/saturation, and
+    // "<name>_<instance 1..=4>_<band 1..=24>" for nested dynamics instances. Pinned here so
     // accidental renames (which would break host automation/preset compatibility) are noticed.
     let ids: HashSet<&str> = map.iter().map(|(id, _, _)| id.as_str()).collect();
     for band in 1..=NUM_BANDS {
-        for name in FILTER_IDS
-            .iter()
-            .chain(DYNAMICS_IDS.iter())
-            .chain(SAT_IDS.iter())
-        {
+        for name in FILTER_IDS.iter().chain(SAT_IDS.iter()) {
             let id = format!("{name}_{band}");
             assert!(ids.contains(id.as_str()), "missing parameter ID {id}");
+        }
+        for instance in 1..=MAX_DYN_INSTANCES {
+            for name in DYNAMICS_IDS.iter() {
+                let id = format!("{name}_{instance}_{band}");
+                assert!(ids.contains(id.as_str()), "missing parameter ID {id}");
+            }
         }
     }
     assert!(ids.contains("bypass"));
@@ -94,10 +98,11 @@ fn fresh_instance_has_no_bands_on() {
     let params = EqParams::default();
     assert!(!params.bypass.value());
     for (i, band) in params.bands.iter().enumerate() {
-        assert!(!band.enabled.value(), "band {i} must start off");
-        assert_eq!(band.kind.value(), BandKindParam::Bell);
+        assert!(!band.is_enabled(), "band {i} must start off");
+        assert_eq!(band.kind(), BandKindParam::Bell);
         assert_eq!(band.gain.value(), 0.0);
-        assert_eq!(band.order.value(), 1);
+        assert_eq!(band.order(), 1);
+        assert_eq!(band.mix.value(), 1.0);
         assert!((band.q.value() - NEUTRAL_Q as f32).abs() < 1e-6);
         assert_eq!(band.phase(), PhaseModeParam::Minimum);
         assert_eq!(band.kernel(), KernelPresetParam::Balanced);
@@ -121,19 +126,15 @@ fn parameter_names_include_the_band_prefix() {
     for (i, band) in params.bands.iter().enumerate() {
         let prefix = format!("B{}: ", i + 1);
         assert!(
-            band.enabled.name().starts_with(&prefix),
-            "{}",
-            band.enabled.name()
-        );
-        assert!(
             band.freq.name().starts_with(&prefix),
             "{}",
             band.freq.name()
         );
+        let dyn_prefix = format!("B{} D1: ", i + 1);
         assert!(
-            band.dyn_threshold.name().starts_with(&prefix),
+            band.dynamics[0].threshold.name().starts_with(&dyn_prefix),
             "{}",
-            band.dyn_threshold.name()
+            band.dynamics[0].threshold.name()
         );
         assert!(
             band.sat_post_drive.name().starts_with(&prefix),
@@ -143,6 +144,14 @@ fn parameter_names_include_the_band_prefix() {
     }
     assert_eq!(params.bands[0].freq.name(), "B1: Frequency");
     assert_eq!(params.bands[23].freq.name(), "B24: Frequency");
+    assert_eq!(
+        params.bands[0].dynamics[0].threshold.name(),
+        "B1 D1: Threshold"
+    );
+    assert_eq!(
+        params.bands[23].dynamics[3].release.name(),
+        "B24 D4: Release"
+    );
     assert_eq!(params.bypass.name(), "Bypass");
 }
 
@@ -152,6 +161,9 @@ fn persisted_mode_settings_survive_state_round_trip() {
 
     let source = EqParams::default();
     let b = &source.bands[4];
+    b.set_enabled(true);
+    b.set_kind(BandKindParam::HighShelf);
+    b.set_order(8);
     b.set_phase(PhaseModeParam::Linear);
     b.set_kernel(KernelPresetParam::Long);
     b.set_sat_pre_type(SaturationKindParam::Tape);
@@ -159,18 +171,13 @@ fn persisted_mode_settings_survive_state_round_trip() {
     b.set_sat_pre_os(OversampleParam::X8);
     b.set_sat_post_os(OversampleParam::Off);
     let fields = source.serialize_fields();
-    // One persisted key per non-parameter setting per band (phase, kernel, sat pre/post type,
-    // sat pre/post OS, used flag, sidechain matrix), uniquely suffixed.
-    assert_eq!(fields.len(), NUM_BANDS * 8);
-    assert!(
-        fields.keys().any(|k| k.contains("phase")),
-        "missing phase key: {:?}",
-        fields.keys().take(6).collect::<Vec<_>>()
-    );
 
     let restored = EqParams::default();
     restored.deserialize_fields(&fields);
     let rb = &restored.bands[4];
+    assert!(rb.is_enabled());
+    assert_eq!(rb.kind(), BandKindParam::HighShelf);
+    assert_eq!(rb.order(), 8);
     assert_eq!(rb.phase(), PhaseModeParam::Linear);
     assert_eq!(rb.kernel(), KernelPresetParam::Long);
     assert_eq!(rb.sat_pre_type(), SaturationKindParam::Tape);
@@ -190,7 +197,7 @@ fn persisted_sidechain_matrix_survives_state_round_trip() {
     use eq_plugin::ScSourcePreset;
 
     let source = EqParams::default();
-    let b = &source.bands[5];
+    let b = &source.bands[5].dynamics[1];
     b.set_sc_preset(ScSourcePreset::Custom);
     b.set_sc_entry(
         ScSection::Additive,
@@ -205,11 +212,13 @@ fn persisted_sidechain_matrix_survives_state_round_trip() {
     let mut disabled = ScEntry::new(DetectorParam::Peak, 8.0, WeightingParam::C);
     disabled.enabled = false;
     b.set_sc_entry(ScSection::Relative, SC_SRC_FULL, disabled);
+    source.bands[5].set_dynamics_order([2, 1, 3, 0]);
+    source.bands[5].dynamics[2].set_present(true);
     let fields = source.serialize_fields();
 
     let restored = EqParams::default();
     restored.deserialize_fields(&fields);
-    let rb = &restored.bands[5];
+    let rb = &restored.bands[5].dynamics[1];
     assert_eq!(
         rb.sc_entry(ScSection::Additive, SC_SRC_OWN),
         b.sc_entry(ScSection::Additive, SC_SRC_OWN)
@@ -220,13 +229,15 @@ fn persisted_sidechain_matrix_survives_state_round_trip() {
     );
     assert_eq!(rb.sc_entry(ScSection::Relative, SC_SRC_FULL), disabled);
     assert!(!rb.sc_entry(ScSection::Additive, SC_SRC_FULL).present);
+    assert_eq!(restored.bands[5].dynamics_order(), [2, 1, 3, 0]);
+    assert!(restored.bands[5].dynamics[2].is_present());
     assert!(
-        restored.bands[4]
+        restored.bands[4].dynamics[0]
             .sc_entry(ScSection::Additive, SC_SRC_OWN)
             .present
     );
     assert!(
-        !restored.bands[4]
+        !restored.bands[4].dynamics[0]
             .sc_entry(ScSection::Relative, SC_SRC_FULL)
             .present
     );
@@ -301,8 +312,8 @@ fn persisted_enum_discriminants_match_all_indices_and_round_trip() {
 /// the host / `ParamSetter`).
 fn band_with(kind: BandKindParam, freq: f32, gain: f32, q: f32, order: i32) -> BandParamSet {
     let mut b = BandParamSet::new(0);
-    b.enabled = BoolParam::new("On", true);
-    b.kind = EnumParam::new("Type", kind);
+    b.set_enabled(true);
+    b.set_kind(kind);
     b.freq = FloatParam::new(
         "Frequency",
         freq,
@@ -327,7 +338,7 @@ fn band_with(kind: BandKindParam, freq: f32, gain: f32, q: f32, order: i32) -> B
             max: 30.0,
         },
     );
-    b.order = IntParam::new("Order", order, IntRange::Linear { min: 1, max: 16 });
+    b.set_order(order);
     b
 }
 
@@ -337,8 +348,11 @@ fn dynamics_defaults_and_snapshot_mapping() {
 
     let params = EqParams::default();
     let b = &params.bands[0];
-    assert!(!b.dyn_on.value());
-    let snap = b.dynamics_snapshot();
+    let d = &b.dynamics[0];
+    assert!(!d.on.value());
+    assert!(!d.is_present());
+    assert!(!b.dynamics_snapshot().any_on());
+    let snap = d.dynamics_snapshot();
     assert!(!snap.on);
     assert_eq!(snap.params.mode, DynamicsMode::DownwardCompression);
     assert_eq!(snap.params.threshold_db, -24.0);
@@ -346,10 +360,12 @@ fn dynamics_defaults_and_snapshot_mapping() {
     assert_eq!(snap.params.knee_db, 6.0);
     assert_eq!(snap.params.attack_ms, 10.0);
     assert_eq!(snap.params.release_ms, 100.0);
+    assert_eq!(snap.params.skew, 0.0);
     assert_eq!(snap.params.max_range_db, 12.0);
+    assert!(!snap.feedback);
+    assert!(snap.has_own_band());
     assert_eq!(snap.amount, 1.0);
     assert_eq!(snap.offset, -24.0);
-    assert!(snap.add[SC_SRC_OWN].is_active());
     assert_eq!(snap.add[SC_SRC_OWN].detector, DetectorParam::Rms);
     assert_eq!(snap.add[SC_SRC_OWN].weighting, WeightingParam::None);
     assert!(snap.rel.iter().all(|e| !e.is_active()));
@@ -422,7 +438,7 @@ fn dynamics_defaults_and_snapshot_mapping() {
     }
 
     // Empty slots and preset-created sources default to RMS 5 ms / no weighting / weight 1.
-    let fresh = &params.bands[1];
+    let fresh = &params.bands[1].dynamics[0];
     let empty = fresh.sc_entry(ScSection::Additive, SC_SRC_FULL);
     assert_eq!(empty.detector, DetectorParam::Rms);
     assert_eq!(empty.rms_ms, 5.0);
@@ -451,17 +467,18 @@ fn dynamics_defaults_and_snapshot_mapping() {
 
     // Same source may appear once in Additive and once in Relative with independent settings.
     let mut peak = band_with(BandKindParam::Bell, 1000.0, 0.0, 0.707, 2);
-    peak.set_sc_entry(
+    peak.dynamics[0].set_present(true);
+    peak.dynamics[0].set_sc_entry(
         ScSection::Additive,
         SC_SRC_OWN,
         ScEntry::new(DetectorParam::Peak, 10.0, WeightingParam::K),
     );
-    peak.set_sc_entry(
+    peak.dynamics[0].set_sc_entry(
         ScSection::Relative,
         SC_SRC_OWN,
         ScEntry::new(DetectorParam::Rms, 25.0, WeightingParam::A),
     );
-    peak.dyn_threshold = FloatParam::new(
+    peak.dynamics[0].threshold = FloatParam::new(
         "Threshold",
         -18.0,
         FloatRange::Linear {
@@ -469,8 +486,11 @@ fn dynamics_defaults_and_snapshot_mapping() {
             max: 0.0,
         },
     );
-    peak.dyn_on = BoolParam::new("Dynamics on", true);
-    let snap = peak.dynamics_snapshot();
+    peak.dynamics[0].on = BoolParam::new("Dynamics on", true);
+    let band_snap = peak.dynamics_snapshot();
+    assert!(band_snap.any_on());
+    assert!(band_snap.present[0]);
+    let snap = band_snap.instances[0];
     assert!(snap.on);
     assert_eq!(snap.params.threshold_db, -18.0);
     let m = snap.matrix();

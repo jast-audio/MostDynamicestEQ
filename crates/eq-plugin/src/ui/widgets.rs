@@ -8,7 +8,7 @@ use nice_plug::context::gui::ParamSetter;
 use nice_plug::prelude::*;
 
 use super::theme::lighten;
-use crate::params::{BandKindParam, BandParamSet};
+use crate::params::{BandKindParam, BandParamSet, DynamicsParamSet};
 /// Fixed-width label column shared by the control rows so the controls line up even for long
 /// labels.
 const LABEL_COL_WIDTH: f32 = 64.0;
@@ -445,12 +445,6 @@ pub(super) fn set_f32(setter: &ParamSetter, p: &FloatParam, v: f32) {
     setter.end_set_parameter(p);
 }
 
-pub(super) fn set_i32(setter: &ParamSetter, p: &IntParam, v: i32) {
-    setter.begin_set_parameter(p);
-    setter.set_parameter(p, v);
-    setter.end_set_parameter(p);
-}
-
 pub(super) fn set_bool(setter: &ParamSetter, p: &BoolParam, v: bool) {
     setter.begin_set_parameter(p);
     setter.set_parameter(p, v);
@@ -466,11 +460,11 @@ pub(super) fn set_enum<T: Enum + PartialEq>(setter: &ParamSetter, p: &EnumParam<
 /// Write a full core band description into a band's plugin parameters.
 pub(super) fn apply_core(setter: &ParamSetter, b: &BandParamSet, core: &CoreBandParams) {
     let p = core.clamped();
-    set_enum(setter, &b.kind, BandKindParam::from_core(p.kind));
+    b.set_kind(BandKindParam::from_core(p.kind));
     set_f32(setter, &b.freq, p.freq as f32);
     set_f32(setter, &b.gain, p.gain_db as f32);
     set_f32(setter, &b.q, p.q as f32);
-    set_i32(setter, &b.order, (p.slope_db_oct / 6.0).round() as i32);
+    b.set_order((p.slope_db_oct / 6.0).round() as i32);
 }
 
 /// Write every host parameter in one field list (grouped by setter kind) from `$d` into `$b`.
@@ -480,14 +474,31 @@ macro_rules! reset_host_params {
     ($setter:expr, $b:expr, $d:expr;
         bool [$($b_field:ident),* $(,)?];
         f32 [$($f_field:ident),* $(,)?];
-        i32 [$($i_field:ident),* $(,)?];
         enum [$($e_field:ident),* $(,)?]
     ) => {{
         $( set_bool($setter, &$b.$b_field, $d.$b_field.value()); )*
         $( set_f32($setter, &$b.$f_field, $d.$f_field.value()); )*
-        $( set_i32($setter, &$b.$i_field, $d.$i_field.value()); )*
         $( set_enum($setter, &$b.$e_field, $d.$e_field.value()); )*
     }};
+}
+
+/// Reset every host parameter of one dynamics instance to its slot default and clear its
+/// persisted presence/matrix.
+pub(super) fn reset_dynamics_instance(
+    setter: &ParamSetter,
+    d: &DynamicsParamSet,
+    band: usize,
+    slot: usize,
+) {
+    let defaults = DynamicsParamSet::new(band, slot);
+    reset_host_params!(
+        setter, d, defaults;
+        bool [on, feedback];
+        f32 [threshold, ratio, knee, attack, release, range, amount, offset, skew];
+        enum [mode, shape]
+    );
+    d.reset_sc_matrix();
+    d.set_present(false);
 }
 
 /// Reset every parameter of band `index` to its slot default (including turning it off), so a
@@ -496,25 +507,28 @@ pub(super) fn reset_band(setter: &ParamSetter, b: &BandParamSet, index: usize) {
     let d = BandParamSet::new(index);
     reset_host_params!(
         setter, b, d;
-        bool [enabled, dyn_on];
+        bool [];
         f32 [
-            freq, gain, q,
-            dyn_threshold, dyn_ratio, dyn_knee, dyn_attack, dyn_release, dyn_range,
-            dyn_amount, dyn_offset,
+            freq, gain, q, mix,
             sat_pre_drive, sat_pre_mix, sat_pre_trim, sat_post_drive, sat_post_mix, sat_post_trim,
         ];
-        i32 [order];
-        enum [kind, dyn_mode, dyn_shape]
+        enum []
     );
     // Persisted (non-parameter) mode settings live outside the host parameter list.
+    b.set_enabled(false);
+    b.set_kind(d.kind());
+    b.set_order(d.order());
     b.set_phase(d.phase());
     b.set_kernel(d.kernel());
     b.set_sat_pre_type(d.sat_pre_type());
     b.set_sat_post_type(d.sat_post_type());
     b.set_sat_pre_os(d.sat_pre_os());
     b.set_sat_post_os(d.sat_post_os());
-    b.reset_sc_matrix();
     b.set_used(false);
+    for (slot, instance) in b.dynamics.iter().enumerate() {
+        reset_dynamics_instance(setter, instance, index, slot);
+    }
+    b.set_dynamics_order(d.dynamics_order());
 }
 
 #[cfg(test)]
@@ -522,6 +536,7 @@ mod tests {
     use super::*;
     use crate::params::{
         DynamicsModeParam, KernelPresetParam, OversampleParam, PhaseModeParam, SaturationKindParam,
+        MAX_DYN_INSTANCES,
     };
     use eq_core::BandKind;
     #[test]
@@ -555,18 +570,21 @@ mod tests {
         let defaults = BandParamSet::new(idx);
         // A band with non-default values everywhere it matters, simulating a configured band.
         let mut b = BandParamSet::new(idx);
-        b.enabled = BoolParam::new("On", true);
-        b.kind = EnumParam::new("Type", BandKindParam::HighShelf);
+        b.set_enabled(true);
+        b.set_kind(BandKindParam::HighShelf);
         b.freq = FloatParam::new("Frequency", 4321.0, defaults.freq.range());
         b.gain = FloatParam::new("Gain", 7.5, defaults.gain.range());
         b.q = FloatParam::new("Q", 2.5, defaults.q.range());
-        b.order = IntParam::new("Order", 8, defaults.order.range());
+        b.set_order(8);
+        b.mix = FloatParam::new("Mix", 0.5, defaults.mix.range());
         b.set_phase(PhaseModeParam::Linear);
         b.set_kernel(KernelPresetParam::Long);
-        b.dyn_on = BoolParam::new("Dynamics on", true);
-        b.dyn_mode = EnumParam::new("Mode", DynamicsModeParam::UpwardCompression);
-        b.dyn_attack = FloatParam::new("Attack", 42.0, defaults.dyn_attack.range());
-        b.dyn_range = FloatParam::new("Max range", 30.0, defaults.dyn_range.range());
+        b.dynamics[0].on = BoolParam::new("Dynamics on", true);
+        b.dynamics[0].mode = EnumParam::new("Mode", DynamicsModeParam::UpwardCompression);
+        b.dynamics[0].attack = FloatParam::new("Attack", 42.0, defaults.dynamics[0].attack.range());
+        b.dynamics[0].range =
+            FloatParam::new("Max range", 30.0, defaults.dynamics[0].range.range());
+        b.dynamics[2].set_present(true);
         b.set_sat_pre_type(SaturationKindParam::Tape);
         b.sat_pre_drive = FloatParam::new("Pre drive", 12.0, defaults.sat_pre_drive.range());
         b.set_sat_post_type(SaturationKindParam::Tube);
@@ -594,23 +612,10 @@ mod tests {
             )*};
         }
         check!(
-            enabled,
-            kind,
             freq,
             gain,
             q,
-            order,
-            dyn_on,
-            dyn_mode,
-            dyn_threshold,
-            dyn_ratio,
-            dyn_knee,
-            dyn_attack,
-            dyn_release,
-            dyn_shape,
-            dyn_range,
-            dyn_amount,
-            dyn_offset,
+            mix,
             sat_pre_drive,
             sat_pre_mix,
             sat_pre_trim,
@@ -618,12 +623,53 @@ mod tests {
             sat_post_mix,
             sat_post_trim,
         );
+        macro_rules! check_dyn {
+            ($slot:expr; $($field:ident),* $(,)?) => {$(
+                let ptr = b.dynamics[$slot].$field.as_ptr();
+                let want = defaults.dynamics[$slot]
+                    .$field
+                    .preview_normalized(defaults.dynamics[$slot].$field.value());
+                let got = ctx.writes.lock().unwrap().get(&ptr).copied();
+                let got = got.unwrap_or_else(|| {
+                    panic!("dynamics field {} was not reset", stringify!($field))
+                });
+                assert!(
+                    (got - want).abs() < 1e-6,
+                    "dynamics field {} reset to normalized {got}, expected {want}",
+                    stringify!($field)
+                );
+            )*};
+        }
+        for slot in 0..MAX_DYN_INSTANCES {
+            check_dyn!(
+                slot;
+                on,
+                mode,
+                feedback,
+                threshold,
+                ratio,
+                knee,
+                attack,
+                release,
+                shape,
+                skew,
+                range,
+                amount,
+                offset,
+            );
+        }
         assert_eq!(
             ctx.writes.lock().unwrap().len(),
-            23,
+            10 + MAX_DYN_INSTANCES * 13,
             "every host parameter must be written"
         );
+        for instance in &b.dynamics {
+            assert!(!instance.is_present());
+        }
         // Persisted (non-parameter) mode settings are reset directly too.
+        assert!(!b.is_enabled());
+        assert_eq!(b.kind(), BandKindParam::Bell);
+        assert_eq!(b.order(), 1);
         assert_eq!(b.phase(), PhaseModeParam::Minimum);
         assert_eq!(b.kernel(), KernelPresetParam::Balanced);
         assert_eq!(b.sat_pre_type(), SaturationKindParam::Off);

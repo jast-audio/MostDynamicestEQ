@@ -236,32 +236,12 @@ impl Default for SidechainSourceBank {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::linear_phase::SatBandSnap;
-    use crate::params::{BandDynSnap, DetectorParam, ScEntry, WeightingParam, SC_BAND_BASE};
-    use eq_core::params::{BandKind, KernelPreset, PhaseMode};
+    use crate::params::{DetectorParam, ScEntry, WeightingParam, SC_BAND_BASE};
+    use crate::test_util::{band_input as base_input, core_band};
+    use eq_core::params::BandKind;
 
     fn bell(freq: f64, gain: f64) -> CoreBandParams {
-        CoreBandParams {
-            kind: BandKind::Bell,
-            freq,
-            gain_db: gain,
-            q: 0.707,
-            slope_db_oct: 12.0,
-        }
-        .clamped()
-    }
-
-    fn base_input(core: CoreBandParams) -> BandInput {
-        BandInput {
-            enabled: true,
-            phase: PhaseMode::Minimum,
-            kernel: KernelPreset::Balanced,
-            core,
-            dyn_on: false,
-            snap: BandDynSnap::default(),
-            sat: SatBandSnap::default(),
-            mix: 1.0,
-        }
+        core_band(BandKind::Bell, freq, gain, 0.707, 12.0)
     }
 
     #[test]

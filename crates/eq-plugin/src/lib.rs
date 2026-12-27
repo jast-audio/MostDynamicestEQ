@@ -985,7 +985,66 @@ nice_plug::nice_export_clap!(EqPlugin);
 nice_plug::nice_export_vst3!(EqPlugin);
 
 #[cfg(test)]
+pub(crate) mod test_util {
+    use super::*;
+    use eq_core::dynamics::DynamicsParams;
+
+    pub(crate) fn core_band(
+        kind: BandKind,
+        freq: f64,
+        gain_db: f64,
+        q: f64,
+        slope_db_oct: f64,
+    ) -> CoreBandParams {
+        CoreBandParams {
+            kind,
+            freq,
+            gain_db,
+            q,
+            slope_db_oct,
+        }
+        .clamped()
+    }
+
+    pub(crate) fn band_input(core: CoreBandParams) -> BandInput {
+        BandInput {
+            enabled: true,
+            phase: PhaseMode::Minimum,
+            kernel: KernelPreset::Balanced,
+            core,
+            dyn_on: false,
+            snap: BandDynSnap::default(),
+            sat: SatBandSnap::default(),
+            mix: 1.0,
+        }
+    }
+
+    pub(crate) fn linear_input(core: CoreBandParams, kernel: KernelPreset) -> BandInput {
+        BandInput {
+            kernel,
+            phase: PhaseMode::Linear,
+            ..band_input(core)
+        }
+    }
+
+    /// Band snapshot with one present instance using `params`, sidechain source 0 (own band) and
+    /// peak detection.
+    pub(crate) fn dyn_snap(on: bool, params: DynamicsParams) -> BandDynSnap {
+        let mut snap = BandDynSnap::default();
+        snap.present[0] = true;
+        snap.instances[0] = DynSnap {
+            on,
+            params,
+            ..DynSnap::default()
+        };
+        snap.instances[0].add[0].detector = params::DetectorParam::Peak;
+        snap
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_util::*;
     use super::*;
     use core::f64::consts::PI;
     use eq_core::dynamics::DynamicsParams;
@@ -1000,14 +1059,7 @@ mod tests {
     #[test]
     fn dynamic_minphase_filter_state_is_per_channel() {
         let fs = 44_100.0;
-        let core = CoreBandParams {
-            kind: BandKind::Bell,
-            freq: 743.0,
-            gain_db: 12.0,
-            q: eq_core::NEUTRAL_Q,
-            slope_db_oct: 12.0,
-        }
-        .clamped();
+        let core = core_band(BandKind::Bell, 743.0, 12.0, eq_core::NEUTRAL_Q, 12.0);
         let snap = single_dyn_snap(DynSnap {
             on: true,
             ..DynSnap::default()
@@ -1036,14 +1088,7 @@ mod tests {
     #[test]
     fn dynamic_minphase_engages_at_zero_base_gain() {
         let fs = 44_100.0;
-        let core = CoreBandParams {
-            kind: BandKind::Bell,
-            freq: 1000.0,
-            gain_db: 0.0,
-            q: eq_core::NEUTRAL_Q,
-            slope_db_oct: 12.0,
-        }
-        .clamped();
+        let core = core_band(BandKind::Bell, 1000.0, 0.0, eq_core::NEUTRAL_Q, 12.0);
         let params = DynamicsParams {
             threshold_db: -60.0,
             ratio: 8.0,
@@ -1085,14 +1130,7 @@ mod tests {
     #[test]
     fn static_minphase_saturation_matches_clean_filter_and_distorts_when_driven() {
         let fs = 48_000.0;
-        let core = CoreBandParams {
-            kind: BandKind::Bell,
-            freq: 1000.0,
-            gain_db: 9.0,
-            q: 2.0,
-            slope_db_oct: 12.0,
-        }
-        .clamped();
+        let core = core_band(BandKind::Bell, 1000.0, 9.0, 2.0, 12.0);
         let mut slot = BandSlot::new();
         let mut clean = BandProcessor::new(design_band(&core, fs));
         assert!(slot.sync(true, &core, fs));
@@ -1146,14 +1184,7 @@ mod tests {
     #[test]
     fn minphase_saturation_latency_delays_band_output() {
         let fs = 48_000.0;
-        let core = CoreBandParams {
-            kind: BandKind::Bell,
-            freq: 1000.0,
-            gain_db: 0.0,
-            q: eq_core::NEUTRAL_Q,
-            slope_db_oct: 12.0,
-        }
-        .clamped();
+        let core = core_band(BandKind::Bell, 1000.0, 0.0, eq_core::NEUTRAL_Q, 12.0);
         let sat = SatBandSnap {
             pre: eq_core::SaturatorParams {
                 kind: eq_core::SaturationKind::SoftClip,
@@ -1191,14 +1222,7 @@ mod tests {
     #[test]
     fn band_mix_blends_the_minphase_effect_with_dry() {
         let fs = 48_000.0;
-        let core = CoreBandParams {
-            kind: BandKind::Bell,
-            freq: 1000.0,
-            gain_db: 9.0,
-            q: eq_core::NEUTRAL_Q,
-            slope_db_oct: 12.0,
-        }
-        .clamped();
+        let core = core_band(BandKind::Bell, 1000.0, 9.0, eq_core::NEUTRAL_Q, 12.0);
         let sat = SatBandSnap::default();
         let mut full = BandSlot::new();
         let mut half = BandSlot::new();

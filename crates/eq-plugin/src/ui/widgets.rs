@@ -842,6 +842,13 @@ mod tests {
         MAX_DYN_INSTANCES,
     };
     use eq_core::BandKind;
+
+    /// Run one egui frame, discarding texture deltas like a real renderer would consume them.
+    fn run_ui(ctx: &egui::Context, input: egui::RawInput, ui: impl FnMut(&mut egui::Ui)) {
+        let mut output = ctx.run_ui(input, ui);
+        output.textures_delta.clear();
+    }
+
     #[test]
     fn removing_a_band_resets_every_parameter_to_its_slot_default() {
         use std::collections::HashMap;
@@ -990,7 +997,7 @@ mod tests {
             ..Default::default()
         };
         let mut rects = [Rect::ZERO; 3];
-        let _ = ctx.run_ui(input, |ui| {
+        run_ui(&ctx, input, |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.horizontal(|ui| {
                 let (label, _) = ui.allocate_exact_size(Vec2::new(40.0, 18.0), Sense::hover());
@@ -1109,7 +1116,7 @@ mod tests {
         };
         // (label, slider left, slider right, value field right)
         let mut rows: Vec<(&str, f32, f32, f32)> = vec![];
-        let _ = ctx.run_ui(input, |ui| {
+        run_ui(&ctx, input, |ui| {
             ui.set_max_width(300.0);
             for (label, val, suffix) in [
                 ("Gain", 4.0f32, " dB"),
@@ -1187,7 +1194,7 @@ mod tests {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))),
             ..Default::default()
         };
-        let _ = ctx.run_ui(input, |ui| {
+        run_ui(&ctx, input, |ui| {
             let r = ui.text_edit_singleline(&mut text);
             r.request_focus();
             edit_id = Some(r.id);
@@ -1215,7 +1222,7 @@ mod tests {
         let mut number = 0.0f32;
         let mut run = |ctx: &egui::Context, events: Vec<egui::Event>| -> Pos2 {
             let mut pos = Pos2::ZERO;
-            let _ = ctx.run_ui(input(events), |ui| {
+            run_ui(&ctx, input(events), |ui| {
                 let r = ui.add(egui::DragValue::new(&mut number));
                 pos = r.rect.center();
             });

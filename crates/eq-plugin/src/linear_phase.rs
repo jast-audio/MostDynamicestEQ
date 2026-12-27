@@ -685,52 +685,15 @@ fn build_stage_kernel(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::params::DynSnap;
+    use crate::test_util::{core_band, dyn_snap, linear_input};
     use core::f64::consts::PI;
     use eq_core::dynamics::DynamicsParams;
 
     const FS: f64 = 48_000.0;
 
-    fn core_band(
-        kind: BandKind,
-        freq: f64,
-        gain_db: f64,
-        q: f64,
-        slope_db_oct: f64,
-    ) -> CoreBandParams {
-        CoreBandParams {
-            kind,
-            freq,
-            gain_db,
-            q,
-            slope_db_oct,
-        }
-        .clamped()
-    }
-
-    fn linear_input(core: CoreBandParams, kernel: KernelPreset) -> BandInput {
-        BandInput {
-            enabled: true,
-            phase: PhaseMode::Linear,
-            kernel,
-            core,
-            dyn_on: false,
-            snap: BandDynSnap::default(),
-            sat: SatBandSnap::default(),
-            mix: 1.0,
-        }
-    }
-
-    fn dyn_snap(on: bool, params: DynamicsParams) -> BandDynSnap {
-        let mut snap = BandDynSnap::default();
-        snap.present[0] = true;
-        snap.instances[0] = DynSnap {
-            on,
-            params,
-            ..DynSnap::default()
-        };
-        snap.instances[0].add[0].detector = crate::params::DetectorParam::Peak;
-        snap
+    /// Latency of one `Short`-preset stage.
+    fn short_latency() -> usize {
+        KernelPreset::Short.half_length() + HOP
     }
 
     fn rms(xs: &[f64]) -> f64 {
@@ -820,7 +783,7 @@ mod tests {
     fn linear_band_mix_blends_the_effect_with_dry() {
         let core = core_band(BandKind::Bell, 1000.0, 6.0, 1.5, 12.0);
         let n = 4800;
-        let latency = KernelPreset::Short.half_length() + HOP;
+        let latency = short_latency();
         let mut full_inputs = [BandInput::default(); NUM_BANDS];
         full_inputs[0] = linear_input(core, KernelPreset::Short);
         let mut half_inputs = full_inputs;
@@ -852,7 +815,7 @@ mod tests {
         let core = core_band(BandKind::Bell, 1000.0, 6.0, 1.5, 12.0);
         let mut inputs = [BandInput::default(); NUM_BANDS];
         inputs[0] = linear_input(core, KernelPreset::Short);
-        let latency = KernelPreset::Short.half_length() + HOP;
+        let latency = short_latency();
         let n = 4800;
         let (out, got_latency) = render(LinearEngine::new(FS), &inputs, 1000.0, 0.5, n);
         assert_eq!(got_latency, latency, "one static linear-phase kernel");
@@ -878,7 +841,7 @@ mod tests {
             KernelPreset::Short,
         );
         let mut engine = LinearEngine::new(FS);
-        let d = KernelPreset::Short.half_length() + HOP;
+        let d = short_latency();
         assert_eq!(
             engine.sync(&inputs),
             d,
@@ -972,7 +935,7 @@ mod tests {
             snap: dyn_snap(true, params),
             ..linear_input(core, KernelPreset::Short)
         };
-        let latency = KernelPreset::Short.half_length() + HOP;
+        let latency = short_latency();
         let n = 6000;
         let (out, _) = render(LinearEngine::new(FS), &inputs, 1000.0, 0.5, n);
         let out_rms = rms(&out[latency + 2500..]);
@@ -990,7 +953,7 @@ mod tests {
         let core = core_band(BandKind::Bell, 1000.0, 6.0, 1.5, 12.0);
         let mut inputs = [BandInput::default(); NUM_BANDS];
         inputs[0] = linear_input(core, KernelPreset::Short);
-        let base_latency = KernelPreset::Short.half_length() + HOP;
+        let base_latency = short_latency();
 
         // Pre-saturation active: own stage, extra oversampling latency.
         let mut sat_inputs = inputs;

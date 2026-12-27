@@ -15,24 +15,18 @@ use crate::params::{BandKind, TILT_MAX_GAIN_DB};
 /// top of the kernel's centre delay) while collecting a full partition.
 pub const HOP: usize = 64;
 
-/// Upper frequency clamp helper for sampling magnitude responses on the FFT grid.
-#[inline]
-fn gain_unit_impl(kind: BandKind, value: f64) -> f64 {
-    if kind == BandKind::Tilt {
-        // Tilt's scalar is normalized so −12..+12 dB/oct maps to 0..2 with 1 = flat.
-        1.0 + value / TILT_MAX_GAIN_DB
-    } else {
-        10f64.powf(value / 20.0)
-    }
-}
-
 /// Scalar "unit gain" of a gain-type band for the affine delta form `H = 1 + (u − 1)·B`.
 ///
 /// For bell/shelves `u = 10^(value/20)` (1 = flat, static gain gives `u0`). For tilt the slope
 /// is normalized so `u = 1 + S / 12` (flat at 0 dB/oct, ±12 dB/oct → 0..2).
 #[inline]
 pub fn gain_control_unit(kind: BandKind, value: f64) -> f64 {
-    gain_unit_impl(kind, value)
+    if kind == BandKind::Tilt {
+        // Tilt's scalar is normalized so −12..+12 dB/oct maps to 0..2 with 1 = flat.
+        1.0 + value / TILT_MAX_GAIN_DB
+    } else {
+        10f64.powf(value / 20.0)
+    }
 }
 
 /// In-place radix-2 complex FFT. `buf.len()` must be a power of two. Forward uses
@@ -292,11 +286,6 @@ impl DelayLine {
         self.buf.len()
     }
 
-    /// Always false: a delay line is created with at least one sample.
-    pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
-    }
-
     /// Push `x` and return the sample from `len` calls ago.
     #[inline]
     pub fn process(&mut self, x: f64) -> f64 {
@@ -389,16 +378,6 @@ impl FirConvolver {
             "replace_kernel requires the same kernel length"
         );
         self.kernel_specs = Self::kernel_specs(kernel, self.hop, partitions);
-    }
-
-    /// Half-length of the kernel (centre delay). Useful for diagnostics; the authoritative value
-    /// is tracked by [`StereoConvolver`].
-    pub fn half_length(&self) -> usize {
-        (self.kernel_specs.len() * self.hop).saturating_sub(1) / 2
-    }
-
-    pub fn hop(&self) -> usize {
-        self.hop
     }
 
     /// Number of future `process` calls until a kernel replaced via [`Self::replace_kernel`]
@@ -497,15 +476,19 @@ pub struct StereoConvolver {
     fade_len: usize,
 }
 
+fn stereo_convolvers(kernel: &[f64], hop: usize) -> [FirConvolver; 2] {
+    let c0 = FirConvolver::new(kernel, hop);
+    let c1 = c0.clone();
+    [c0, c1]
+}
+
 impl StereoConvolver {
     pub fn new(kernel: &[f64], hop: usize) -> Self {
         let half = kernel.len().saturating_sub(1) / 2;
-        let c0 = FirConvolver::new(kernel, hop);
-        let c1 = c0.clone();
         Self {
             hop,
             half,
-            current: [c0, c1],
+            current: stereo_convolvers(kernel, hop),
             previous: None,
             fade_pos: [0; 2],
             fade_wait: [0; 2],
@@ -519,10 +502,6 @@ impl StereoConvolver {
 
     pub fn half(&self) -> usize {
         self.half
-    }
-
-    pub fn hop(&self) -> usize {
-        self.hop
     }
 
     pub fn reset(&mut self) {
@@ -554,10 +533,8 @@ impl StereoConvolver {
             let wait1 = self.current[1].calls_until_kernel_change();
             self.fade_wait = [wait0, wait1];
         } else {
-            let c0 = FirConvolver::new(kernel, self.hop);
-            let c1 = c0.clone();
             self.half = half;
-            self.current = [c0, c1];
+            self.current = stereo_convolvers(kernel, self.hop);
             self.previous = None;
             self.fade_pos = [0; 2];
             self.fade_wait = [0; 2];
@@ -568,24 +545,22 @@ impl StereoConvolver {
     pub fn process(&mut self, ch: usize, x: f64) -> f64 {
         let ch = ch & 1;
         let new_out = self.current[ch].process(x);
-        if let Some(prev) = &mut self.previous {
-            if self.fade_wait[ch] > 0 {
-                let _ = prev[ch].process(x);
-                self.fade_wait[ch] -= 1;
-                return new_out;
-            }
-            let pos = self.fade_pos[ch];
-            if pos < self.fade_len {
-                let old_out = prev[ch].process(x);
-                let t = (pos + 1) as f64 / (self.fade_len + 1) as f64;
-                self.fade_pos[ch] = pos + 1;
-                old_out + (new_out - old_out) * t
-            } else {
-                new_out
-            }
-        } else {
-            new_out
+        let Some(prev) = &mut self.previous else {
+            return new_out;
+        };
+        if self.fade_wait[ch] > 0 {
+            let _ = prev[ch].process(x);
+            self.fade_wait[ch] -= 1;
+            return new_out;
         }
+        let pos = self.fade_pos[ch];
+        if pos >= self.fade_len {
+            return new_out;
+        }
+        let old_out = prev[ch].process(x);
+        let t = (pos + 1) as f64 / (self.fade_len + 1) as f64;
+        self.fade_pos[ch] = pos + 1;
+        old_out + (new_out - old_out) * t
     }
 }
 

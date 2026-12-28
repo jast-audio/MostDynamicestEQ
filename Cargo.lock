@@ -632,11 +632,11 @@ checksum = "cfc1cc505827f4c23eedc297975a0fd038268d41293f389dd8ff3b574aefab19"
 
 [[package]]
 name = "eq-core"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "eq-plugin"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "base64",

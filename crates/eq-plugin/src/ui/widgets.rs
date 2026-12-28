@@ -6,6 +6,7 @@ use egui::{Align2, Color32, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 use eq_core::params::slope_to_order;
 use eq_core::BandParams as CoreBandParams;
 use nice_plug::context::gui::ParamSetter;
+use nice_plug::params::InternalParamMut;
 use nice_plug::prelude::*;
 
 use super::theme::{lighten, COL_DANGER, COL_TEXT};
@@ -1041,19 +1042,32 @@ pub(super) fn release_transient_focus(ctx: &egui::Context) {
 // Parameter helpers
 // ---------------------------------------------------------------------------------------------
 
+/// Cubase (and maybe others) workaround: some hosts expect an updated controller value before
+/// `performEdit`, and `nice-plug` doesn't do this. That works fine if the host echoes the value
+/// back, but Cubase doesn't, so the parameter gets stuck. This workaround helps set both even
+/// though `nice-plug` doesn't fully expose the needed operations. Ideally this would be handled by
+/// `nice-plug` itself in the future.
+fn update_local_value<P: InternalParamMut>(p: &P, v: P::Plain) {
+    // SAFETY: parameter storage is atomic and this is the same write the wrappers perform.
+    unsafe { p._internal_set_plain_value(v) };
+}
+
 pub(super) fn set_f32(setter: &ParamSetter, p: &FloatParam, v: f32) {
+    update_local_value(p, v);
     setter.begin_set_parameter(p);
     setter.set_parameter(p, v);
     setter.end_set_parameter(p);
 }
 
 pub(super) fn set_bool(setter: &ParamSetter, p: &BoolParam, v: bool) {
+    update_local_value(p, v);
     setter.begin_set_parameter(p);
     setter.set_parameter(p, v);
     setter.end_set_parameter(p);
 }
 
-pub(super) fn set_enum<T: Enum + PartialEq>(setter: &ParamSetter, p: &EnumParam<T>, v: T) {
+pub(super) fn set_enum<T: Enum + PartialEq + Copy>(setter: &ParamSetter, p: &EnumParam<T>, v: T) {
+    update_local_value(p, v);
     setter.begin_set_parameter(p);
     setter.set_parameter(p, v);
     setter.end_set_parameter(p);

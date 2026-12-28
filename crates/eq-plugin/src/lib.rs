@@ -842,49 +842,85 @@ impl Plugin for EqPlugin {
         // Serial chain, sample by sample: minimum-phase bands (dry + effect branch) first, then
         // the linear-phase FIR section. Canonical pre-dynamics sidechain sources are pushed into
         // the source bank once per sample and read with each consumer's alignment delay.
-        for (ch, channel) in channels[..num_channels].iter_mut().enumerate() {
-            let data: &mut [f32] = &mut channel[..samples];
-            for (si, s) in data.iter_mut().enumerate() {
-                let full = *s as f64;
-                let ext = if any_dynamic {
-                    if let Some(ref chs) = aux_channels {
+        let has_right = num_channels >= 2;
+        for si in 0..samples {
+            let full_l = channels[0][si] as f64;
+            let full_r = if has_right {
+                channels[1][si] as f64
+            } else {
+                0.0
+            };
+            let (ext_l, ext_r) = if any_dynamic {
+                if let Some(ref chs) = aux_channels {
+                    let sample = |ch: usize| {
                         chs.get(ch)
                             .or_else(|| chs.first())
                             .and_then(|d| d.get(si))
                             .copied()
                             .unwrap_or(0.0) as f64
-                    } else {
-                        0.0
-                    }
+                    };
+                    (sample(0), sample(1))
                 } else {
-                    0.0
-                };
-                if any_dynamic {
-                    self.sources.push_sample(ch, full, ext);
+                    (0.0, 0.0)
                 }
-                let dry_delayed = if delta_on {
-                    self.delta_delay.process(ch, full)
-                } else {
-                    0.0
-                };
-                let mut x = full;
-                for i in 0..NUM_BANDS {
-                    match run[i] {
-                        BandRun::Off => {}
-                        BandRun::Static => {
-                            x = self.bands[i].process_static_sample(
-                                ch & 1,
-                                x,
+            } else {
+                (0.0, 0.0)
+            };
+            if any_dynamic {
+                self.sources.push_sample(0, full_l, ext_l);
+                if has_right {
+                    self.sources.push_sample(1, full_r, ext_r);
+                }
+            }
+            let dry_delayed_l = if delta_on {
+                self.delta_delay.process(0, full_l)
+            } else {
+                0.0
+            };
+            let dry_delayed_r = if has_right && delta_on {
+                self.delta_delay.process(1, full_r)
+            } else {
+                0.0
+            };
+            let mut x_l = full_l;
+            let mut x_r = full_r;
+            for i in 0..NUM_BANDS {
+                match run[i] {
+                    BandRun::Off => {}
+                    BandRun::Static => {
+                        x_l = self.bands[i].process_static_sample(
+                            0,
+                            x_l,
+                            &inputs[i].sat,
+                            inputs[i].mix,
+                        );
+                        if has_right {
+                            x_r = self.bands[i].process_static_sample(
+                                1,
+                                x_r,
                                 &inputs[i].sat,
                                 inputs[i].mix,
                             );
                         }
-                        BandRun::Dynamic { kind, static_value } => {
+                    }
+                    BandRun::Dynamic { kind, static_value } => {
+                        let mut src = [0.0; NUM_SC_SOURCES];
+                        self.sources.fill_sources(0, prefix_latency[i], &mut src);
+                        x_l = self.bands[i].process_dynamic_sample(
+                            0,
+                            x_l,
+                            &mut src,
+                            &inputs[i].sat,
+                            kind,
+                            static_value,
+                            inputs[i].mix,
+                        );
+                        if has_right {
                             let mut src = [0.0; NUM_SC_SOURCES];
-                            self.sources.fill_sources(ch, prefix_latency[i], &mut src);
-                            x = self.bands[i].process_dynamic_sample(
-                                ch & 1,
-                                x,
+                            self.sources.fill_sources(1, prefix_latency[i], &mut src);
+                            x_r = self.bands[i].process_dynamic_sample(
+                                1,
+                                x_r,
                                 &mut src,
                                 &inputs[i].sat,
                                 kind,
@@ -894,29 +930,55 @@ impl Plugin for EqPlugin {
                         }
                     }
                 }
-                if any_linear {
-                    let lin_full = if min_phase_latency > 0 {
-                        self.sources.full_sample(ch, min_phase_latency)
+            }
+            if any_linear {
+                let lin_full_l = if min_phase_latency > 0 {
+                    self.sources.full_sample(0, min_phase_latency)
+                } else {
+                    full_l
+                };
+                x_l = self.linear.process_sample(
+                    0,
+                    x_l,
+                    lin_full_l,
+                    Some(&self.sources),
+                    min_phase_latency,
+                );
+                if has_right {
+                    let lin_full_r = if min_phase_latency > 0 {
+                        self.sources.full_sample(1, min_phase_latency)
                     } else {
-                        full
+                        full_r
                     };
-                    x = self.linear.process_sample(
-                        ch,
-                        x,
-                        lin_full,
+                    x_r = self.linear.process_sample(
+                        1,
+                        x_r,
+                        lin_full_r,
                         Some(&self.sources),
                         min_phase_latency,
                     );
                 }
-                if extra_delay > 0 {
-                    x = self.solo_delay.process(ch, x);
+            }
+            if extra_delay > 0 {
+                x_l = self.solo_delay.process(0, x_l);
+                if has_right {
+                    x_r = self.solo_delay.process(1, x_r);
                 }
-                if delta_on {
-                    x -= dry_delayed;
+            }
+            if delta_on {
+                x_l -= dry_delayed_l;
+                if has_right {
+                    x_r -= dry_delayed_r;
                 }
-                *s = x as f32;
-                if any_dynamic {
-                    self.sources.advance(ch);
+            }
+            channels[0][si] = x_l as f32;
+            if has_right {
+                channels[1][si] = x_r as f32;
+            }
+            if any_dynamic {
+                self.sources.advance(0);
+                if has_right {
+                    self.sources.advance(1);
                 }
             }
         }

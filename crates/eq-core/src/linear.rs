@@ -29,6 +29,26 @@ pub fn gain_control_unit(kind: BandKind, value: f64) -> f64 {
     }
 }
 
+/// Scale applied to a dynamic linear-phase band's own-band detector tap.
+///
+/// The affine unit kernel `B = (H − 1) / (u − 1)` reproduces the static response, but for tilt
+/// `u − 1` is linear in dB while the magnitude response is exponential, so the kernel's asymptote
+/// grows with the static tilt. Scale the detector tap back to the fixed +6 dB reference peak used
+/// by minimum-phase dynamics; bell and shelf kernels are already normalized to unity at the peak.
+#[inline]
+pub fn own_tap_scale(kind: BandKind, value: f64) -> f64 {
+    if kind != BandKind::Tilt {
+        return 1.0;
+    }
+    let s = value.abs();
+    let ref_peak = 10f64.powf(6.0 / 20.0) - 1.0;
+    if s < 1e-6 {
+        ref_peak * 20.0 / (12.0 * 10f64.ln())
+    } else {
+        ref_peak * (s / 12.0) / (10f64.powf(s / 20.0) - 1.0)
+    }
+}
+
 /// In-place radix-2 complex FFT. `buf.len()` must be a power of two. Forward uses
 /// `exp(−i·2π·k·n/N)`; inverse uses the conjugate sign and scales by `1/N`.
 pub fn fft(buf: &mut [C], inverse: bool) {

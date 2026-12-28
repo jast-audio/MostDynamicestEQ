@@ -18,7 +18,9 @@
 //! one; layout/latency changes rebuild the stage chain.
 
 use eq_core::dynamics::{effective_tilt_db_oct, effective_value_db};
-use eq_core::linear::{design_magnitude_fir, gain_control_unit, DelayLine, StereoConvolver, HOP};
+use eq_core::linear::{
+    design_magnitude_fir, gain_control_unit, own_tap_scale, DelayLine, StereoConvolver, HOP,
+};
 use eq_core::params::{
     BandKind, BandParams as CoreBandParams, KernelPreset, PhaseMode, GAIN_MAX_DB,
 };
@@ -603,7 +605,8 @@ impl LinearEngine {
                         Some(bank) => bank.fill_sources(ch, source_delay, &mut src),
                         None => src[SC_SRC_FULL] = full,
                     }
-                    let r = state.dynamics.process(ch, &mut src, conv);
+                    let own = conv * own_tap_scale(kind, static_value);
+                    let r = state.dynamics.process(ch, &mut src, own);
                     let value_eff = if kind == BandKind::Tilt {
                         effective_tilt_db_oct(static_value, r)
                     } else {

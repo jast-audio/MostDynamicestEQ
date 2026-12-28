@@ -391,6 +391,26 @@ fn gain_control_unit_maps_static_and_flat() {
 }
 
 #[test]
+fn tilt_own_tap_scale_matches_minphase_reference_peak() {
+    let ref_peak = 10f64.powf(6.0 / 20.0) - 1.0;
+    for s in [-12.0, -6.0, -1.0, 1.0, 6.0, 12.0] {
+        let u0 = gain_control_unit(BandKind::Tilt, s);
+        let kernel_peak = (10f64.powf(s.abs() / 20.0) - 1.0) / (u0 - 1.0).abs();
+        let scaled = kernel_peak * own_tap_scale(BandKind::Tilt, s);
+        assert!(
+            (scaled - ref_peak).abs() < 1e-12,
+            "tilt {s}: scaled peak {scaled} vs reference {ref_peak}"
+        );
+    }
+    let near_zero = 12.0 * 10f64.ln() / 20.0 * own_tap_scale(BandKind::Tilt, 0.0);
+    assert!((near_zero - ref_peak).abs() < 1e-12);
+
+    for kind in [BandKind::Bell, BandKind::LowShelf, BandKind::HighShelf] {
+        assert_eq!(own_tap_scale(kind, 6.0), 1.0);
+    }
+}
+
+#[test]
 fn gain_delta_mix_reduces_to_dry_at_unit_gain() {
     let (x_del, hx) = (0.4, 1.2);
     // Gain band: unit 1 -> dry; at unit u the delta is scaled by (u - 1).

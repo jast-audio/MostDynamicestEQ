@@ -12,6 +12,7 @@ mod analyzer_view;
 mod band_list;
 mod editor;
 mod graph;
+mod modifiers;
 mod theme;
 mod widgets;
 
@@ -26,6 +27,7 @@ use nice_plug_egui::{Frame, NiceEguiApp};
 use crate::analyzer::{AnalyzerShared, AuditionState, ListenMode, ANALYZER_FFT_SIZE};
 use crate::params::{EqParams, ScSection, MAX_DYN_INSTANCES, NUM_BANDS, SC_SRC_EXT, SC_SRC_FULL};
 use analyzer_view::ANALYZER_DEFAULT_RANGE_DB;
+use modifiers::UiMods;
 use widgets::{apply_core, release_transient_focus, reset_band};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -92,6 +94,8 @@ pub struct EqUi {
     sidechain_eq_editor: Option<SidechainEqTarget>,
     /// Selected band inside the edited sidechain EQ chain.
     sidechain_eq_selected: usize,
+    /// Snapshot of the keyboard modifiers for the current frame.
+    mods: UiMods,
     /// Active tab in the toolbar Settings popover.
     settings_tab: SettingsTab,
     /// Pin the band list at the bottom of the sidebar instead of scrolling it with the editor.
@@ -147,6 +151,7 @@ impl EqUi {
             sidechain_custom: [[false; MAX_DYN_INSTANCES]; NUM_BANDS],
             sidechain_eq_editor: None,
             sidechain_eq_selected: 0,
+            mods: UiMods::default(),
             settings_tab: SettingsTab::Visualizer,
             band_list_fixed: false,
             curves: graph::CurveCache::default(),
@@ -347,6 +352,7 @@ impl NiceEguiApp for EqUi {
         let Some(gui_context) = self.gui_context.clone() else {
             return;
         };
+        self.mods = UiMods::from_ui(ui);
         self.reconcile_used_flags();
         self.sync_listening_state();
         self.validate_sidechain_eq_editor();

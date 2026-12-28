@@ -9,6 +9,7 @@ use eq_core::{
 };
 use nice_plug::context::gui::GuiContext;
 
+use super::modifiers::UiMods;
 use super::theme::{
     band_color, COL_BG, COL_GRID, COL_GRID_DIM, COL_GRID_STRONG, COL_OVERALL, COL_PHASE, COL_TEXT,
 };
@@ -137,7 +138,7 @@ fn phase_curve_segments(phases: &[f32], rect: Rect, n: usize) -> Vec<Vec<Pos2>> 
     segments
 }
 
-fn zone_at(pos: Pos2, rect: Rect) -> Zone {
+fn zone_at(pos: Pos2, rect: Rect, mods: UiMods) -> Zone {
     let fx = (pos.x - rect.left()) / rect.width();
     let fy = (pos.y - rect.top()) / rect.height();
     if fy >= 1.0 - BOTTOM_STRIP && (fx < 1.0 / 3.0 || fx > 2.0 / 3.0) {
@@ -146,9 +147,9 @@ fn zone_at(pos: Pos2, rect: Rect) -> Zone {
         } else {
             Zone::LowPass
         }
-    } else if fx < SIDE_ZONE {
+    } else if !mods.shift() && fx < SIDE_ZONE {
         Zone::LowShelf
-    } else if fx > 1.0 - SIDE_ZONE {
+    } else if !mods.shift() && fx > 1.0 - SIDE_ZONE {
         Zone::HighShelf
     } else {
         Zone::Bell
@@ -620,7 +621,7 @@ impl EqUi {
         if response.double_clicked() && self.drag.is_none() {
             if let Some(pos) = response.interact_pointer_pos() {
                 if hit(pos).is_none() && rect.contains(pos) {
-                    let zone = zone_at(pos, rect);
+                    let zone = zone_at(pos, rect, self.mods);
                     let core =
                         zone.params(x_to_freq(pos.x, rect), y_to_db(pos.y, rect, range) as f64);
                     if self.create_band(&core, &setter) {
@@ -672,7 +673,7 @@ impl EqUi {
         let hover_handle = hover_pos.and_then(hit);
         let ghost = match (hover_pos, hover_handle) {
             (Some(pos), None) if !created_here => {
-                let zone = zone_at(pos, rect);
+                let zone = zone_at(pos, rect, self.mods);
                 Some((
                     pos,
                     zone,
@@ -1151,20 +1152,31 @@ mod tests {
     #[test]
     fn hot_zones_follow_the_double_click_layout() {
         let r = graph_rect();
+        let mods = UiMods::default();
         // Bottom strip in the first/last third: HP on the left, LP on the right. Bottom middle
         // stays a bell.
-        assert_eq!(zone_at(at(r, 0.10, 0.95), r), Zone::HighPass);
-        assert_eq!(zone_at(at(r, 0.90, 0.95), r), Zone::LowPass);
-        assert_eq!(zone_at(at(r, 0.50, 0.95), r), Zone::Bell);
+        assert_eq!(zone_at(at(r, 0.10, 0.95), r, mods), Zone::HighPass);
+        assert_eq!(zone_at(at(r, 0.90, 0.95), r, mods), Zone::LowPass);
+        assert_eq!(zone_at(at(r, 0.50, 0.95), r, mods), Zone::Bell);
         // Outer 20% on each side: shelves; middle: bell.
-        assert_eq!(zone_at(at(r, 0.10, 0.50), r), Zone::LowShelf);
-        assert_eq!(zone_at(at(r, 0.90, 0.50), r), Zone::HighShelf);
-        assert_eq!(zone_at(at(r, 0.50, 0.50), r), Zone::Bell);
-        assert_eq!(zone_at(at(r, 0.30, 0.50), r), Zone::Bell);
-        assert_eq!(zone_at(at(r, 0.75, 0.50), r), Zone::Bell);
-        assert_eq!(zone_at(at(r, 0.85, 0.50), r), Zone::HighShelf);
+        assert_eq!(zone_at(at(r, 0.10, 0.50), r, mods), Zone::LowShelf);
+        assert_eq!(zone_at(at(r, 0.90, 0.50), r, mods), Zone::HighShelf);
+        assert_eq!(zone_at(at(r, 0.50, 0.50), r, mods), Zone::Bell);
+        assert_eq!(zone_at(at(r, 0.30, 0.50), r, mods), Zone::Bell);
+        assert_eq!(zone_at(at(r, 0.75, 0.50), r, mods), Zone::Bell);
+        assert_eq!(zone_at(at(r, 0.85, 0.50), r, mods), Zone::HighShelf);
         // Just above the bottom strip on the side is still the shelf zone.
-        assert_eq!(zone_at(at(r, 0.10, 0.70), r), Zone::LowShelf);
+        assert_eq!(zone_at(at(r, 0.10, 0.70), r, mods), Zone::LowShelf);
+    }
+
+    #[test]
+    fn shift_replaces_shelf_hot_zones_with_bells() {
+        let r = graph_rect();
+        let mods = UiMods::from_modifiers(egui::Modifiers::SHIFT);
+        assert_eq!(zone_at(at(r, 0.10, 0.50), r, mods), Zone::Bell);
+        assert_eq!(zone_at(at(r, 0.90, 0.50), r, mods), Zone::Bell);
+        assert_eq!(zone_at(at(r, 0.10, 0.95), r, mods), Zone::HighPass);
+        assert_eq!(zone_at(at(r, 0.90, 0.95), r, mods), Zone::LowPass);
     }
 
     #[test]

@@ -802,20 +802,12 @@ fn slider_row_impl(
     default: f32,
     mut set: impl FnMut(f32),
 ) {
-    let range = min..=max;
     let rail = slider_rail_width(ui);
     ui.horizontal(|ui| {
         label_cell(ui, label);
         ui.spacing_mut().slider_width = rail;
         let mut v = value.clamp(min, max);
-        // `smart_aim(false)`: no snapping to coarse "nice" steps; the value follows the pointer
-        // at pixel resolution (float precision).
-        let mut r = ui.add(
-            egui::Slider::new(&mut v, range.clone())
-                .logarithmic(logarithmic)
-                .smart_aim(false)
-                .show_value(false),
-        );
+        let mut r = fine_slider(ui, &mut v, min, max, logarithmic);
         if !tip.is_empty() {
             r = r.on_hover_text(tip);
         }
@@ -857,6 +849,115 @@ fn slider_row_impl(
             },
         );
     });
+}
+
+fn slider_norm(value: f32, min: f32, max: f32, logarithmic: bool) -> f32 {
+    if max <= min {
+        return 0.0;
+    }
+    let value = value.clamp(min, max);
+    if logarithmic && min > 0.0 {
+        (value.ln() - min.ln()) / (max.ln() - min.ln())
+    } else {
+        (value - min) / (max - min)
+    }
+}
+
+fn slider_denorm(t: f32, min: f32, max: f32, logarithmic: bool) -> f32 {
+    if max <= min {
+        return min;
+    }
+    let t = t.clamp(0.0, 1.0);
+    if logarithmic && min > 0.0 {
+        (min.ln() + t * (max.ln() - min.ln())).exp()
+    } else {
+        min + t * (max - min)
+    }
+}
+
+/// Horizontal slider rail whose drag is 10x finer while Shift is held.
+fn fine_slider(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    min: f32,
+    max: f32,
+    logarithmic: bool,
+) -> egui::Response {
+    let height = ui
+        .text_style_height(&egui::TextStyle::Body)
+        .max(ui.spacing().interact_size.y);
+    let width = ui.spacing().slider_width;
+    let (rect, mut response) =
+        ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
+
+    let handle_radius = rect.height() / 2.5;
+    let handle_shape = ui.style().visuals.handle_shape;
+    let handle_half_width = match handle_shape {
+        egui::style::HandleShape::Circle => handle_radius,
+        egui::style::HandleShape::Rect { aspect_ratio } => handle_radius * aspect_ratio,
+    };
+    let track_left = rect.left() + handle_half_width;
+    let track_span = (rect.width() - 2.0 * handle_half_width).max(1.0);
+
+    let shift = super::modifiers::UiMods::from_ui(ui).shift();
+    let old = *value;
+    if shift && response.dragged() {
+        const FINE_DRAG_SCALE: f32 = 0.1;
+        let delta = response.drag_delta().x / track_span * FINE_DRAG_SCALE;
+        *value = slider_denorm(
+            slider_norm(*value, min, max, logarithmic) + delta,
+            min,
+            max,
+            logarithmic,
+        );
+    } else if !shift {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let t = (pos.x - track_left) / track_span;
+            *value = slider_denorm(t, min, max, logarithmic);
+        }
+    }
+    if *value != old {
+        response.mark_changed();
+    }
+
+    let visuals = &ui.visuals().widgets;
+    let rail_radius = (ui.spacing().slider_rail_height / 2.0).max(0.0);
+    let rail_rect = Rect::from_min_max(
+        Pos2::new(rect.left(), rect.center().y - rail_radius),
+        Pos2::new(rect.right(), rect.center().y + rail_radius),
+    );
+    let painter = ui.painter();
+    painter.rect_filled(
+        rail_rect,
+        visuals.inactive.corner_radius,
+        visuals.inactive.bg_fill,
+    );
+    let t = slider_norm(*value, min, max, logarithmic);
+    let center = Pos2::new(track_left + t * track_span, rect.center().y);
+    let interaction = ui.style().interact(&response);
+    match handle_shape {
+        egui::style::HandleShape::Circle => {
+            painter.circle(
+                center,
+                handle_radius + interaction.expansion,
+                interaction.bg_fill,
+                interaction.fg_stroke,
+            );
+        }
+        egui::style::HandleShape::Rect { aspect_ratio } => {
+            let half = Vec2::new(handle_radius * aspect_ratio, handle_radius);
+            let handle_rect =
+                Rect::from_center_size(center, 2.0 * half).expand(interaction.expansion);
+            painter.rect(
+                handle_rect,
+                interaction.corner_radius,
+                interaction.bg_fill,
+                interaction.fg_stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+    response
 }
 
 /// Width available to the slider rail in a label + slider + value-field row.
@@ -1327,7 +1428,7 @@ mod tests {
                     label_cell(ui, label);
                     ui.spacing_mut().slider_width = rail;
                     let mut v = val;
-                    let slider = ui.add(egui::Slider::new(&mut v, -80.0..=100.0).show_value(false));
+                    let slider = fine_slider(ui, &mut v, -80.0, 100.0, false);
                     let (value_rect, _) = ui.allocate_exact_size(
                         Vec2::new(VALUE_COL_WIDTH, ui.spacing().interact_size.y),
                         Sense::hover(),

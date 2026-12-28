@@ -23,6 +23,13 @@ It's important to keep the code maintainable:
 ## Style rules
 
 * Code should be formatted using `cargo fmt` prior to committing and/or after finishing a task
+* Comments are primarily for reasoning (when a code does something that's not obvious). Comments
+  describing what code is doing make sense only for extremely tricky bits of code or as brief
+  "headers" to divide longer functions/files into sections.
+* Doc comments should be used only where they add information over the existing naming (function
+  names, field names, parameter names etc.). If the purpose of something is not directly obvious
+  from those, a brief explanation of what the thing is used for. Also an explanation of the contract
+  but omitting anything that is obvious.
 
 ## Commit message rules
 

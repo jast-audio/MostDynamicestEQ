@@ -18,14 +18,12 @@
 //! one; layout/latency changes rebuild the stage chain.
 
 use eq_core::dynamics::{effective_tilt_db_oct, effective_value_db};
-use eq_core::linear::{
-    design_magnitude_fir, gain_control_unit, own_tap_scale, DelayLine, StereoConvolver, HOP,
-};
+use eq_core::linear::{design_magnitude_fir, gain_control_unit, DelayLine, StereoConvolver, HOP};
 use eq_core::params::{
     BandKind, BandParams as CoreBandParams, KernelPreset, PhaseMode, GAIN_MAX_DB,
 };
 use eq_core::saturate::{Saturator, SaturatorParams};
-use eq_core::{design_band, dry_effect_sum, BandDesign};
+use eq_core::{design_band, dry_effect_sum, BandDesign, BandProcessor};
 
 use crate::dynamics_slot::DynamicsSlot;
 use crate::params::{BandDynSnap, NUM_BANDS, NUM_SC_SOURCES, SC_SRC_FULL};
@@ -286,17 +284,24 @@ struct LinBandState {
     dyn_active: bool,
     /// One dynamics unit per channel plus its rebuild keys (shared with the min-phase chain).
     dynamics: DynamicsSlot,
+    /// Fixed +6 dB minimum-phase reference used as the own-band detector tap, matching the
+    /// minimum-phase chain's detector response independent of the static gain.
+    detector: BandProcessor,
+    detector_core: Option<CoreBandParams>,
     sat: SatSlots,
 }
 
 impl Default for LinBandState {
     fn default() -> Self {
+        let placeholder = CoreBandParams::new(BandKind::Bell, 1000.0);
         Self {
-            core: CoreBandParams::new(BandKind::Bell, 1000.0),
+            core: placeholder,
             mix: 1.0,
             active_linear: false,
             dyn_active: false,
             dynamics: DynamicsSlot::new(),
+            detector: BandProcessor::new(design_band(&placeholder, 48_000.0)),
+            detector_core: None,
             sat: SatSlots::new(),
         }
     }
@@ -306,6 +311,7 @@ impl LinBandState {
     /// Reset all runtime state but keep the dynamics units and active flags (host reset).
     fn reset_state(&mut self) {
         self.dynamics.reset();
+        self.detector.reset();
         self.sat.reset_state();
     }
 
@@ -314,9 +320,37 @@ impl LinBandState {
     /// `sync` rebuilds everything.
     fn clear(&mut self) {
         self.dynamics.clear();
+        self.detector.reset();
+        self.detector_core = None;
         self.active_linear = false;
         self.dyn_active = false;
         self.sat.reset_state();
+    }
+
+    /// Keep the fixed-reference detector design in line with the current band shape.
+    fn sync_detector(&mut self, fs: f64) {
+        let ref_core = CoreBandParams {
+            gain_db: 6.0,
+            ..self.core
+        }
+        .clamped();
+        if self.detector_core.as_ref() == Some(&ref_core) {
+            return;
+        }
+        let design = design_band(&ref_core, fs);
+        if self.detector_core.is_some() {
+            self.detector.set_design_preserving_state(design);
+        } else {
+            self.detector.set_design(design);
+        }
+        self.detector_core = Some(ref_core);
+    }
+
+    fn clear_detector(&mut self) {
+        if self.detector_core.is_some() {
+            self.detector.reset();
+            self.detector_core = None;
+        }
     }
 }
 
@@ -454,9 +488,13 @@ impl LinearEngine {
             state.sat.sync_kind_changes(&input.sat);
 
             if state.dyn_active {
+                state.sync_detector(fs);
                 state.dynamics.sync(&input.snap, fs);
-            } else if !state.dynamics.is_inactive() {
-                state.dynamics.clear();
+            } else {
+                state.clear_detector();
+                if !state.dynamics.is_inactive() {
+                    state.dynamics.clear();
+                }
             }
         }
 
@@ -545,6 +583,7 @@ impl LinearEngine {
             self.stages = stages;
             for state in &mut self.states {
                 state.sat.reset_state();
+                state.detector.reset();
             }
         }
         self.latency_samples = plan.latency;
@@ -597,6 +636,7 @@ impl LinearEngine {
                     let post = sat.post;
                     let u = state.sat.pre[ch].process(x, &pre);
                     let conv = stage.conv.process(ch, u);
+                    let u_del = stage.delay_u[ch].process(u);
                     let x_del = stage.delay_x[ch].process(x);
                     let kind = state.core.kind;
                     let static_value = state.core.gain_db;
@@ -605,7 +645,7 @@ impl LinearEngine {
                         Some(bank) => bank.fill_sources(ch, source_delay, &mut src),
                         None => src[SC_SRC_FULL] = full,
                     }
-                    let own = conv * own_tap_scale(kind, static_value);
+                    let own = state.detector.process(ch, u_del) - u_del;
                     let r = state.dynamics.process(ch, &mut src, own);
                     let value_eff = if kind == BandKind::Tilt {
                         effective_tilt_db_oct(static_value, r)
@@ -947,6 +987,54 @@ mod tests {
             out_rms < 0.5 * in_rms,
             "no linear-phase dynamics at 0 dB base gain: out {out_rms:.4}, in {in_rms:.4}"
         );
+    }
+
+    #[test]
+    fn tilt_own_band_dynamics_match_minphase_reference() {
+        let params = DynamicsParams {
+            threshold_db: -24.0,
+            ratio: 4.0,
+            knee_db: 0.0,
+            attack_ms: 0.02,
+            release_ms: 50.0,
+            max_range_db: 36.0,
+            ..DynamicsParams::default()
+        };
+        let amp = 0.5;
+        let n = 12_000;
+        for tilt in [-12.0, -6.0, 6.0, 12.0] {
+            for freq in [3_000.0, 12_000.0] {
+                let core = core_band(BandKind::Tilt, 1_000.0, tilt, eq_core::NEUTRAL_Q, 12.0);
+                let ref_core = CoreBandParams {
+                    gain_db: 6.0,
+                    ..core
+                }
+                .clamped();
+                let ref_design = design_band(&ref_core, FS);
+                let detector_gain = (ref_design.response(freq, FS) - eq_core::C::ONE).norm();
+                let expected =
+                    (1.0 - 1.0 / params.ratio) * (20.0 * (amp * detector_gain).log10() + 24.0);
+
+                let mut inputs = [BandInput::default(); NUM_BANDS];
+                inputs[0] = BandInput {
+                    dyn_on: true,
+                    snap: dyn_snap(true, params),
+                    ..linear_input(core, KernelPreset::Short)
+                };
+                let mut engine = LinearEngine::new(FS);
+                engine.sync(&inputs);
+                for i in 0..n {
+                    let x = amp * (2.0 * PI * freq * i as f64 / FS).sin();
+                    engine.process_sample(0, x, x, None, 0);
+                    engine.process_sample(1, x, x, None, 0);
+                }
+                let got = engine.instance_reduction_db(0, 0).unwrap();
+                assert!(
+                    (got - expected).abs() < 0.2,
+                    "tilt {tilt}, {freq} Hz: reduction {got:.2} dB vs reference {expected:.2} dB"
+                );
+            }
+        }
     }
 
     #[test]

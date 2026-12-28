@@ -13,8 +13,8 @@ mod sidechain;
 pub use band::BandParamSet;
 pub use dynamics::{BandDynSnap, DynSnap, DynStructure, DynamicsParamSet};
 pub use enums::{
-    BandKindParam, DetectorParam, DynamicsModeParam, KernelPresetParam, OversampleParam,
-    PhaseModeParam, SaturationKindParam, ShapeParam, WeightingParam,
+    BandKindParam, ChannelModeParam, DetectorParam, DynamicsModeParam, KernelPresetParam,
+    OversampleParam, PhaseModeParam, SaturationKindParam, ShapeParam, WeightingParam,
 };
 pub use persisted::{DynOrder, Persisted};
 pub use sidechain::{sc_eq_supported, PersistedSidechain, ScEntry, ScSection, ScSourcePreset};

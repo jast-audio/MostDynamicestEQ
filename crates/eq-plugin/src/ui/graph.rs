@@ -15,7 +15,7 @@ use super::theme::{
 };
 use super::widgets::{fill_between, set_f32};
 use super::{EqUi, SidechainEqTarget};
-use crate::params::{PhaseModeParam, NUM_BANDS};
+use crate::params::{ChannelModeParam, PhaseModeParam, NUM_BANDS};
 /// Fraction of the graph height (from the bottom) that acts as the HP/LP hot strip.
 const BOTTOM_STRIP: f32 = 0.2;
 /// Fraction of the graph width on each side that acts as the shelf zone.
@@ -283,6 +283,7 @@ struct BandView {
     /// Switched off, or enabled but bypassed by Solo: excluded from the combined curve and drawn
     /// greyed out.
     inactive: bool,
+    channel: ChannelModeParam,
 }
 
 fn handle_position(core: &CoreBandParams, rect: Rect, range: f32) -> Pos2 {
@@ -558,6 +559,7 @@ impl EqUi {
                 curve,
                 dyn_label,
                 inactive,
+                channel: b.channel(),
             });
         }
 
@@ -777,6 +779,29 @@ impl EqUi {
             } else {
                 HANDLE_RADIUS
             };
+            // Channel-mode marker: painted before the main handle, a small rounded square half
+            // overlapping the handle on the side/component it targets.
+            let marker_fill = if v.inactive {
+                v.color.gamma_multiply(0.5)
+            } else if selected {
+                v.color
+            } else {
+                Color32::from_rgba_unmultiplied(v.color.r(), v.color.g(), v.color.b(), 128)
+            };
+            let marker = |offset: Vec2| {
+                let rect = Rect::from_center_size(v.handle + offset, Vec2::splat(r));
+                painter.rect_filled(rect, 2.0, marker_fill);
+            };
+            match v.channel {
+                ChannelModeParam::Stereo => {}
+                ChannelModeParam::Left => marker(Vec2::new(-r, 0.0)),
+                ChannelModeParam::Right => marker(Vec2::new(r, 0.0)),
+                ChannelModeParam::Mid => marker(Vec2::new(0.0, r)),
+                ChannelModeParam::Side => {
+                    marker(Vec2::new(-r, 0.0));
+                    marker(Vec2::new(r, 0.0));
+                }
+            }
             if v.inactive {
                 painter.circle_filled(
                     v.handle,

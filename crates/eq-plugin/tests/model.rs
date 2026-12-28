@@ -6,9 +6,9 @@ use eq_core::dynamics::{DetectorMode, DynamicsMode, SidechainEqBand, SidechainEq
 use eq_core::params::{GAIN_MAX_DB, TILT_MAX_GAIN_DB};
 use eq_core::{BandKind, NEUTRAL_Q};
 use eq_plugin::{
-    BandKindParam, BandParamSet, DetectorParam, DynamicsModeParam, EqParams, KernelPresetParam,
-    PhaseModeParam, ScEntry, ScSection, WeightingParam, MAX_DYN_INSTANCES, NUM_BANDS, SC_SRC_FULL,
-    SC_SRC_OWN,
+    BandKindParam, BandParamSet, ChannelModeParam, DetectorParam, DynamicsModeParam, EqParams,
+    KernelPresetParam, PhaseModeParam, ScEntry, ScSection, WeightingParam, MAX_DYN_INSTANCES,
+    NUM_BANDS, SC_SRC_FULL, SC_SRC_OWN,
 };
 use nice_plug::prelude::*;
 
@@ -59,6 +59,7 @@ fn param_map_lists_every_band_parameter_with_unique_ids() {
             "band_type",
             "band_order",
             "band_phase",
+            "band_channel",
             "band_kernel",
             "sat_pre_type",
             "sat_post_type",
@@ -105,6 +106,7 @@ fn fresh_instance_has_no_bands_on() {
         assert_eq!(band.mix.value(), 100.0);
         assert!((band.q.value() - NEUTRAL_Q as f32).abs() < 1e-6);
         assert_eq!(band.phase(), PhaseModeParam::Minimum);
+        assert_eq!(band.channel(), ChannelModeParam::Stereo);
         assert_eq!(band.kernel(), KernelPresetParam::Balanced);
         assert_eq!(band.sat_pre_type(), eq_plugin::SaturationKindParam::Off);
         assert_eq!(band.sat_post_type(), eq_plugin::SaturationKindParam::Off);
@@ -165,6 +167,7 @@ fn persisted_mode_settings_survive_state_round_trip() {
     b.set_kind(BandKindParam::HighShelf);
     b.set_order(8);
     b.set_phase(PhaseModeParam::Linear);
+    b.set_channel(ChannelModeParam::Side);
     b.set_kernel(KernelPresetParam::Long);
     b.set_sat_pre_type(SaturationKindParam::Tape);
     b.set_sat_post_type(SaturationKindParam::Tube);
@@ -179,6 +182,7 @@ fn persisted_mode_settings_survive_state_round_trip() {
     assert_eq!(rb.kind(), BandKindParam::HighShelf);
     assert_eq!(rb.order(), 8);
     assert_eq!(rb.phase(), PhaseModeParam::Linear);
+    assert_eq!(rb.channel(), ChannelModeParam::Side);
     assert_eq!(rb.kernel(), KernelPresetParam::Long);
     assert_eq!(rb.sat_pre_type(), SaturationKindParam::Tape);
     assert_eq!(rb.sat_post_type(), SaturationKindParam::Tube);
@@ -280,6 +284,7 @@ fn mode_settings_are_not_host_parameters() {
     for (id, _, _) in &map {
         for needle in [
             "phase",
+            "channel",
             "kernel",
             "sat_pre_type",
             "sat_post_type",
@@ -330,6 +335,7 @@ fn persisted_enum_discriminants_match_all_indices_and_round_trip() {
     }
 
     check!(PhaseModeParam, PhaseModeParam::Minimum);
+    check!(ChannelModeParam, ChannelModeParam::Stereo);
     check!(KernelPresetParam, KernelPresetParam::Balanced);
     check!(SaturationKindParam, SaturationKindParam::Off);
     check!(OversampleParam, OversampleParam::X2);

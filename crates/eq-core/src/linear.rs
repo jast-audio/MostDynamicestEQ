@@ -476,19 +476,27 @@ pub struct StereoConvolver {
     fade_len: usize,
 }
 
-fn stereo_convolvers(kernel: &[f64], hop: usize) -> [FirConvolver; 2] {
-    let c0 = FirConvolver::new(kernel, hop);
-    let c1 = c0.clone();
-    [c0, c1]
+fn stereo_convolvers(kernels: [&[f64]; 2], hop: usize) -> [FirConvolver; 2] {
+    [
+        FirConvolver::new(kernels[0], hop),
+        FirConvolver::new(kernels[1], hop),
+    ]
 }
 
 impl StereoConvolver {
     pub fn new(kernel: &[f64], hop: usize) -> Self {
-        let half = kernel.len().saturating_sub(1) / 2;
+        Self::new_pair([kernel, kernel], hop)
+    }
+
+    /// Stereo convolver with separate kernels per channel (same length/centre).
+    pub fn new_pair(kernels: [&[f64]; 2], hop: usize) -> Self {
+        let half0 = kernels[0].len().saturating_sub(1) / 2;
+        let half1 = kernels[1].len().saturating_sub(1) / 2;
+        assert_eq!(half0, half1, "stereo pair kernels must share a centre");
         Self {
             hop,
-            half,
-            current: stereo_convolvers(kernel, hop),
+            half: half0,
+            current: stereo_convolvers(kernels, hop),
             previous: None,
             fade_pos: [0; 2],
             fade_wait: [0; 2],
@@ -521,20 +529,28 @@ impl StereoConvolver {
     /// same convolution history and crossfade over two hops. Different length: reset both
     /// channels (latency changes anyway).
     pub fn set_kernel(&mut self, kernel: &[f64]) {
-        let half = kernel.len().saturating_sub(1) / 2;
-        if half == self.half {
+        self.set_kernels([kernel, kernel]);
+    }
+
+    /// Replace both channel kernels independently (same length/centre requirement).
+    pub fn set_kernels(&mut self, kernels: [&[f64]; 2]) {
+        let half0 = kernels[0].len().saturating_sub(1) / 2;
+        let half1 = kernels[1].len().saturating_sub(1) / 2;
+        assert_eq!(half0, half1, "stereo pair kernels must share a centre");
+        if half0 == self.half {
             let old = self.current.clone();
-            for c in &mut self.current {
-                c.replace_kernel(kernel);
+            for ch in 0..2 {
+                self.current[ch].replace_kernel(kernels[ch]);
             }
             self.previous = Some(old);
             self.fade_pos = [0; 2];
-            let wait0 = self.current[0].calls_until_kernel_change();
-            let wait1 = self.current[1].calls_until_kernel_change();
-            self.fade_wait = [wait0, wait1];
+            self.fade_wait = [
+                self.current[0].calls_until_kernel_change(),
+                self.current[1].calls_until_kernel_change(),
+            ];
         } else {
-            self.half = half;
-            self.current = stereo_convolvers(kernel, self.hop);
+            self.half = half0;
+            self.current = stereo_convolvers(kernels, self.hop);
             self.previous = None;
             self.fade_pos = [0; 2];
             self.fade_wait = [0; 2];

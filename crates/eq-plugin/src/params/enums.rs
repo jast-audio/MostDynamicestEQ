@@ -115,6 +115,84 @@ impl PhaseModeParam {
 
 #[repr(u32)]
 #[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelModeParam {
+    Stereo,
+    Left,
+    Right,
+    Mid,
+    Side,
+}
+
+impl ChannelModeParam {
+    pub const ALL: [ChannelModeParam; 5] = [
+        ChannelModeParam::Stereo,
+        ChannelModeParam::Left,
+        ChannelModeParam::Right,
+        ChannelModeParam::Mid,
+        ChannelModeParam::Side,
+    ];
+
+    pub fn from_u32(v: u32) -> Self {
+        Self::ALL
+            .get(v as usize)
+            .copied()
+            .unwrap_or(ChannelModeParam::Stereo)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ChannelModeParam::Stereo => "Stereo (L/R)",
+            ChannelModeParam::Left => "Left",
+            ChannelModeParam::Right => "Right",
+            ChannelModeParam::Mid => "Mid",
+            ChannelModeParam::Side => "Side",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            ChannelModeParam::Stereo => "LR",
+            ChannelModeParam::Left => "L",
+            ChannelModeParam::Right => "R",
+            ChannelModeParam::Mid => "M",
+            ChannelModeParam::Side => "S",
+        }
+    }
+
+    pub fn is_mid_side(self) -> bool {
+        matches!(self, ChannelModeParam::Mid | ChannelModeParam::Side)
+    }
+
+    /// Which working-domain channels are processed (index 0/1: L/R or M/S).
+    pub fn active_channels(self) -> [bool; 2] {
+        match self {
+            ChannelModeParam::Stereo => [true, true],
+            ChannelModeParam::Left | ChannelModeParam::Mid => [true, false],
+            ChannelModeParam::Right | ChannelModeParam::Side => [false, true],
+        }
+    }
+
+    /// Transform a stereo pair into the mode's working domain.
+    pub fn to_working(self, l: f64, r: f64) -> (f64, f64) {
+        if self.is_mid_side() {
+            (0.5 * (l + r), 0.5 * (l - r))
+        } else {
+            (l, r)
+        }
+    }
+
+    /// Transform a working-domain pair back to stereo L/R.
+    pub fn from_working(self, a: f64, b: f64) -> (f64, f64) {
+        if self.is_mid_side() {
+            (a + b, a - b)
+        } else {
+            (a, b)
+        }
+    }
+}
+
+#[repr(u32)]
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KernelPresetParam {
     Short,
     Balanced,

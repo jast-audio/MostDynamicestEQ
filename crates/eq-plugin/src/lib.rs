@@ -35,11 +35,11 @@ use dynamics_slot::DynamicsSlot;
 use sidechain::SidechainSourceBank;
 
 pub use params::{
-    sc_band_source, BandDynSnap, BandKindParam, BandParamSet, DetectorParam, DynSnap, DynStructure,
-    DynamicsModeParam, EqParams, KernelPresetParam, OversampleParam, PhaseModeParam,
-    SaturationKindParam, ScEntry, ScSection, ScSourcePreset, ShapeParam, WeightingParam,
-    MAX_DYN_INSTANCES, NUM_BANDS, NUM_SC_SOURCES, SC_BAND_BASE, SC_SRC_EXT, SC_SRC_FULL,
-    SC_SRC_OWN,
+    sc_band_source, BandDynSnap, BandKindParam, BandParamSet, ChannelModeParam, DetectorParam,
+    DynSnap, DynStructure, DynamicsModeParam, EqParams, KernelPresetParam, OversampleParam,
+    PhaseModeParam, SaturationKindParam, ScEntry, ScSection, ScSourcePreset, ShapeParam,
+    WeightingParam, MAX_DYN_INSTANCES, NUM_BANDS, NUM_SC_SOURCES, SC_BAND_BASE, SC_SRC_EXT,
+    SC_SRC_FULL, SC_SRC_OWN,
 };
 
 use linear_phase::{snapshot_latency, BandInput, LinearEngine, SatBandSnap, SatSlots};
@@ -66,6 +66,8 @@ struct BandSlot {
     dry_delay: Option<[DelayLine; 2]>,
     dry_delay_len: usize,
     sat_enabled: bool,
+    /// Channel routing mode (working domain and processed components).
+    channel: ChannelModeParam,
 }
 
 impl BandSlot {
@@ -84,6 +86,39 @@ impl BandSlot {
             dry_delay: None,
             dry_delay_len: 0,
             sat_enabled: false,
+            channel: ChannelModeParam::Stereo,
+        }
+    }
+
+    /// Switch the channel mode, resetting runtime state when the working domain or target set
+    /// changes so filter/dynamics/saturation states never carry across domains.
+    fn set_channel_mode(&mut self, mode: ChannelModeParam) {
+        if self.channel == mode {
+            return;
+        }
+        self.channel = mode;
+        self.processor.reset();
+        self.detector.reset();
+        self.dynamics.reset();
+        if let Some(filters) = &mut self.gain_filter {
+            for f in filters {
+                f.reset();
+            }
+        }
+        self.sat.reset_state();
+        if let Some(delay) = &mut self.dry_delay {
+            for d in delay {
+                d.reset();
+            }
+        }
+    }
+
+    /// Delay a bypassed working channel by the band's latency contribution.
+    #[inline]
+    fn delay_only(&mut self, ch: usize, x: f64) -> f64 {
+        match &mut self.dry_delay {
+            Some(delay) => delay[ch & 1].process(x),
+            None => x,
         }
     }
 
@@ -183,6 +218,24 @@ impl BandSlot {
         self.finish_sample(ch, dry, filtered - u, sat, mix)
     }
 
+    /// Process one stereo frame of a static minimum-phase band in the band's channel mode.
+    #[inline]
+    fn process_static_frame(&mut self, l: f64, r: f64, sat: &SatBandSnap, mix: f64) -> (f64, f64) {
+        let (a, b) = self.channel.to_working(l, r);
+        let active = self.channel.active_channels();
+        let out_a = if active[0] {
+            self.process_static_sample(0, a, sat, mix)
+        } else {
+            self.delay_only(0, a)
+        };
+        let out_b = if active[1] {
+            self.process_static_sample(1, b, sat, mix)
+        } else {
+            self.delay_only(1, b)
+        };
+        self.channel.from_working(out_a, out_b)
+    }
+
     /// Mix a band's dry signal (delayed to match the oversampling latency) with its effect
     /// signal and post-saturation.
     #[inline]
@@ -230,6 +283,35 @@ impl BandSlot {
             None => u,
         };
         self.finish_sample(ch, dry, filtered - u, sat, mix)
+    }
+
+    /// Process one stereo frame of a dynamic minimum-phase gain band in the band's channel mode.
+    /// `sources` are already transformed into the working domain per working channel.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn process_dynamic_frame(
+        &mut self,
+        l: f64,
+        r: f64,
+        sources: &mut [[f64; NUM_SC_SOURCES]; 2],
+        sat: &SatBandSnap,
+        kind: BandKind,
+        static_value: f64,
+        mix: f64,
+    ) -> (f64, f64) {
+        let (a, b) = self.channel.to_working(l, r);
+        let active = self.channel.active_channels();
+        let out_a = if active[0] {
+            self.process_dynamic_sample(0, a, &mut sources[0], sat, kind, static_value, mix)
+        } else {
+            self.delay_only(0, a)
+        };
+        let out_b = if active[1] {
+            self.process_dynamic_sample(1, b, &mut sources[1], sat, kind, static_value, mix)
+        } else {
+            self.delay_only(1, b)
+        };
+        self.channel.from_working(out_a, out_b)
     }
 
     /// Bring the dynamics instances in line with the current controls. Returns whether the band's
@@ -455,6 +537,7 @@ impl EqPlugin {
             let core = input.core;
             prefix_latency[i] = min_phase_latency;
             let slot = &mut self.bands[i];
+            slot.set_channel_mode(input.channel);
             if enabled && input.phase == PhaseMode::Linear {
                 // Linear-phase bands are handled by the FIR engine below, never by the IIR slot.
                 slot.sync(false, &core, fs);
@@ -500,11 +583,11 @@ impl EqPlugin {
                 let b = &self.params.bands[band as usize];
                 let core = b.to_core();
                 (b.is_enabled() && core.kind != BandKind::Tilt)
-                    .then(|| (core, b.phase().to_core(), b.kernel().to_core()))
+                    .then(|| (core, b.phase().to_core(), b.kernel().to_core(), b.channel()))
             }
             _ => None,
         };
-        let Some((core, phase, kernel)) = audition else {
+        let Some((core, phase, kernel, channel)) = audition else {
             self.audition_delay.deactivate();
             return None;
         };
@@ -561,10 +644,11 @@ impl EqPlugin {
         match phase {
             PhaseMode::Minimum => {
                 if let Some((_, proc_)) = self.audition_iir.as_mut() {
-                    render_filter(
+                    render_filter_mode(
                         channels,
                         num_channels,
                         samples,
+                        channel,
                         |ch, x| proc_.process(ch, x),
                         delay,
                     );
@@ -572,10 +656,11 @@ impl EqPlugin {
             }
             PhaseMode::Linear => {
                 if let Some((_, _, conv)) = self.audition_fir.as_mut() {
-                    render_filter(
+                    render_filter_mode(
                         channels,
                         num_channels,
                         samples,
+                        channel,
                         |ch, x| conv.process(ch, x),
                         delay,
                     );
@@ -628,6 +713,7 @@ impl EqPlugin {
                 phase: b.phase().to_core(),
                 kernel: b.kernel().to_core(),
                 core,
+                channel: b.channel(),
                 dyn_on,
                 snap,
                 sat: SatBandSnap {
@@ -845,10 +931,11 @@ impl Plugin for EqPlugin {
         let has_right = num_channels >= 2;
         for si in 0..samples {
             let full_l = channels[0][si] as f64;
+            // Mono hosts are presented as duplicated L/R; only channel 0 is written back.
             let full_r = if has_right {
                 channels[1][si] as f64
             } else {
-                0.0
+                full_l
             };
             let (ext_l, ext_r) = if any_dynamic {
                 if let Some(ref chs) = aux_channels {
@@ -868,19 +955,15 @@ impl Plugin for EqPlugin {
             };
             if any_dynamic {
                 self.sources.push_sample(0, full_l, ext_l);
-                if has_right {
-                    self.sources.push_sample(1, full_r, ext_r);
-                }
+                self.sources.push_sample(1, full_r, ext_r);
             }
-            let dry_delayed_l = if delta_on {
-                self.delta_delay.process(0, full_l)
+            let (dry_delayed_l, dry_delayed_r) = if delta_on {
+                (
+                    self.delta_delay.process(0, full_l),
+                    self.delta_delay.process(1, full_r),
+                )
             } else {
-                0.0
-            };
-            let dry_delayed_r = if has_right && delta_on {
-                self.delta_delay.process(1, full_r)
-            } else {
-                0.0
+                (0.0, 0.0)
             };
             let mut x_l = full_l;
             let mut x_r = full_r;
@@ -888,46 +971,33 @@ impl Plugin for EqPlugin {
                 match run[i] {
                     BandRun::Off => {}
                     BandRun::Static => {
-                        x_l = self.bands[i].process_static_sample(
-                            0,
+                        let (nl, nr) = self.bands[i].process_static_frame(
                             x_l,
+                            x_r,
                             &inputs[i].sat,
                             inputs[i].mix,
                         );
-                        if has_right {
-                            x_r = self.bands[i].process_static_sample(
-                                1,
-                                x_r,
-                                &inputs[i].sat,
-                                inputs[i].mix,
-                            );
-                        }
+                        x_l = nl;
+                        x_r = nr;
                     }
                     BandRun::Dynamic { kind, static_value } => {
-                        let mut src = [0.0; NUM_SC_SOURCES];
-                        self.sources.fill_sources(0, prefix_latency[i], &mut src);
-                        x_l = self.bands[i].process_dynamic_sample(
-                            0,
+                        let mut src = [[0.0; NUM_SC_SOURCES]; 2];
+                        self.sources.fill_mode_sources(
+                            inputs[i].channel,
+                            prefix_latency[i],
+                            &mut src,
+                        );
+                        let (nl, nr) = self.bands[i].process_dynamic_frame(
                             x_l,
+                            x_r,
                             &mut src,
                             &inputs[i].sat,
                             kind,
                             static_value,
                             inputs[i].mix,
                         );
-                        if has_right {
-                            let mut src = [0.0; NUM_SC_SOURCES];
-                            self.sources.fill_sources(1, prefix_latency[i], &mut src);
-                            x_r = self.bands[i].process_dynamic_sample(
-                                1,
-                                x_r,
-                                &mut src,
-                                &inputs[i].sat,
-                                kind,
-                                static_value,
-                                inputs[i].mix,
-                            );
-                        }
+                        x_l = nl;
+                        x_r = nr;
                     }
                 }
             }
@@ -937,39 +1007,29 @@ impl Plugin for EqPlugin {
                 } else {
                     full_l
                 };
-                x_l = self.linear.process_sample(
-                    0,
+                let lin_full_r = if min_phase_latency > 0 {
+                    self.sources.full_sample(1, min_phase_latency)
+                } else {
+                    full_r
+                };
+                let (nl, nr) = self.linear.process_frame(
                     x_l,
+                    x_r,
                     lin_full_l,
+                    lin_full_r,
                     Some(&self.sources),
                     min_phase_latency,
                 );
-                if has_right {
-                    let lin_full_r = if min_phase_latency > 0 {
-                        self.sources.full_sample(1, min_phase_latency)
-                    } else {
-                        full_r
-                    };
-                    x_r = self.linear.process_sample(
-                        1,
-                        x_r,
-                        lin_full_r,
-                        Some(&self.sources),
-                        min_phase_latency,
-                    );
-                }
+                x_l = nl;
+                x_r = nr;
             }
             if extra_delay > 0 {
                 x_l = self.solo_delay.process(0, x_l);
-                if has_right {
-                    x_r = self.solo_delay.process(1, x_r);
-                }
+                x_r = self.solo_delay.process(1, x_r);
             }
             if delta_on {
                 x_l -= dry_delayed_l;
-                if has_right {
-                    x_r -= dry_delayed_r;
-                }
+                x_r -= dry_delayed_r;
             }
             channels[0][si] = x_l as f32;
             if has_right {
@@ -977,9 +1037,7 @@ impl Plugin for EqPlugin {
             }
             if any_dynamic {
                 self.sources.advance(0);
-                if has_right {
-                    self.sources.advance(1);
-                }
+                self.sources.advance(1);
             }
         }
 
@@ -991,19 +1049,33 @@ impl Plugin for EqPlugin {
     }
 }
 
-/// Run a mono per-sample filter over the (up to two) channels, then the audition output delay.
-fn render_filter(
+/// Run a per-sample stereo filter in the band's channel mode over the (up to two) channels.
+/// Channels/components not targeted by the mode are muted; then the audition output delay runs.
+fn render_filter_mode(
     channels: &mut [&mut [f32]],
     num_channels: usize,
     samples: usize,
+    mode: ChannelModeParam,
     mut process: impl FnMut(usize, f64) -> f64,
     delay: &mut DelayRing,
 ) {
-    for (ch, channel) in channels[..num_channels].iter_mut().enumerate() {
-        let data: &mut [f32] = &mut channel[..samples];
-        for s in data.iter_mut() {
-            let y = process(ch & 1, *s as f64);
-            *s = delay.process(ch, y) as f32;
+    let has_right = num_channels >= 2;
+    let active = mode.active_channels();
+    for si in 0..samples {
+        let l = channels[0][si] as f64;
+        let r = if has_right { channels[1][si] as f64 } else { l };
+        let (w0, w1) = mode.to_working(l, r);
+        let w = [w0, w1];
+        let out = [
+            if active[0] { process(0, w[0]) } else { 0.0 },
+            if active[1] { process(1, w[1]) } else { 0.0 },
+        ];
+        let (ol, or) = mode.from_working(out[0], out[1]);
+        let dl = delay.process(0, ol);
+        let dr = delay.process(1, or);
+        channels[0][si] = dl as f32;
+        if has_right {
+            channels[1][si] = dr as f32;
         }
     }
 }
@@ -1074,6 +1146,7 @@ pub(crate) mod test_util {
             phase: PhaseMode::Minimum,
             kernel: KernelPreset::Balanced,
             core,
+            channel: ChannelModeParam::Stereo,
             dyn_on: false,
             snap: BandDynSnap::default(),
             sat: SatBandSnap::default(),
@@ -1302,6 +1375,122 @@ mod tests {
             assert!((y_full - y_clean).abs() < 1e-12);
             assert!((y_half - (x + 0.5 * (y_full - x))).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn static_minphase_channel_modes_route_the_filter_to_the_targeted_component() {
+        let fs = 48_000.0;
+        let core = core_band(BandKind::Bell, 1000.0, 12.0, eq_core::NEUTRAL_Q, 12.0);
+        let sat = SatBandSnap::default();
+        let gain = 10f64.powf(12.0 / 20.0);
+
+        let mut left = BandSlot::new();
+        left.set_channel_mode(ChannelModeParam::Left);
+        assert!(left.sync(true, &core, fs));
+        let mut right = BandSlot::new();
+        right.set_channel_mode(ChannelModeParam::Right);
+        assert!(right.sync(true, &core, fs));
+        let mut mid = BandSlot::new();
+        mid.set_channel_mode(ChannelModeParam::Mid);
+        assert!(mid.sync(true, &core, fs));
+        let mut side = BandSlot::new();
+        side.set_channel_mode(ChannelModeParam::Side);
+        assert!(side.sync(true, &core, fs));
+
+        let n = 4800;
+        let samples: Vec<(f64, f64)> = (0..n)
+            .map(|i| {
+                let x = (2.0 * PI * 1000.0 * i as f64 / fs).sin();
+                (0.5 * x, -0.2 * x)
+            })
+            .collect();
+        for i in 0..n {
+            let (l, r) = samples[i];
+            let (yl, yr) = left.process_static_frame(l, r, &sat, 1.0);
+            assert_eq!(yr, r, "Left must leave R untouched at sample {i}");
+            let (yl_r, yr_r) = right.process_static_frame(l, r, &sat, 1.0);
+            assert_eq!(yl_r, l, "Right must leave L untouched at sample {i}");
+            if i > 100 {
+                assert_ne!(yl, l);
+                assert_ne!(yr_r, r);
+            }
+
+            let (m, s) = (0.5 * (l + r), 0.5 * (l - r));
+            let (yml, ymr) = mid.process_static_frame(l, r, &sat, 1.0);
+            let (o_m, o_s) = (0.5 * (yml + ymr), 0.5 * (yml - ymr));
+            assert!((o_s - s).abs() < 1e-12, "Mid must preserve S at sample {i}");
+            if i > 1500 {
+                // Steady state: M is scaled by the bell gain at 1 kHz.
+                let expected_m = gain * m;
+                assert!(
+                    (o_m - expected_m).abs() < 5e-3,
+                    "Mid gain mismatch at {i}: {o_m} vs {expected_m}"
+                );
+            }
+
+            let (ysl, ysr) = side.process_static_frame(l, r, &sat, 1.0);
+            let (s_m, s_out) = (0.5 * (ysl + ysr), 0.5 * (ysl - ysr));
+            assert!(
+                (s_m - m).abs() < 1e-12,
+                "Side must preserve M at sample {i}"
+            );
+            if i > 1500 {
+                let expected_s = gain * s;
+                assert!(
+                    (s_out - expected_s).abs() < 5e-3,
+                    "Side gain mismatch at {i}: {s_out} vs {expected_s}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_minphase_channel_mode_processes_only_the_target_component() {
+        let fs = 48_000.0;
+        let core = core_band(BandKind::Bell, 1000.0, 0.0, eq_core::NEUTRAL_Q, 12.0);
+        let params = DynamicsParams {
+            threshold_db: -60.0,
+            ratio: 8.0,
+            knee_db: 0.0,
+            attack_ms: 1.0,
+            release_ms: 20.0,
+            max_range_db: 12.0,
+            ..DynamicsParams::default()
+        };
+        let mut snap = DynSnap {
+            on: true,
+            params,
+            ..DynSnap::default()
+        };
+        snap.add[0].detector = params::DetectorParam::Peak;
+        snap.add[1] = params::ScEntry::empty();
+        let snap = single_dyn_snap(snap);
+        let mut slot = BandSlot::new();
+        slot.set_channel_mode(ChannelModeParam::Mid);
+        assert!(slot.sync(true, &core, fs));
+        assert!(slot.sync_dynamics(true, &snap, &core, fs));
+        let sat = SatBandSnap::default();
+        let mut last = (0.0, 0.0);
+        for i in 0..8820 {
+            let x = 0.5 * (2.0 * PI * 1000.0 * i as f64 / fs).sin();
+            // Left-only dry input: M = x/2, S = x/2.
+            let mut src = [[0.0; NUM_SC_SOURCES]; 2];
+            src[0][params::SC_SRC_FULL] = 0.5 * x;
+            src[1][params::SC_SRC_FULL] = 0.5 * x;
+            last = slot.process_dynamic_frame(x, 0.0, &mut src, &sat, core.kind, core.gain_db, 1.0);
+        }
+        let (m_out, s_out) = (0.5 * (last.0 + last.1), 0.5 * (last.0 - last.1));
+        // Side is untouched: S = x/2 at the last sample.
+        let x_last = 0.5 * (2.0 * PI * 1000.0 * 8819.0 / fs).sin();
+        assert!(
+            (s_out - 0.5 * x_last).abs() < 1e-12,
+            "Mid-mode dynamics must leave S untouched: {s_out} vs {}",
+            0.5 * x_last
+        );
+        assert!(
+            m_out.abs() < 0.25 * x_last.abs(),
+            "Mid component should be compressed: {m_out}"
+        );
     }
 
     #[test]

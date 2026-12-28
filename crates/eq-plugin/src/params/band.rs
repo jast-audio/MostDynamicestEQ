@@ -8,8 +8,9 @@ use eq_core::{BandParams as CoreBandParams, NEUTRAL_Q};
 use nice_plug::prelude::*;
 
 use super::{
-    BandDynSnap, BandKindParam, DynOrder, DynSnap, DynamicsParamSet, KernelPresetParam,
-    OversampleParam, Persisted, PhaseModeParam, SaturationKindParam, MAX_DYN_INSTANCES, NUM_BANDS,
+    BandDynSnap, BandKindParam, ChannelModeParam, DynOrder, DynSnap, DynamicsParamSet,
+    KernelPresetParam, OversampleParam, Persisted, PhaseModeParam, SaturationKindParam,
+    MAX_DYN_INSTANCES, NUM_BANDS,
 };
 
 /// Parameters of one band: filter section, saturation and fixed dynamics instance slots.
@@ -38,6 +39,9 @@ pub struct BandParamSet {
     /// `PhaseModeParam` discriminant.
     #[persist = "phase"]
     phase: Persisted<PhaseModeParam>,
+    /// `ChannelModeParam` discriminant.
+    #[persist = "channel"]
+    channel: Persisted<ChannelModeParam>,
     /// `KernelPresetParam` discriminant.
     #[persist = "kernel"]
     kernel: Persisted<KernelPresetParam>,
@@ -129,6 +133,7 @@ impl BandParamSet {
             .with_step_size(0.001),
             order_state: Persisted::new(1),
             phase: Persisted::new(PhaseModeParam::Minimum),
+            channel: Persisted::new(ChannelModeParam::Stereo),
             kernel: Persisted::new(KernelPresetParam::Balanced),
             sat_pre_kind: Persisted::new(SaturationKindParam::Off),
             sat_post_kind: Persisted::new(SaturationKindParam::Off),
@@ -236,6 +241,12 @@ impl BandParamSet {
     }
     pub fn set_phase(&self, v: PhaseModeParam) {
         self.phase.set(v);
+    }
+    pub fn channel(&self) -> ChannelModeParam {
+        self.channel.get()
+    }
+    pub fn set_channel(&self, v: ChannelModeParam) {
+        self.channel.set(v);
     }
     pub fn kernel(&self) -> KernelPresetParam {
         self.kernel.get()

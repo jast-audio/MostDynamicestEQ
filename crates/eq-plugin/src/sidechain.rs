@@ -14,7 +14,9 @@ use eq_core::{
 };
 
 use crate::linear_phase::BandInput;
-use crate::params::{NUM_BANDS, NUM_SC_SOURCES, SC_BAND_BASE, SC_SRC_EXT, SC_SRC_FULL, SC_SRC_OWN};
+use crate::params::{
+    ChannelModeParam, NUM_BANDS, NUM_SC_SOURCES, SC_BAND_BASE, SC_SRC_EXT, SC_SRC_FULL, SC_SRC_OWN,
+};
 
 /// Per-channel source history ring length. Covers worst-case upstream saturation latency.
 pub const SOURCE_HIST_LEN: usize = 4096;
@@ -217,6 +219,29 @@ impl SidechainSourceBank {
                         self.band_hist[(ch * NUM_BANDS + b) * SOURCE_HIST_LEN + i];
                 }
             }
+        }
+    }
+
+    /// Read the canonical source samples for a band's channel mode at `delay`, expressed in the
+    /// mode's working domain (L/R or M/S).
+    pub fn fill_mode_sources(
+        &self,
+        mode: ChannelModeParam,
+        delay: usize,
+        out: &mut [[f64; NUM_SC_SOURCES]; 2],
+    ) {
+        let mut l = [0.0; NUM_SC_SOURCES];
+        let mut r = [0.0; NUM_SC_SOURCES];
+        self.fill_sources(0, delay, &mut l);
+        self.fill_sources(1, delay, &mut r);
+        if mode.is_mid_side() {
+            for k in 0..NUM_SC_SOURCES {
+                out[0][k] = 0.5 * (l[k] + r[k]);
+                out[1][k] = 0.5 * (l[k] - r[k]);
+            }
+        } else {
+            out[0] = l;
+            out[1] = r;
         }
     }
 

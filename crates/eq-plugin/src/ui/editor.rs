@@ -22,10 +22,11 @@ use super::widgets::{
 };
 use super::{EqUi, SettingsTab, SidechainEqTarget};
 use crate::params::{
-    sc_band_source, sc_eq_supported, BandKindParam, BandParamSet, DetectorParam, DynamicsModeParam,
-    DynamicsParamSet, KernelPresetParam, OversampleParam, PhaseModeParam, SaturationKindParam,
-    ScEntry, ScSection, ScSourcePreset, ShapeParam, WeightingParam, MAX_DYN_INSTANCES, NUM_BANDS,
-    NUM_SC_SOURCES, SC_BAND_BASE, SC_SRC_EXT, SC_SRC_FULL, SC_SRC_OWN,
+    sc_band_source, sc_eq_supported, BandKindParam, BandParamSet, ChannelModeParam, DetectorParam,
+    DynamicsModeParam, DynamicsParamSet, KernelPresetParam, OversampleParam, PhaseModeParam,
+    SaturationKindParam, ScEntry, ScSection, ScSourcePreset, ShapeParam, WeightingParam,
+    MAX_DYN_INSTANCES, NUM_BANDS, NUM_SC_SOURCES, SC_BAND_BASE, SC_SRC_EXT, SC_SRC_FULL,
+    SC_SRC_OWN,
 };
 
 fn sat_summary(b: &BandParamSet, pre: bool) -> String {
@@ -528,6 +529,16 @@ impl EqUi {
         let options = core_kind.slope_options();
         if let Some(chosen) = slope_row(ui, "band_slope", &options, b.to_core().slope_db_oct) {
             b.set_order(slope_to_order(chosen) as i32);
+        }
+
+        // --- Channel ------------------------------------------------------------------------
+        let channel_options = choices(
+            ChannelModeParam::ALL,
+            ChannelModeParam::short_label,
+            ChannelModeParam::label,
+        );
+        if let Some(mode) = choice_row(ui, "Channel", b.channel(), &channel_options) {
+            b.set_channel(mode);
         }
 
         // --- Phase --------------------------------------------------------------------------

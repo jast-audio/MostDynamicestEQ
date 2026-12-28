@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use nice_plug::params::persist::PersistentField;
 
 use super::{
-    BandKindParam, KernelPresetParam, OversampleParam, PhaseModeParam, SaturationKindParam,
-    MAX_DYN_INSTANCES,
+    BandKindParam, ChannelModeParam, KernelPresetParam, OversampleParam, PhaseModeParam,
+    SaturationKindParam, MAX_DYN_INSTANCES,
 };
 
 /// Value type of a [`Persisted`] field: a small enum, bool or integer stored as an
@@ -74,6 +74,7 @@ macro_rules! impl_persisted_enum {
 }
 
 impl_persisted_enum!(PhaseModeParam);
+impl_persisted_enum!(ChannelModeParam);
 impl_persisted_enum!(KernelPresetParam);
 impl_persisted_enum!(SaturationKindParam);
 impl_persisted_enum!(OversampleParam);

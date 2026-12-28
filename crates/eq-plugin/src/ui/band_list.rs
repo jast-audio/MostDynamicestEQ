@@ -7,7 +7,7 @@ use nice_plug::context::gui::ParamSetter;
 use super::theme::{band_color, COL_TEXT};
 use super::widgets::fmt_freq;
 use super::EqUi;
-use crate::params::NUM_BANDS;
+use crate::params::{ChannelModeParam, NUM_BANDS};
 
 impl EqUi {
     pub(super) fn draw_band_list(&mut self, ui: &mut egui::Ui, setter: &ParamSetter) {
@@ -79,10 +79,16 @@ impl EqUi {
                 font.clone(),
                 text_color,
             );
+            let mode = b.channel();
+            let kind_label = if mode == ChannelModeParam::Stereo {
+                core.kind.label().to_owned()
+            } else {
+                format!("{} ({})", core.kind.label(), mode.short_label())
+            };
             painter.text(
                 Pos2::new(rect.left() + 26.0, y),
                 Align2::LEFT_CENTER,
-                core.kind.label(),
+                kind_label,
                 font.clone(),
                 text_color,
             );

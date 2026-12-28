@@ -18,7 +18,9 @@
 //! one; layout/latency changes rebuild the stage chain.
 
 use eq_core::dynamics::{effective_tilt_db_oct, effective_value_db};
-use eq_core::linear::{design_magnitude_fir, gain_control_unit, DelayLine, StereoConvolver, HOP};
+use eq_core::linear::{
+    design_magnitude_fir, design_zero_phase_fir, gain_control_unit, DelayLine, StereoConvolver, HOP,
+};
 use eq_core::params::{
     BandKind, BandParams as CoreBandParams, KernelPreset, PhaseMode, GAIN_MAX_DB,
 };
@@ -26,7 +28,7 @@ use eq_core::saturate::{Saturator, SaturatorParams};
 use eq_core::{design_band, dry_effect_sum, BandDesign, BandProcessor};
 
 use crate::dynamics_slot::DynamicsSlot;
-use crate::params::{BandDynSnap, NUM_BANDS, NUM_SC_SOURCES, SC_SRC_FULL};
+use crate::params::{BandDynSnap, ChannelModeParam, NUM_BANDS, NUM_SC_SOURCES, SC_SRC_FULL};
 use crate::sidechain::SidechainSourceBank;
 
 /// Per-band saturation snapshot (pre-filter and post-filter slots).
@@ -114,6 +116,7 @@ pub struct BandInput {
     pub phase: PhaseMode,
     pub kernel: KernelPreset,
     pub core: CoreBandParams,
+    pub channel: ChannelModeParam,
     pub dyn_on: bool,
     pub snap: BandDynSnap,
     pub sat: SatBandSnap,
@@ -127,6 +130,7 @@ impl Default for BandInput {
             phase: PhaseMode::Minimum,
             kernel: KernelPreset::Balanced,
             core: CoreBandParams::new(BandKind::Bell, 1000.0),
+            channel: ChannelModeParam::Stereo,
             dyn_on: false,
             snap: BandDynSnap::default(),
             sat: SatBandSnap::default(),
@@ -151,6 +155,10 @@ pub enum StageKind {
 pub struct StageDesc {
     pub kind: StageKind,
     pub sat_latency: usize,
+    /// Owning band's channel mode (own stages only; shared static stage uses `matrix`).
+    pub channel: ChannelModeParam,
+    /// Static shared stage applies a 2×2 channel-mode matrix instead of a scalar kernel.
+    pub matrix: bool,
 }
 
 /// Stage layout of the linear-phase section for one block, derived purely from the band inputs.
@@ -177,6 +185,8 @@ impl Default for StagePlan {
             stages: [StageDesc {
                 kind: StageKind::Static,
                 sat_latency: 0,
+                channel: ChannelModeParam::Stereo,
+                matrix: false,
             }; NUM_BANDS],
             len: 0,
             global_half: 0,
@@ -218,6 +228,8 @@ pub fn plan_stages(inputs: &[BandInput; NUM_BANDS], fs: f64) -> StagePlan {
     let mut stages = [StageDesc {
         kind: StageKind::Static,
         sat_latency: 0,
+        channel: ChannelModeParam::Stereo,
+        matrix: false,
     }; NUM_BANDS];
     let mut len = 0usize;
     if !any_own_stage
@@ -225,9 +237,14 @@ pub fn plan_stages(inputs: &[BandInput; NUM_BANDS], fs: f64) -> StagePlan {
             .iter()
             .any(|input| is_linear(input) && !is_dynamic(input))
     {
+        let matrix = inputs.iter().any(|input| {
+            is_linear(input) && !is_dynamic(input) && input.channel != ChannelModeParam::Stereo
+        });
         stages[len] = StageDesc {
             kind: StageKind::Static,
             sat_latency: 0,
+            channel: ChannelModeParam::Stereo,
+            matrix,
         };
         len += 1;
     }
@@ -244,12 +261,16 @@ pub fn plan_stages(inputs: &[BandInput; NUM_BANDS], fs: f64) -> StagePlan {
             stages[len] = StageDesc {
                 kind,
                 sat_latency: input.sat.latency_samples(),
+                channel: input.channel,
+                matrix: false,
             };
             len += 1;
         } else if is_dynamic(input) {
             stages[len] = StageDesc {
                 kind: StageKind::Gain(band),
                 sat_latency: 0,
+                channel: input.channel,
+                matrix: false,
             };
             len += 1;
         }
@@ -280,6 +301,7 @@ pub fn snapshot_latency(bands: &[BandInput; NUM_BANDS], fs: f64) -> usize {
 struct LinBandState {
     core: CoreBandParams,
     mix: f64,
+    channel: ChannelModeParam,
     active_linear: bool,
     dyn_active: bool,
     /// One dynamics unit per channel plus its rebuild keys (shared with the min-phase chain).
@@ -297,6 +319,7 @@ impl Default for LinBandState {
         Self {
             core: placeholder,
             mix: 1.0,
+            channel: ChannelModeParam::Stereo,
             active_linear: false,
             dyn_active: false,
             dynamics: DynamicsSlot::new(),
@@ -366,11 +389,17 @@ struct BandKey {
     mix_stage: bool,
     /// Added oversampling latency (base samples) of its active saturators.
     sat_latency: usize,
+    /// Band channel mode (also keys domain/state resets).
+    channel: ChannelModeParam,
 }
 
 struct LinStage {
     kind: StageKind,
     conv: StereoConvolver,
+    /// Second convolver for a 2×2 static matrix stage (`conv` holds LL/LR, this holds RL/RR).
+    conv_matrix: Option<StereoConvolver>,
+    matrix: bool,
+    channel: ChannelModeParam,
     /// Dry input reference, delayed by the full stage latency (`delay_len`).
     delay_x: [DelayLine; 2],
     /// Pre-saturation output (dry/effect subtraction), delayed by the kernel's zero-phase delay.
@@ -382,11 +411,42 @@ struct LinStage {
 }
 
 impl LinStage {
-    fn new(kind: StageKind, kernel: &[f64], base_delay: usize, sat_latency: usize) -> Self {
+    fn new(
+        kind: StageKind,
+        kernel: &[f64],
+        base_delay: usize,
+        sat_latency: usize,
+        channel: ChannelModeParam,
+    ) -> Self {
         let delay_len = base_delay + sat_latency;
         Self {
             kind,
             conv: StereoConvolver::new(kernel, HOP),
+            conv_matrix: None,
+            matrix: false,
+            channel,
+            delay_x: [DelayLine::new(delay_len), DelayLine::new(delay_len)],
+            delay_u: [DelayLine::new(base_delay), DelayLine::new(base_delay)],
+            delay_full: [DelayLine::new(delay_len), DelayLine::new(delay_len)],
+            base_delay,
+            delay_len,
+        }
+    }
+
+    fn new_matrix(
+        kind: StageKind,
+        kernels: &[Vec<f64>; 4],
+        base_delay: usize,
+        sat_latency: usize,
+        channel: ChannelModeParam,
+    ) -> Self {
+        let delay_len = base_delay + sat_latency;
+        Self {
+            kind,
+            conv: StereoConvolver::new_pair([&kernels[0], &kernels[1]], HOP),
+            conv_matrix: Some(StereoConvolver::new_pair([&kernels[2], &kernels[3]], HOP)),
+            matrix: true,
+            channel,
             delay_x: [DelayLine::new(delay_len), DelayLine::new(delay_len)],
             delay_u: [DelayLine::new(base_delay), DelayLine::new(base_delay)],
             delay_full: [DelayLine::new(delay_len), DelayLine::new(delay_len)],
@@ -397,6 +457,9 @@ impl LinStage {
 
     fn reset(&mut self) {
         self.conv.reset();
+        if let Some(conv) = &mut self.conv_matrix {
+            conv.reset();
+        }
         for d in self
             .delay_x
             .iter_mut()
@@ -482,6 +545,12 @@ impl LinearEngine {
             state.active_linear = active_linear;
             state.dyn_active = active_linear && input.dyn_on && input.core.kind.supports_dynamics();
             if active_linear {
+                if state.channel != input.channel {
+                    state.sat.reset_state();
+                    state.detector.reset();
+                    state.dynamics.reset();
+                    state.channel = input.channel;
+                }
                 state.core = input.core;
                 state.mix = input.mix;
             }
@@ -510,6 +579,7 @@ impl LinearEngine {
                     sat_stage: input.sat.is_active(),
                     mix_stage: input.mix < 1.0,
                     sat_latency: input.sat.latency_samples(),
+                    channel: input.channel,
                 });
             }
         }
@@ -538,16 +608,25 @@ impl LinearEngine {
 
         // Shared kernel of the static bands without saturation or non-unity mix, built only
         // when the plan has a `Static` stage (it is the only stage that uses it).
-        let mut static_kernel = if any_own_stage {
+        let static_matrix = plan
+            .stages
+            .first()
+            .is_some_and(|d| d.kind == StageKind::Static && d.matrix);
+        let static_keys: Vec<BandKey> = self
+            .scratch_keys
+            .iter()
+            .copied()
+            .filter(|k| !k.dynamic)
+            .collect();
+        let mut static_kernel = if any_own_stage || plan.len == 0 || static_matrix {
             None
         } else {
-            let static_keys: Vec<BandKey> = self
-                .scratch_keys
-                .iter()
-                .copied()
-                .filter(|k| !k.dynamic)
-                .collect();
             (!static_keys.is_empty()).then(|| build_static_kernel(&static_keys, fs, global_half))
+        };
+        let mut static_matrix_kernels = if static_matrix {
+            Some(build_static_matrix_kernels(&static_keys, fs, global_half))
+        } else {
+            None
         };
         let keys = &self.scratch_keys;
 
@@ -557,28 +636,57 @@ impl LinearEngine {
                 .iter()
                 .zip(plan.stages[..plan.len].iter())
                 .all(|(s, desc)| {
-                    s.kind == desc.kind && s.delay_len == base_delay + desc.sat_latency
+                    s.kind == desc.kind
+                        && s.matrix == desc.matrix
+                        && s.channel == desc.channel
+                        && s.delay_len == base_delay + desc.sat_latency
                 })
             && self.stages.iter().all(|s| s.base_delay == base_delay);
 
         if same_layout {
             // Same stages and latency: update kernels in place with a crossfade.
             for (stage, desc) in self.stages.iter_mut().zip(plan.stages[..plan.len].iter()) {
-                let kernel =
-                    build_stage_kernel(desc.kind, keys, fs, global_half, &mut static_kernel);
-                stage.conv.set_kernel(&kernel);
+                if desc.kind == StageKind::Static && desc.matrix {
+                    let kernels = static_matrix_kernels
+                        .take()
+                        .expect("one matrix static stage");
+                    stage.conv.set_kernels([&kernels[0], &kernels[1]]);
+                    stage
+                        .conv_matrix
+                        .as_mut()
+                        .expect("matrix stage convolver")
+                        .set_kernels([&kernels[2], &kernels[3]]);
+                } else {
+                    let kernel =
+                        build_stage_kernel(desc.kind, keys, fs, global_half, &mut static_kernel);
+                    stage.conv.set_kernel(&kernel);
+                }
             }
         } else {
             let mut stages = Vec::with_capacity(plan.len);
             for desc in &plan.stages[..plan.len] {
-                let kernel =
-                    build_stage_kernel(desc.kind, keys, fs, global_half, &mut static_kernel);
-                stages.push(LinStage::new(
-                    desc.kind,
-                    &kernel,
-                    base_delay,
-                    desc.sat_latency,
-                ));
+                if desc.kind == StageKind::Static && desc.matrix {
+                    let kernels = static_matrix_kernels
+                        .take()
+                        .expect("one matrix static stage");
+                    stages.push(LinStage::new_matrix(
+                        desc.kind,
+                        &kernels,
+                        base_delay,
+                        desc.sat_latency,
+                        desc.channel,
+                    ));
+                } else {
+                    let kernel =
+                        build_stage_kernel(desc.kind, keys, fs, global_half, &mut static_kernel);
+                    stages.push(LinStage::new(
+                        desc.kind,
+                        &kernel,
+                        base_delay,
+                        desc.sat_latency,
+                        desc.channel,
+                    ));
+                }
             }
             self.stages = stages;
             for state in &mut self.states {
@@ -589,75 +697,127 @@ impl LinearEngine {
         self.latency_samples = plan.latency;
     }
 
-    /// Process one sample through the linear-phase section. `x` is the output of the
-    /// minimum-phase chain; `full` is the plugin input sample for the fullband detector source.
-    /// The returned sample is delayed by `latency_samples()`.
+    /// Process one stereo frame through the linear-phase section. `l`/`r` are the output of the
+    /// minimum-phase chain; `full_l`/`full_r` are the plugin input samples for the fullband
+    /// detector source. The returned pair is delayed by `latency_samples()`.
     #[inline]
-    pub fn process_sample(
+    pub fn process_frame(
         &mut self,
-        ch: usize,
-        mut x: f64,
-        mut full: f64,
+        mut l: f64,
+        mut r: f64,
+        mut full_l: f64,
+        mut full_r: f64,
         bank: Option<&SidechainSourceBank>,
         mut source_delay: usize,
-    ) -> f64 {
-        let ch = ch & 1;
+    ) -> (f64, f64) {
         let states = &mut self.states;
         for stage in &mut self.stages {
             // Every stage delays the fullband source by its output latency so downstream
             // detectors stay aligned with the delayed audio timeline.
-            full = stage.delay_full[ch].process(full);
+            full_l = stage.delay_full[0].process(full_l);
+            full_r = stage.delay_full[1].process(full_r);
             source_delay += stage.delay_len;
             match stage.kind {
                 StageKind::Static => {
-                    x = stage.conv.process(ch, x);
+                    if stage.matrix {
+                        let conv = &mut stage.conv;
+                        let conv_matrix = stage
+                            .conv_matrix
+                            .as_mut()
+                            .expect("matrix static stage has a second convolver");
+                        let ll = conv.process(0, l);
+                        let lr = conv.process(1, r);
+                        let rl = conv_matrix.process(0, l);
+                        let rr = conv_matrix.process(1, r);
+                        l = ll + lr;
+                        r = rl + rr;
+                    } else {
+                        l = stage.conv.process(0, l);
+                        r = stage.conv.process(1, r);
+                    }
                 }
                 StageKind::StaticBand(band) => {
                     let state = &mut states[band];
                     let sat = state.sat.current();
-                    let pre = sat.pre;
-                    let post = sat.post;
-                    let u = state.sat.pre[ch].process(x, &pre);
-                    let conv = stage.conv.process(ch, u);
-                    let u_del = stage.delay_u[ch].process(u);
-                    let x_del = stage.delay_x[ch].process(x);
-                    x = dry_effect_sum(
-                        x_del,
-                        conv - u_del,
-                        state.mix,
-                        &mut state.sat.post[ch],
-                        &post,
-                    );
+                    let mode = state.channel;
+                    let active = mode.active_channels();
+                    let (w0, w1) = mode.to_working(l, r);
+                    let w = [w0, w1];
+                    let x_del = [stage.delay_x[0].process(w0), stage.delay_x[1].process(w1)];
+                    let mut out = x_del;
+                    for ch in 0..2 {
+                        if !active[ch] {
+                            continue;
+                        }
+                        let u = state.sat.pre[ch].process(w[ch], &sat.pre);
+                        let conv = stage.conv.process(ch, u);
+                        let u_del = stage.delay_u[ch].process(u);
+                        out[ch] = dry_effect_sum(
+                            x_del[ch],
+                            conv - u_del,
+                            state.mix,
+                            &mut state.sat.post[ch],
+                            &sat.post,
+                        );
+                    }
+                    let (nl, nr) = mode.from_working(out[0], out[1]);
+                    l = nl;
+                    r = nr;
                 }
                 StageKind::Gain(band) => {
                     let state = &mut states[band];
                     let sat = state.sat.current();
-                    let pre = sat.pre;
-                    let post = sat.post;
-                    let u = state.sat.pre[ch].process(x, &pre);
-                    let conv = stage.conv.process(ch, u);
-                    let u_del = stage.delay_u[ch].process(u);
-                    let x_del = stage.delay_x[ch].process(x);
+                    let mode = state.channel;
+                    let active = mode.active_channels();
+                    let mut src = [[0.0; NUM_SC_SOURCES]; 2];
+                    match bank {
+                        Some(bank) => bank.fill_mode_sources(mode, source_delay, &mut src),
+                        None => {
+                            if mode.is_mid_side() {
+                                src[0][SC_SRC_FULL] = 0.5 * (full_l + full_r);
+                                src[1][SC_SRC_FULL] = 0.5 * (full_l - full_r);
+                            } else {
+                                src[0][SC_SRC_FULL] = full_l;
+                                src[1][SC_SRC_FULL] = full_r;
+                            }
+                        }
+                    }
+                    let (w0, w1) = mode.to_working(l, r);
+                    let w = [w0, w1];
+                    let x_del = [stage.delay_x[0].process(w0), stage.delay_x[1].process(w1)];
+                    let mut out = x_del;
                     let kind = state.core.kind;
                     let static_value = state.core.gain_db;
-                    let mut src = [0.0; NUM_SC_SOURCES];
-                    match bank {
-                        Some(bank) => bank.fill_sources(ch, source_delay, &mut src),
-                        None => src[SC_SRC_FULL] = full,
+                    for ch in 0..2 {
+                        if !active[ch] {
+                            continue;
+                        }
+                        let u = state.sat.pre[ch].process(w[ch], &sat.pre);
+                        let conv = stage.conv.process(ch, u);
+                        let u_del = stage.delay_u[ch].process(u);
+                        let own = state.detector.process(ch, u_del) - u_del;
+                        let r_db = state.dynamics.process(ch, &mut src[ch], own);
+                        let value_eff = if kind == BandKind::Tilt {
+                            effective_tilt_db_oct(static_value, r_db)
+                        } else {
+                            effective_value_db(static_value, r_db, GAIN_MAX_DB)
+                        };
+                        let effect = (gain_control_unit(kind, value_eff) - 1.0) * conv;
+                        out[ch] = dry_effect_sum(
+                            x_del[ch],
+                            effect,
+                            state.mix,
+                            &mut state.sat.post[ch],
+                            &sat.post,
+                        );
                     }
-                    let own = state.detector.process(ch, u_del) - u_del;
-                    let r = state.dynamics.process(ch, &mut src, own);
-                    let value_eff = if kind == BandKind::Tilt {
-                        effective_tilt_db_oct(static_value, r)
-                    } else {
-                        effective_value_db(static_value, r, GAIN_MAX_DB)
-                    };
-                    let effect = (gain_control_unit(kind, value_eff) - 1.0) * conv;
-                    x = dry_effect_sum(x_del, effect, state.mix, &mut state.sat.post[ch], &post);
+                    let (nl, nr) = mode.from_working(out[0], out[1]);
+                    l = nl;
+                    r = nr;
                 }
             }
         }
-        x
+        (l, r)
     }
 }
 
@@ -667,6 +827,62 @@ fn build_static_kernel(keys: &[BandKey], fs: f64, half: usize) -> Vec<f64> {
     design_magnitude_fir(half, fs, move |fq| {
         let db: f64 = designs.iter().map(|d| d.response_db(fq, fs)).sum();
         10f64.powf((db / 20.0).clamp(-60.0, 60.0))
+    })
+}
+
+fn matrix_mul(a: [[f64; 2]; 2], b: [[f64; 2]; 2]) -> [[f64; 2]; 2] {
+    [
+        [
+            (a[0][0] * b[0][0] + a[0][1] * b[1][0]).clamp(-1000.0, 1000.0),
+            (a[0][0] * b[0][1] + a[0][1] * b[1][1]).clamp(-1000.0, 1000.0),
+        ],
+        [
+            (a[1][0] * b[0][0] + a[1][1] * b[1][0]).clamp(-1000.0, 1000.0),
+            (a[1][0] * b[0][1] + a[1][1] * b[1][1]).clamp(-1000.0, 1000.0),
+        ],
+    ]
+}
+
+/// 2×2 channel-domain matrix of a static band with scalar zero-phase magnitude `h`.
+fn channel_mode_matrix(mode: ChannelModeParam, h: f64) -> [[f64; 2]; 2] {
+    match mode {
+        ChannelModeParam::Stereo => [[h, 0.0], [0.0, h]],
+        ChannelModeParam::Left => [[h, 0.0], [0.0, 1.0]],
+        ChannelModeParam::Right => [[1.0, 0.0], [0.0, h]],
+        ChannelModeParam::Mid => {
+            let d = 0.5 * (h + 1.0);
+            let c = 0.5 * (h - 1.0);
+            [[d, c], [c, d]]
+        }
+        ChannelModeParam::Side => {
+            let d = 0.5 * (h + 1.0);
+            let c = 0.5 * (1.0 - h);
+            [[d, c], [c, d]]
+        }
+    }
+}
+
+/// Four matrix-entry kernels (`LL`, `LR`, `RL`, `RR`) for the shared static stage: product of
+/// all static linear-phase band matrices in serial band order.
+fn build_static_matrix_kernels(keys: &[BandKey], fs: f64, half: usize) -> [Vec<f64>; 4] {
+    let designs: Vec<BandDesign> = keys.iter().map(|k| design_band(&k.core, fs)).collect();
+    std::array::from_fn(|entry| {
+        let designs = designs.clone();
+        let keys = keys.to_vec();
+        design_zero_phase_fir(half, fs, move |freq| {
+            let f = freq.clamp(1.0, 0.4999 * fs);
+            let mut m = [[1.0, 0.0], [0.0, 1.0]];
+            for (k, design) in keys.iter().zip(designs.iter()) {
+                let h = 10f64.powf((design.response_db(f, fs) / 20.0).clamp(-3.0, 3.0));
+                m = matrix_mul(channel_mode_matrix(k.channel, h), m);
+            }
+            match entry {
+                0 => m[0][0],
+                1 => m[0][1],
+                2 => m[1][0],
+                _ => m[1][1],
+            }
+        })
     })
 }
 
@@ -754,7 +970,8 @@ mod tests {
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
             let x = amp * (2.0 * PI * freq * i as f64 / FS).sin();
-            out.push(engine.process_sample(0, x, x, None, 0));
+            let (y, _) = engine.process_frame(x, 0.0, x, 0.0, None, 0);
+            out.push(y);
         }
         (out, latency)
     }
@@ -854,6 +1071,48 @@ mod tests {
     }
 
     #[test]
+    fn static_linear_channel_modes_share_one_stage_and_route_components() {
+        let core = core_band(BandKind::Bell, 1000.0, 6.0, 1.5, 12.0);
+        let mut inputs = [BandInput::default(); NUM_BANDS];
+        inputs[0] = linear_input(core, KernelPreset::Short);
+        inputs[0].channel = ChannelModeParam::Mid;
+        // Another ordinary stereo static band still shares the same single stage.
+        inputs[1] = linear_input(
+            core_band(BandKind::Bell, 3000.0, -3.0, 1.0, 12.0),
+            KernelPreset::Short,
+        );
+        let latency = short_latency();
+        let mut engine = LinearEngine::new(FS);
+        assert_eq!(engine.sync(&inputs), latency);
+
+        let gain = 10f64.powf(6.0 / 20.0);
+        let n = 6000;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let x = 0.5 * (2.0 * PI * 1000.0 * i as f64 / FS).sin();
+            // M = 0.15 x, S = 0.35 x.
+            out.push(engine.process_frame(0.5 * x, -0.2 * x, 0.5 * x, -0.2 * x, None, 0));
+        }
+        let mut worst_s = 0.0f64;
+        let mut worst_m = 0.0f64;
+        for i in (latency + 2500)..n {
+            let x_in = 0.5 * (2.0 * PI * 1000.0 * (i - latency) as f64 / FS).sin();
+            let m_in = 0.15 * x_in;
+            let s_in = 0.35 * x_in;
+            let (l, r) = out[i];
+            let m_out = 0.5 * (l + r);
+            let s_out = 0.5 * (l - r);
+            worst_s = worst_s.max((s_out - s_in).abs());
+            worst_m = worst_m.max((m_out - gain * m_in).abs());
+        }
+        assert!(
+            worst_s < 0.02,
+            "mid-only linear band changed the side component by {worst_s}"
+        );
+        assert!(worst_m < 0.03, "mid-only linear band gain error {worst_m}");
+    }
+
+    #[test]
     fn static_linear_bell_has_expected_latency_and_gain() {
         let core = core_band(BandKind::Bell, 1000.0, 6.0, 1.5, 12.0);
         let mut inputs = [BandInput::default(); NUM_BANDS];
@@ -950,8 +1209,8 @@ mod tests {
             let x = 1e-4
                 * ((2.0 * PI * 1000.0 * i as f64 / FS).sin()
                     + 0.3 * (2.0 * PI * 2500.0 * i as f64 / FS).sin());
-            let ys = e_static.process_sample(0, x, x, None, 0);
-            let yd = e_dyn.process_sample(0, x, x, None, 0);
+            let (ys, _) = e_static.process_frame(x, 0.0, x, 0.0, None, 0);
+            let (yd, _) = e_dyn.process_frame(x, 0.0, x, 0.0, None, 0);
             worst = worst.max((ys - yd).abs());
         }
         assert!(
@@ -1025,8 +1284,7 @@ mod tests {
                 engine.sync(&inputs);
                 for i in 0..n {
                     let x = amp * (2.0 * PI * freq * i as f64 / FS).sin();
-                    engine.process_sample(0, x, x, None, 0);
-                    engine.process_sample(1, x, x, None, 0);
+                    let _ = engine.process_frame(x, x, x, x, None, 0);
                 }
                 let got = engine.instance_reduction_db(0, 0).unwrap();
                 assert!(

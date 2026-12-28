@@ -1535,7 +1535,7 @@ mod tests {
         let mut number = 0.0f32;
         let mut run = |ctx: &egui::Context, events: Vec<egui::Event>| -> Pos2 {
             let mut pos = Pos2::ZERO;
-            run_ui(&ctx, input(events), |ui| {
+            run_ui(ctx, input(events), |ui| {
                 let r = ui.add(egui::DragValue::new(&mut number));
                 pos = r.rect.center();
             });

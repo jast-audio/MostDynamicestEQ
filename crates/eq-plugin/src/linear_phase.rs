@@ -788,21 +788,30 @@ impl LinearEngine {
                     let mut out = x_del;
                     let kind = state.core.kind;
                     let static_value = state.core.gain_db;
+                    let mut u = [0.0; 2];
+                    let mut conv = [0.0; 2];
+                    let mut own = [0.0; 2];
                     for ch in 0..2 {
                         if !active[ch] {
                             continue;
                         }
-                        let u = state.sat.pre[ch].process(w[ch], &sat.pre);
-                        let conv = stage.conv.process(ch, u);
-                        let u_del = stage.delay_u[ch].process(u);
-                        let own = state.detector.process(ch, u_del) - u_del;
-                        let r_db = state.dynamics.process(ch, &mut src[ch], own);
-                        let value_eff = if kind == BandKind::Tilt {
-                            effective_tilt_db_oct(static_value, r_db)
-                        } else {
-                            effective_value_db(static_value, r_db, GAIN_MAX_DB)
-                        };
-                        let effect = (gain_control_unit(kind, value_eff) - 1.0) * conv;
+                        u[ch] = state.sat.pre[ch].process(w[ch], &sat.pre);
+                        conv[ch] = stage.conv.process(ch, u[ch]);
+                        let u_del = stage.delay_u[ch].process(u[ch]);
+                        own[ch] = state.detector.process(ch, u_del) - u_del;
+                    }
+                    let r_db = state.dynamics.process(&mut src, own, active);
+                    let value_eff = if kind == BandKind::Tilt {
+                        effective_tilt_db_oct(static_value, r_db)
+                    } else {
+                        effective_value_db(static_value, r_db, GAIN_MAX_DB)
+                    };
+                    let gain = gain_control_unit(kind, value_eff) - 1.0;
+                    for ch in 0..2 {
+                        if !active[ch] {
+                            continue;
+                        }
+                        let effect = gain * conv[ch];
                         out[ch] = dry_effect_sum(
                             x_del[ch],
                             effect,
@@ -1095,11 +1104,10 @@ mod tests {
         }
         let mut worst_s = 0.0f64;
         let mut worst_m = 0.0f64;
-        for i in (latency + 2500)..n {
+        for (i, &(l, r)) in out.iter().enumerate().skip(latency + 2500) {
             let x_in = 0.5 * (2.0 * PI * 1000.0 * (i - latency) as f64 / FS).sin();
             let m_in = 0.15 * x_in;
             let s_in = 0.35 * x_in;
-            let (l, r) = out[i];
             let m_out = 0.5 * (l + r);
             let s_out = 0.5 * (l - r);
             worst_s = worst_s.max((s_out - s_in).abs());

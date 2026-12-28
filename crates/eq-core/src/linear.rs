@@ -286,6 +286,10 @@ impl DelayLine {
         self.buf.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
     /// Push `x` and return the sample from `len` calls ago.
     #[inline]
     pub fn process(&mut self, x: f64) -> f64 {

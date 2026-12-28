@@ -804,6 +804,42 @@ fn build_chain_filters(chain: &SidechainEqChain, fs: f64) -> Vec<BandProcessor> 
 }
 
 #[derive(Clone, Debug)]
+struct ChannelContributor {
+    /// One processor per sidechain EQ band for this channel.
+    eq_filters: Vec<BandProcessor>,
+    filter: WeightingFilter,
+    detector: Detector,
+}
+
+impl ChannelContributor {
+    fn new(detector: DetectorMode, weighting: Weighting, eq: &SidechainEqChain, fs: f64) -> Self {
+        Self {
+            eq_filters: build_chain_filters(eq, fs),
+            filter: WeightingFilter::new(weighting, fs),
+            detector: Detector::new(detector, fs),
+        }
+    }
+
+    fn reset(&mut self) {
+        for f in &mut self.eq_filters {
+            f.reset();
+        }
+        self.filter.reset();
+        self.detector.reset();
+    }
+
+    #[inline]
+    fn detect(&mut self, x: f64) -> f64 {
+        let mut x = x;
+        for filter in &mut self.eq_filters {
+            x = filter.process(0, x);
+        }
+        let w = self.filter.process(x);
+        self.detector.process(w)
+    }
+}
+
+#[derive(Clone, Debug)]
 struct ContributorState {
     source: usize,
     role: SidechainRole,
@@ -811,11 +847,7 @@ struct ContributorState {
     weighting: Weighting,
     detector_mode: DetectorMode,
     eq: SidechainEqChain,
-    /// One processor per sidechain EQ band. The owning `DynamicsUnit` is already per channel,
-    /// so only channel slot 0 is used.
-    eq_filters: Vec<BandProcessor>,
-    filter: WeightingFilter,
-    detector: Detector,
+    channels: [ChannelContributor; 2],
     add_weight: f64,
     rel_weight: f64,
 }
@@ -829,12 +861,25 @@ impl ContributorState {
             weighting: cfg.weighting,
             detector_mode: cfg.detector,
             eq: cfg.eq,
-            eq_filters: build_chain_filters(&cfg.eq, fs),
-            filter: WeightingFilter::new(cfg.weighting, fs),
-            detector: Detector::new(cfg.detector, fs),
+            channels: [
+                ChannelContributor::new(cfg.detector, cfg.weighting, &cfg.eq, fs),
+                ChannelContributor::new(cfg.detector, cfg.weighting, &cfg.eq, fs),
+            ],
             add_weight: 0.0,
             rel_weight: 0.0,
         }
+    }
+
+    /// Detected level in dB, linked as the maximum over the active working channels.
+    #[inline]
+    fn detect_linked(&mut self, levels: [f64; 2], active: [bool; 2]) -> f64 {
+        let mut out = LEVEL_FLOOR_DB;
+        for ch in 0..2 {
+            if active[ch] {
+                out = out.max(self.channels[ch].detect(levels[ch]));
+            }
+        }
+        out
     }
 }
 
@@ -880,11 +925,9 @@ impl DynamicsUnit {
 
     pub fn reset(&mut self) {
         for c in &mut self.contributors {
-            for f in &mut c.eq_filters {
-                f.reset();
+            for channel in &mut c.channels {
+                channel.reset();
             }
-            c.filter.reset();
-            c.detector.reset();
         }
         self.ballistics.reset();
     }
@@ -925,16 +968,22 @@ impl DynamicsUnit {
             for (state, cfg) in self.contributors.iter_mut().zip(desired.iter()) {
                 state.raw_weight = cfg.weight;
                 if state.detector_mode != cfg.detector {
-                    state.detector.set_mode(cfg.detector);
+                    for channel in &mut state.channels {
+                        channel.detector.set_mode(cfg.detector);
+                    }
                     state.detector_mode = cfg.detector;
                 }
                 if state.weighting != cfg.weighting {
-                    state.filter = WeightingFilter::new(cfg.weighting, self.sample_rate);
+                    for channel in &mut state.channels {
+                        channel.filter = WeightingFilter::new(cfg.weighting, self.sample_rate);
+                    }
                     state.weighting = cfg.weighting;
                 }
                 if state.eq != cfg.eq {
+                    for channel in &mut state.channels {
+                        channel.eq_filters = build_chain_filters(&cfg.eq, self.sample_rate);
+                    }
                     state.eq = cfg.eq;
-                    state.eq_filters = build_chain_filters(&cfg.eq, self.sample_rate);
                 }
             }
         }
@@ -992,22 +1041,23 @@ impl DynamicsUnit {
         }
     }
 
-    /// Feed one sample per sidechain source and get the signed reduction `R` in dB
-    /// (positive = reduce, negative = boost), clamped to ±`max_range_db`.
+    /// Feed one stereo frame per sidechain source and get the signed reduction `R` in dB
+    /// (positive = reduce, negative = boost), clamped to ±`max_range_db`. Each contributor is
+    /// detected per active working channel and linked with `max`, then one shared gain computer
+    /// and ballistics produce the reduction applied to both channels.
     #[inline]
-    pub fn process(&mut self, sources: &[f64]) -> f64 {
+    pub fn process_frame(&mut self, sources: [&[f64]; 2], active: [bool; 2]) -> f64 {
         let mut add_db = 0.0;
         let mut rel_db = 0.0;
         for c in &mut self.contributors {
             if c.add_weight == 0.0 && c.rel_weight == 0.0 {
                 continue;
             }
-            let mut x = sources.get(c.source).copied().unwrap_or(0.0);
-            for filter in &mut c.eq_filters {
-                x = filter.process(0, x);
-            }
-            let w = c.filter.process(x);
-            let level = c.detector.process(w);
+            let levels = [
+                sources[0].get(c.source).copied().unwrap_or(0.0),
+                sources[1].get(c.source).copied().unwrap_or(0.0),
+            ];
+            let level = c.detect_linked(levels, active);
             add_db += c.add_weight * level;
             rel_db += c.rel_weight * level;
         }
@@ -1022,6 +1072,12 @@ impl DynamicsUnit {
         let target = self.gain_computer().compute(sc_db);
         let target = clamp_reduction(target, self.params.max_range_db);
         self.ballistics.process(target)
+    }
+
+    /// Single-channel convenience wrapper (working channel 0 only).
+    #[inline]
+    pub fn process(&mut self, sources: &[f64]) -> f64 {
+        self.process_frame([sources, &[]], [true, false])
     }
 }
 

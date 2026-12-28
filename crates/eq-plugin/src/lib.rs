@@ -254,37 +254,6 @@ impl BandSlot {
         dry_effect_sum(x_del, effect, mix, &mut self.sat.post[ch], &sat.post)
     }
 
-    /// Process one sample of a dynamic minimum-phase gain band using the dry + effect branch.
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
-    fn process_dynamic_sample(
-        &mut self,
-        ch: usize,
-        x: f64,
-        sources: &mut [f64; NUM_SC_SOURCES],
-        sat: &SatBandSnap,
-        kind: BandKind,
-        static_value: f64,
-        mix: f64,
-    ) -> f64 {
-        let dry = x;
-        let u = self.sat.pre[ch].process(x, &sat.pre);
-        // Feedforward own-band detector tap: fixed-reference band effect signal before the
-        // dynamics gain, gain-independent and non-zero even at 0 dB base gain.
-        let own = self.detector.process(ch, u) - u;
-        let r = self.dynamics.process(ch, sources, own);
-        let value = if kind == BandKind::Tilt {
-            effective_tilt_db_oct(static_value, r)
-        } else {
-            effective_value_db(static_value, r, eq_core::params::GAIN_MAX_DB)
-        };
-        let filtered = match &mut self.gain_filter {
-            Some(filters) => filters[ch].process(u, value),
-            None => u,
-        };
-        self.finish_sample(ch, dry, filtered - u, sat, mix)
-    }
-
     /// Process one stereo frame of a dynamic minimum-phase gain band in the band's channel mode.
     /// `sources` are already transformed into the working domain per working channel.
     #[allow(clippy::too_many_arguments)]
@@ -301,17 +270,37 @@ impl BandSlot {
     ) -> (f64, f64) {
         let (a, b) = self.channel.to_working(l, r);
         let active = self.channel.active_channels();
-        let out_a = if active[0] {
-            self.process_dynamic_sample(0, a, &mut sources[0], sat, kind, static_value, mix)
+        let w = [a, b];
+        let mut u = [0.0; 2];
+        let mut own = [0.0; 2];
+        for ch in 0..2 {
+            if !active[ch] {
+                continue;
+            }
+            u[ch] = self.sat.pre[ch].process(w[ch], &sat.pre);
+            // Feedforward own-band detector tap: fixed-reference band effect signal before the
+            // dynamics gain, gain-independent and non-zero even at 0 dB base gain.
+            own[ch] = self.detector.process(ch, u[ch]) - u[ch];
+        }
+        let r_db = self.dynamics.process(sources, own, active);
+        let value = if kind == BandKind::Tilt {
+            effective_tilt_db_oct(static_value, r_db)
         } else {
-            self.delay_only(0, a)
+            effective_value_db(static_value, r_db, eq_core::params::GAIN_MAX_DB)
         };
-        let out_b = if active[1] {
-            self.process_dynamic_sample(1, b, &mut sources[1], sat, kind, static_value, mix)
-        } else {
-            self.delay_only(1, b)
-        };
-        self.channel.from_working(out_a, out_b)
+        let mut out = [0.0; 2];
+        for ch in 0..2 {
+            if active[ch] {
+                let filtered = match &mut self.gain_filter {
+                    Some(filters) => filters[ch].process(u[ch], value),
+                    None => u[ch],
+                };
+                out[ch] = self.finish_sample(ch, w[ch], filtered - u[ch], sat, mix);
+            } else {
+                out[ch] = self.delay_only(ch, w[ch]);
+            }
+        }
+        self.channel.from_working(out[0], out[1])
     }
 
     /// Bring the dynamics instances in line with the current controls. Returns whether the band's
@@ -1249,10 +1238,11 @@ mod tests {
         let mut last_y = 0.0;
         for i in 0..8820 {
             let x = 0.5 * (2.0 * PI * 1000.0 * i as f64 / fs).sin();
-            let mut src = [0.0; NUM_SC_SOURCES];
-            src[params::SC_SRC_FULL] = x;
-            last_y =
-                slot.process_dynamic_sample(0, x, &mut src, &sat, core.kind, core.gain_db, 1.0);
+            let mut src = [[0.0; NUM_SC_SOURCES]; 2];
+            src[0][params::SC_SRC_FULL] = x;
+            let (y, _) =
+                slot.process_dynamic_frame(x, 0.0, &mut src, &sat, core.kind, core.gain_db, 1.0);
+            last_y = y;
         }
         // With compression engaged the 1 kHz tone must be well below the 0.5 input amplitude.
         assert!(
@@ -1404,8 +1394,7 @@ mod tests {
                 (0.5 * x, -0.2 * x)
             })
             .collect();
-        for i in 0..n {
-            let (l, r) = samples[i];
+        for (i, &(l, r)) in samples.iter().enumerate() {
             let (yl, yr) = left.process_static_frame(l, r, &sat, 1.0);
             assert_eq!(yr, r, "Left must leave R untouched at sample {i}");
             let (yl_r, yr_r) = right.process_static_frame(l, r, &sat, 1.0);

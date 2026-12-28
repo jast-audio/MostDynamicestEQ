@@ -14,9 +14,9 @@ use crate::params::{
 
 #[derive(Default)]
 struct InstanceSlot {
-    /// One unit per channel (independent detector/ballistics/filter state; linked modes arrive
-    /// with M7).
-    unit: [Option<DynamicsUnit>; 2],
+    /// One linked unit per instance (shared gain computer/ballistics across working channels;
+    /// per-channel contributor detector state lives inside the unit).
+    unit: Option<DynamicsUnit>,
     /// True when feedback is enabled and the instance has an active own-band contributor.
     feedback: bool,
     structure: Option<DynStructure>,
@@ -26,11 +26,11 @@ struct InstanceSlot {
 
 impl InstanceSlot {
     fn is_inactive(&self) -> bool {
-        self.unit[0].is_none()
+        self.unit.is_none()
     }
 
     fn clear(&mut self) {
-        self.unit = [None, None];
+        self.unit = None;
         self.feedback = false;
         self.structure = None;
         self.params = None;
@@ -38,35 +38,32 @@ impl InstanceSlot {
     }
 
     fn reset(&mut self) {
-        for unit in self.unit.iter_mut().flatten() {
+        if let Some(unit) = &mut self.unit {
             unit.reset();
         }
     }
 
-    /// Bring the units in line with `snap`. Only active-contributor topology changes rebuild
-    /// the units; continuous controls, matrix weights, Amount/Offset and per-contributor
+    /// Bring the unit in line with `snap`. Only active-contributor topology changes rebuild
+    /// the unit; continuous controls, matrix weights, Amount/Offset and per-contributor
     /// detector/weighting settings are updated in place.
     fn sync(&mut self, snap: &DynSnap, sample_rate: f64) {
         let structure = snap.structure();
         let matrix = snap.matrix();
         if self.is_inactive() || self.structure != Some(structure) {
-            self.unit = [
-                Some(DynamicsUnit::new(snap.params, &matrix, sample_rate)),
-                Some(DynamicsUnit::new(snap.params, &matrix, sample_rate)),
-            ];
+            self.unit = Some(DynamicsUnit::new(snap.params, &matrix, sample_rate));
             self.structure = Some(structure);
             self.params = Some(snap.params);
             self.matrix = Some(matrix);
             return;
         }
         if self.params != Some(snap.params) {
-            for unit in self.unit.iter_mut().flatten() {
+            if let Some(unit) = &mut self.unit {
                 unit.set_params(snap.params);
             }
             self.params = Some(snap.params);
         }
         if self.matrix != Some(matrix.clone()) {
-            for unit in self.unit.iter_mut().flatten() {
+            if let Some(unit) = &mut self.unit {
                 unit.set_sidechain(&matrix);
             }
             self.matrix = Some(matrix);
@@ -74,13 +71,7 @@ impl InstanceSlot {
     }
 
     fn reduction_db(&self) -> Option<f64> {
-        let mut sum = 0.0;
-        let mut count = 0.0;
-        for unit in self.unit.iter().flatten() {
-            sum += unit.reduction_db();
-            count += 1.0;
-        }
-        (count > 0.0).then_some(sum / count)
+        self.unit.as_ref().map(|unit| unit.reduction_db())
     }
 }
 
@@ -148,11 +139,16 @@ impl DynamicsSlot {
         }
     }
 
-    /// Feed one sample of each sidechain source on channel `ch` and the band's own-band tap,
-    /// returning the total signed reduction `R` in dB (positive = reduce, negative = boost).
+    /// Feed one stereo frame of each sidechain source in the band's working domain and the
+    /// own-band tap per working channel, returning the total signed reduction `R` in dB
+    /// (positive = reduce, negative = boost). `active` selects the processed working channels.
     #[inline]
-    pub fn process(&mut self, ch: usize, sources: &mut [f64; NUM_SC_SOURCES], own: f64) -> f64 {
-        let ch = ch & 1;
+    pub fn process(
+        &mut self,
+        sources: &mut [[f64; NUM_SC_SOURCES]; 2],
+        own: [f64; 2],
+        active: [bool; 2],
+    ) -> f64 {
         let mut cumulative_db = 0.0;
         for &slot in &self.order {
             let slot = slot as usize;
@@ -160,7 +156,7 @@ impl DynamicsSlot {
                 continue;
             }
             let feedback = self.instances[slot].feedback;
-            let Some(unit) = self.instances[slot].unit[ch].as_mut() else {
+            let Some(unit) = self.instances[slot].unit.as_mut() else {
                 continue;
             };
             let scale_db = cumulative_db + if feedback { unit.reduction_db() } else { 0.0 };
@@ -169,8 +165,9 @@ impl DynamicsSlot {
             } else {
                 10f64.powf(-scale_db / 20.0)
             };
-            sources[SC_SRC_OWN] = own * scale;
-            cumulative_db += unit.process(sources);
+            sources[0][SC_SRC_OWN] = own[0] * scale;
+            sources[1][SC_SRC_OWN] = own[1] * scale;
+            cumulative_db += unit.process_frame([&sources[0], &sources[1]], active);
         }
         cumulative_db
     }
@@ -239,11 +236,11 @@ mod tests {
 
     fn run(slot: &mut DynamicsSlot, snap: &BandDynSnap) -> f64 {
         slot.sync(snap, 48_000.0);
-        let mut sources = [0.0; NUM_SC_SOURCES];
-        sources[SC_SRC_FULL] = 0.5;
+        let mut sources = [[0.0; NUM_SC_SOURCES]; 2];
+        sources[0][SC_SRC_FULL] = 0.5;
         let mut reduction = 0.0;
         for _ in 0..4800 {
-            reduction = slot.process(0, &mut sources, 0.5);
+            reduction = slot.process(&mut sources, [0.5, 0.0], [true, false]);
         }
         reduction
     }
@@ -297,6 +294,48 @@ mod tests {
         assert!(
             (rr - fr).abs() < 1e-12,
             "feedback must be ignored without own band: {rr} vs {fr}"
+        );
+    }
+
+    #[test]
+    fn detector_is_linked_with_max_across_active_channels() {
+        let params = DynamicsParams {
+            threshold_db: -24.0,
+            ratio: 4.0,
+            knee_db: 0.0,
+            attack_ms: 0.02,
+            release_ms: 1.0,
+            max_range_db: 36.0,
+            ..DynamicsParams::default()
+        };
+        let snap = single_band_snap(dyn_snap(params, SC_SRC_FULL, |_| {}));
+        let expected_loud = 0.75 * (20.0 * 0.5f64.log10() + 24.0);
+        let expected_quiet = 0.75 * (20.0 * 0.2f64.log10() + 24.0);
+
+        let mut slot = DynamicsSlot::new();
+        slot.sync(&snap, 48_000.0);
+        let mut sources = [[0.0; NUM_SC_SOURCES]; 2];
+        sources[0][SC_SRC_FULL] = 0.2;
+        sources[1][SC_SRC_FULL] = 0.5;
+        let mut linked = 0.0;
+        for _ in 0..4800 {
+            linked = slot.process(&mut sources, [0.0; 2], [true, true]);
+        }
+        assert!(
+            (linked - expected_loud).abs() < 0.05,
+            "linked max should follow louder channel: {linked:.3} vs {expected_loud:.3}"
+        );
+
+        // A single-channel mode only detects its active channel, ignoring the loud other one.
+        let mut slot = DynamicsSlot::new();
+        slot.sync(&snap, 48_000.0);
+        let mut quiet = 0.0;
+        for _ in 0..4800 {
+            quiet = slot.process(&mut sources, [0.0; 2], [true, false]);
+        }
+        assert!(
+            (quiet - expected_quiet).abs() < 0.05,
+            "inactive channel must not drive detection: {quiet:.3} vs {expected_quiet:.3}"
         );
     }
 

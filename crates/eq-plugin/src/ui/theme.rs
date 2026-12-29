@@ -23,6 +23,7 @@ pub(super) fn with_alpha(c: Color32, alpha: u8) -> Color32 {
 const BAND_HSV_SATURATION: f32 = 0.58;
 const BAND_HSV_VALUE: f32 = 0.96;
 const BAND_HSV_DIM_VALUE: f32 = 0.52;
+const BAND_HSV_DISABLED_VALUE: f32 = 0.26;
 
 pub(super) fn band_color(i: usize) -> Color32 {
     band_color_with_value(i, BAND_HSV_VALUE)
@@ -32,6 +33,11 @@ pub(super) fn band_color(i: usize) -> Color32 {
 /// show through.
 pub(super) fn band_color_dim(i: usize) -> Color32 {
     band_color_with_value(i, BAND_HSV_DIM_VALUE)
+}
+
+/// Darker opaque variant for disabled band handles and markers.
+pub(super) fn band_color_disabled(i: usize) -> Color32 {
+    band_color_with_value(i, BAND_HSV_DISABLED_VALUE)
 }
 
 fn band_color_with_value(i: usize, value: f32) -> Color32 {
@@ -72,12 +78,18 @@ mod tests {
 
     #[test]
     fn dim_band_colors_are_opaque_and_darker() {
+        let sum = |c: Color32| c.r() as u32 + c.g() as u32 + c.b() as u32;
         for i in 0..NUM_BANDS {
             let full = band_color(i);
             let dim = band_color_dim(i);
+            let disabled = band_color_disabled(i);
             assert_eq!(dim.a(), 255);
-            let sum = |c: Color32| c.r() as u32 + c.g() as u32 + c.b() as u32;
+            assert_eq!(disabled.a(), 255);
             assert!(sum(dim) < sum(full), "band {i} dim colour is not darker");
+            assert!(
+                sum(disabled) < sum(dim),
+                "band {i} disabled colour is not darker than dim"
+            );
         }
     }
 

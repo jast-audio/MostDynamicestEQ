@@ -11,8 +11,8 @@ use nice_plug::context::gui::GuiContext;
 
 use super::modifiers::UiMods;
 use super::theme::{
-    band_color, band_color_dim, with_alpha, COL_BG, COL_GRID, COL_GRID_DIM, COL_GRID_STRONG,
-    COL_OVERALL, COL_PHASE, COL_TEXT,
+    band_color, band_color_dim, band_color_disabled, with_alpha, COL_BG, COL_GRID, COL_GRID_DIM,
+    COL_GRID_STRONG, COL_OVERALL, COL_PHASE, COL_TEXT,
 };
 use super::widgets::{fill_between, set_f32};
 use super::{EqUi, SidechainEqTarget};
@@ -782,7 +782,13 @@ impl EqUi {
             // Channel-mode marker: painted before the main handle, a small rounded square half
             // overlapping the handle on the side/component it targets.
             let dim_color = band_color_dim(v.index);
-            let marker_fill = if selected { v.color } else { dim_color };
+            let marker_fill = if v.inactive {
+                band_color_disabled(v.index)
+            } else if selected {
+                v.color
+            } else {
+                dim_color
+            };
             let marker = |offset: Vec2| {
                 let rect = Rect::from_center_size(v.handle + offset, Vec2::splat(r));
                 painter.rect_filled(rect, 2.0, marker_fill);
@@ -799,7 +805,7 @@ impl EqUi {
             }
             if v.inactive {
                 painter.circle_filled(v.handle, r, COL_BG);
-                painter.circle_stroke(v.handle, r, Stroke::new(1.6, v.color.gamma_multiply(0.5)));
+                painter.circle_stroke(v.handle, r, Stroke::new(1.6, band_color_disabled(v.index)));
                 painter.text(
                     v.handle,
                     Align2::CENTER_CENTER,

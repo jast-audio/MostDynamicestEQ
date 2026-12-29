@@ -96,9 +96,13 @@ fn presmooth_px(xs: &[f32], values: &[f32], radius: f32, out: &mut [f32]) {
     }
 }
 
-/// Power-average `db` (FFT bins `k_start..=k_end`) over fractional-octave bands centered at
-/// `freqs`, writing the smoothed dB values into `out`. Where the band is narrower than one FFT bin
-/// the raw nearest-bin value is used instead of pretending to have more resolution.
+/// Smooth `db` (FFT bins `k_start..=k_end`) over fractional-octave bands centered at `freqs`,
+/// writing the smoothed dB values into `out`.
+///
+/// Bands wider than one FFT bin integrate the piecewise-constant bin powers weighted by each
+/// bin's fractional overlap with the band, so narrow bands do not jump as integer bin boundaries
+/// enter and leave. Bands narrower than a bin fall back to linear interpolation between adjacent
+/// bin powers at the centre frequency (no pretence of extra resolution, and no staircase).
 #[allow(clippy::too_many_arguments)]
 fn smooth_fractional_octave(
     db: &[f32],
@@ -113,33 +117,72 @@ fn smooth_fractional_octave(
 ) {
     let n_fft = ANALYZER_FFT_SIZE as f64;
     let bin_width = fs / n_fft;
+    let power_at = |k: usize| 10f32.powf(db[k].max(floor_db) * 0.1);
+    let db_from_power = |p: f32| (10.0 * p.max(1e-30).log10()).max(floor_db);
+    let interpolated = |f: f64| -> f32 {
+        let pos = (f * n_fft / fs).clamp(k_start as f64, k_end as f64);
+        let k0 = pos.floor() as usize;
+        let frac = (pos - k0 as f64) as f32;
+        let k1 = (k0 + 1).min(k_end);
+        let p0 = power_at(k0);
+        let p1 = power_at(k1);
+        db_from_power(p0 + (p1 - p0) * frac)
+    };
+
     prefix[k_start] = 0.0;
     for k in k_start..=k_end {
-        let p = 10f32.powf(db[k].max(floor_db) * 0.1);
-        prefix[k + 1] = prefix[k] + p;
+        prefix[k + 1] = prefix[k] + power_at(k);
     }
     let half_oct = 0.5 * octaves as f64;
     let ratio = 2f64.powf(half_oct);
-    let nearest = |f: f64| -> f32 {
-        let idx = ((f * n_fft / fs).round() as isize).clamp(k_start as isize, k_end as isize);
-        db[idx as usize]
-    };
     for (i, &f) in freqs.iter().enumerate() {
         let low = f / ratio;
         let high = f * ratio;
         if high - low <= bin_width {
-            out[i] = nearest(f);
+            out[i] = interpolated(f);
             continue;
         }
-        let k_lo = ((low * n_fft / fs).ceil() as isize).clamp(k_start as isize, k_end as isize);
-        let k_hi = ((high * n_fft / fs).floor() as isize).clamp(k_start as isize, k_end as isize);
-        if k_hi < k_lo {
-            out[i] = nearest(f);
-            continue;
+        let lo_bin = low / bin_width;
+        let hi_bin = high / bin_width;
+        let k_first =
+            ((lo_bin + 0.5).floor() as isize).clamp(k_start as isize, k_end as isize) as usize;
+        let k_last =
+            (((hi_bin + 0.5).ceil() as isize) - 1).clamp(k_first as isize, k_end as isize) as usize;
+        let cell_lo = |k: usize| (k as f64 - 0.5) * bin_width;
+        let cell_hi = |k: usize| (k as f64 + 0.5) * bin_width;
+        let overlap = |k: usize| -> f64 { (high.min(cell_hi(k)) - low.max(cell_lo(k))).max(0.0) };
+        let k_full_first = ((lo_bin + 0.5).ceil() as isize).max(k_start as isize);
+        let k_full_last = ((hi_bin - 0.5).floor() as isize).min(k_end as isize);
+
+        let mut sum = 0.0f32;
+        let mut weight_sum = 0.0f64;
+        if k_full_first <= k_full_last {
+            let a = k_full_first as usize;
+            let b = k_full_last as usize;
+            sum += bin_width as f32 * (prefix[b + 1] - prefix[a]);
+            weight_sum += bin_width * (b - a + 1) as f64;
+            for k in k_first..a {
+                let w = overlap(k);
+                sum += w as f32 * power_at(k);
+                weight_sum += w;
+            }
+            for k in (b + 1)..=k_last {
+                let w = overlap(k);
+                sum += w as f32 * power_at(k);
+                weight_sum += w;
+            }
+        } else {
+            for k in k_first..=k_last {
+                let w = overlap(k);
+                sum += w as f32 * power_at(k);
+                weight_sum += w;
+            }
         }
-        let count = (k_hi - k_lo + 1) as f32;
-        let avg = (prefix[k_hi as usize + 1] - prefix[k_lo as usize]) / count;
-        out[i] = (10.0 * avg.max(1e-30).log10()).max(floor_db);
+        out[i] = if weight_sum > 0.0 {
+            db_from_power(sum / weight_sum as f32)
+        } else {
+            interpolated(f)
+        };
     }
 }
 
@@ -170,7 +213,7 @@ fn analyzer_weighting_db(
         AnalyzerTiltParam::KWeighting => k_filter
             .map(|f| f.response_db(freq, fs) as f32)
             .unwrap_or(0.0),
-        AnalyzerTiltParam::Iso226_80Phon => iso226_80_phon_db(freq),
+        AnalyzerTiltParam::Iso226_80Phon => -iso226_80_phon_db(freq),
         _ => 0.0,
     }
 }
@@ -406,8 +449,8 @@ impl EqUi {
             if show_in {
                 smooth_fractional_octave(
                     &self.an_db_in,
-                    k_start,
-                    k_end,
+                    1,
+                    bins - 1,
                     fs,
                     freqs,
                     octaves,
@@ -419,8 +462,8 @@ impl EqUi {
             if show_out {
                 smooth_fractional_octave(
                     &self.an_db_out,
-                    k_start,
-                    k_end,
+                    1,
+                    bins - 1,
                     fs,
                     freqs,
                     octaves,
@@ -432,8 +475,8 @@ impl EqUi {
             if show_ext {
                 smooth_fractional_octave(
                     &self.an_db_ext,
-                    k_start,
-                    k_end,
+                    1,
+                    bins - 1,
                     fs,
                     freqs,
                     octaves,
@@ -701,32 +744,26 @@ mod tests {
         assert!(iso226_80_phon_db(1000.0).abs() < 1e-4);
         assert!(iso226_80_phon_db(20.0) > 30.0);
         assert!(iso226_80_phon_db(3000.0) < 0.0);
+        let fs = 48_000.0;
+        assert!(
+            analyzer_weighting_db(AnalyzerTiltParam::Iso226_80Phon, 1000.0, fs, None).abs() < 1e-4
+        );
+        assert!(analyzer_weighting_db(AnalyzerTiltParam::Iso226_80Phon, 20.0, fs, None) < -30.0);
     }
 
     #[test]
-    fn fractional_octave_smoothing_averages_bins_and_skips_narrow_bands() {
-        // 48 kHz, 4096 FFT: bin width 11.72 Hz. Ten equal-power bins around 1 kHz.
+    fn fractional_octave_smoothing_averages_bins_and_interpolates_narrow_bands() {
+        // 48 kHz, 4096 FFT: bin width 11.72 Hz.
         let fs = 48_000.0;
         let bins = ANALYZER_FFT_SIZE / 2 + 1;
-        let mut db = vec![-120.0f32; bins];
-        let k_start = 1;
-        let k_end = bins - 1;
-        // Fill one 1/3-octave band at 1 kHz with equal-power bins and make one bin 10 dB lower;
-        // smoothing should average their power, not their dB values.
-        let half = 2f64.powf(1.0 / 6.0);
-        let k_lo = ((1000.0 / half * ANALYZER_FFT_SIZE as f64 / fs).ceil() as usize).max(k_start);
-        let k_hi = ((1000.0 * half * ANALYZER_FFT_SIZE as f64 / fs).floor() as usize).min(k_end);
-        for slot in db.iter_mut().take(k_hi + 1).skip(k_lo) {
-            *slot = 0.0;
-        }
-        let k_center = ((1000.0 * ANALYZER_FFT_SIZE as f64 / fs).round() as usize).min(k_end);
-        db[k_center] = -10.0;
+        let mut db = vec![0.0f32; bins];
         let mut prefix = vec![0.0f32; bins + 1];
         let mut out = vec![0.0f32; 1];
+        // Flat 0 dB spectrum stays flat after smoothing.
         smooth_fractional_octave(
             &db,
-            k_start,
-            k_end,
+            1,
+            bins - 1,
             fs,
             &[1000.0],
             1.0 / 3.0,
@@ -734,29 +771,47 @@ mod tests {
             &mut out,
             -120.0,
         );
-        let count = (k_hi - k_lo + 1) as f32;
-        let expected = 10.0 * (((count - 1.0) + 10f32.powf(-1.0)) / count).log10();
-        assert!(
-            (out[0] - expected).abs() < 0.05,
-            "power average {:.3} vs {:.3}",
-            out[0],
-            expected
-        );
-        // At 20 Hz, 1/24 octave is far narrower than a bin: the raw bin value passes through.
-        let k_low = ((20.0 * ANALYZER_FFT_SIZE as f64 / fs).round() as usize).clamp(k_start, k_end);
-        db.fill(-90.0);
-        db[k_low] = -12.0;
+        assert!(out[0].abs() < 1e-3, "flat spectrum changed to {}", out[0]);
+        // One quieter bin lowers the band average slightly but stays close to 0 dB.
+        let k_center = ((1000.0 * ANALYZER_FFT_SIZE as f64 / fs).round() as usize).min(bins - 1);
+        db[k_center] = -10.0;
         smooth_fractional_octave(
             &db,
-            k_start,
-            k_end,
+            1,
+            bins - 1,
             fs,
-            &[20.0],
+            &[1000.0],
+            1.0 / 3.0,
+            &mut prefix,
+            &mut out,
+            -120.0,
+        );
+        assert!(
+            out[0] < -0.01 && out[0] > -1.0,
+            "single quiet bin should only slightly lower the band average: {}",
+            out[0]
+        );
+        // At 20 Hz, 1/24 octave is far narrower than a bin: continuous interpolation between
+        // adjacent bin powers must be smooth (no staircase).
+        let mut db = vec![-90.0f32; bins];
+        for (k, slot) in db.iter_mut().enumerate() {
+            *slot = -30.0 - (k % 7) as f32;
+        }
+        let freqs: Vec<f64> = (0..10).map(|i| 20.0 * 2f64.powf(i as f64 / 24.0)).collect();
+        let mut out = vec![0.0f32; freqs.len()];
+        smooth_fractional_octave(
+            &db,
+            1,
+            bins - 1,
+            fs,
+            &freqs,
             1.0 / 24.0,
             &mut prefix,
             &mut out,
             -120.0,
         );
-        assert_eq!(out[0], -12.0);
+        for pair in out.windows(2) {
+            assert!((pair[1] - pair[0]).abs() < 2.0);
+        }
     }
 }

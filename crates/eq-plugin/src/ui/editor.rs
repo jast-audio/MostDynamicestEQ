@@ -193,6 +193,8 @@ impl EqUi {
                                 self.params.set_analyzer_ext(ext);
                                 self.sync_analyzer_enabled();
                             }
+                            ui.checkbox(&mut self.phase_view, "Phase response")
+                                .on_hover_text("Show the combined phase response of all filters in the bottom half of the graph");
                             // Sidebar-style button row instead of a ComboBox: a nested popup would
                             // close this one on the first click. Range is shown in dB below 0 dBFS.
                             let range = choice_row(
@@ -223,6 +225,19 @@ impl EqUi {
                                 &res_options,
                             ) {
                                 self.params.set_analyzer_resolution(res);
+                            }
+                            let tilt_options = choices(
+                                AnalyzerTiltParam::ALL,
+                                AnalyzerTiltParam::short_label,
+                                AnalyzerTiltParam::label,
+                            );
+                            if let Some(tilt) = choice_row(
+                                ui,
+                                "Tilt",
+                                self.params.analyzer_tilt(),
+                                &tilt_options,
+                            ) {
+                                self.params.set_analyzer_tilt(tilt);
                             }
                             ui.label(egui::RichText::new("Speed").strong());
                             let mut attack = self.params.analyzer_attack_ms();
@@ -255,21 +270,6 @@ impl EqUi {
                             if release_changed {
                                 self.params.set_analyzer_release_ms(release);
                             }
-                            let tilt_options = choices(
-                                AnalyzerTiltParam::ALL,
-                                AnalyzerTiltParam::short_label,
-                                AnalyzerTiltParam::label,
-                            );
-                            if let Some(tilt) = choice_row(
-                                ui,
-                                "Tilt",
-                                self.params.analyzer_tilt(),
-                                &tilt_options,
-                            ) {
-                                self.params.set_analyzer_tilt(tilt);
-                            }
-                            ui.checkbox(&mut self.phase_view, "Phase response")
-                                .on_hover_text("Show the combined phase response of all filters in the bottom half of the graph");
                         }
                         SettingsTab::Appearance => {
                             ui.checkbox(&mut self.band_list_fixed, "Pin band list")

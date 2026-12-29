@@ -304,6 +304,10 @@ impl ModeDelay {
     }
 }
 
+/// Internal spectrum floor in dB, well below any display range so tilt/weighting cannot lift
+/// silence into view.
+pub const SPECTRUM_DB_FLOOR: f32 = -300.0;
+
 /// One-sided amplitude spectrum in dBFS (a full-scale sine reads 0 dBFS) of a power-of-two
 /// signal block. Applies a Hann window and writes bins `0..=n/2` into `out_db`.
 pub fn spectrum_db(signal: &[f32], scratch: &mut [C], out_db: &mut [f32]) {
@@ -326,7 +330,8 @@ pub fn spectrum_db(signal: &[f32], scratch: &mut [C], out_db: &mut [f32]) {
         let mag = scratch[k].norm() * scale;
         // DC and Nyquist bins are not mirrored; their single-sided amplitude is half.
         let amp = if k == 0 || k == n / 2 { 0.5 * mag } else { mag };
-        *slot = (20.0 * amp.max(1e-6).log10()) as f32;
+        let min_amp = 10f64.powf(SPECTRUM_DB_FLOOR as f64 / 20.0);
+        *slot = (20.0 * amp.max(min_amp).log10()) as f32;
     }
 }
 

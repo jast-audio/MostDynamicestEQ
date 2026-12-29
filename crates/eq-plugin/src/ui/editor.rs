@@ -207,6 +207,7 @@ impl EqUi {
                                     (80.0, "80", "0 dBFS to -80 dBFS"),
                                     (100.0, "100", "0 dBFS to -100 dBFS"),
                                     (120.0, "120", "0 dBFS to -120 dBFS"),
+                                    (140.0, "140", "0 dBFS to -140 dBFS"),
                                 ],
                             );
                             if let Some(range) = range {

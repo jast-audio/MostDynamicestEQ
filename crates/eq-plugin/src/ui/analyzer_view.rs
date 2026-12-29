@@ -9,7 +9,7 @@ use super::graph::freq_to_x;
 use super::theme::{with_alpha, COL_ANALYZER_EXT, COL_ANALYZER_INPUT, COL_ANALYZER_OUTPUT};
 use super::widgets::fill_between;
 use super::EqUi;
-use crate::analyzer::{spectrum_db, StereoCaptureRing, ANALYZER_FFT_SIZE};
+use crate::analyzer::{spectrum_db, StereoCaptureRing, ANALYZER_FFT_SIZE, SPECTRUM_DB_FLOOR};
 use crate::params::{AnalyzerTiltParam, SC_SRC_FULL};
 
 /// Spatial pre-smoothing radius in graph pixels for the `Max` resolution mode. At low
@@ -103,6 +103,8 @@ fn presmooth_px(xs: &[f32], values: &[f32], radius: f32, out: &mut [f32]) {
 /// bin's fractional overlap with the band, so narrow bands do not jump as integer bin boundaries
 /// enter and leave. Bands narrower than a bin fall back to linear interpolation between adjacent
 /// bin powers at the centre frequency (no pretence of extra resolution, and no staircase).
+/// Flooring uses [`SPECTRUM_DB_FLOOR`] rather than the visible graph floor so later tilt/weighting
+/// cannot lift silence into view.
 #[allow(clippy::too_many_arguments)]
 fn smooth_fractional_octave(
     db: &[f32],
@@ -113,12 +115,11 @@ fn smooth_fractional_octave(
     octaves: f32,
     prefix: &mut [f32],
     out: &mut [f32],
-    floor_db: f32,
 ) {
     let n_fft = ANALYZER_FFT_SIZE as f64;
     let bin_width = fs / n_fft;
-    let power_at = |k: usize| 10f32.powf(db[k].max(floor_db) * 0.1);
-    let db_from_power = |p: f32| (10.0 * p.max(1e-30).log10()).max(floor_db);
+    let power_at = |k: usize| 10f32.powf(db[k].max(SPECTRUM_DB_FLOOR) * 0.1);
+    let db_from_power = |p: f32| (10.0 * p.max(1e-30).log10()).max(SPECTRUM_DB_FLOOR);
     let interpolated = |f: f64| -> f32 {
         let pos = (f * n_fft / fs).clamp(k_start as f64, k_end as f64);
         let k0 = pos.floor() as usize;
@@ -456,7 +457,6 @@ impl EqUi {
                     octaves,
                     &mut self.an_prefix,
                     &mut self.an_vals_in[..n],
-                    floor_db,
                 );
             }
             if show_out {
@@ -469,7 +469,6 @@ impl EqUi {
                     octaves,
                     &mut self.an_prefix,
                     &mut self.an_vals_out[..n],
-                    floor_db,
                 );
             }
             if show_ext {
@@ -482,7 +481,6 @@ impl EqUi {
                     octaves,
                     &mut self.an_prefix,
                     &mut self.an_vals_ext[..n],
-                    floor_db,
                 );
             }
             n
@@ -769,7 +767,6 @@ mod tests {
             1.0 / 3.0,
             &mut prefix,
             &mut out,
-            -120.0,
         );
         assert!(out[0].abs() < 1e-3, "flat spectrum changed to {}", out[0]);
         // One quieter bin lowers the band average slightly but stays close to 0 dB.
@@ -784,7 +781,6 @@ mod tests {
             1.0 / 3.0,
             &mut prefix,
             &mut out,
-            -120.0,
         );
         assert!(
             out[0] < -0.01 && out[0] > -1.0,
@@ -808,7 +804,6 @@ mod tests {
             1.0 / 24.0,
             &mut prefix,
             &mut out,
-            -120.0,
         );
         for pair in out.windows(2) {
             assert!((pair[1] - pair[0]).abs() < 2.0);

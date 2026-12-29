@@ -28,6 +28,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 pub(crate) const BV_WINDOW_MUST_CLOSE: u32 = WM_USER + 1;
 pub(crate) const BV_REQUEST_REDRAW: u32 = WM_USER + 2;
 pub(crate) const BV_REQUEST_POLL: u32 = WM_USER + 3;
+pub(crate) const BV_REQUEST_HOST_RESIZE: u32 = WM_USER + 4;
 
 /// A simple wrapper around a HWND.
 ///
@@ -411,6 +412,11 @@ pub trait PostMessageExt {
     #[inline]
     fn post_request_poll(&self) {
         unsafe { self.post_message(BV_REQUEST_POLL, 0, 0) }
+    }
+
+    #[inline]
+    fn post_request_host_resize(&self) {
+        unsafe { self.post_message(BV_REQUEST_HOST_RESIZE, 0, 0) }
     }
 }
 

@@ -1,5 +1,6 @@
 use crate::{HandlerError, WindowSize};
 use std::cell::RefCell;
+use std::rc::Rc;
 
 /// A special handler for the Window thread to wake up and call methods on the main thread.
 ///
@@ -61,7 +62,7 @@ pub trait HostCallbacks: 'static {
 pub struct Host {
     #[cfg(target_os = "linux")]
     pub(crate) main_thread: Option<Box<dyn HostMainThreadCaller>>,
-    pub(crate) callbacks: Option<RefCell<Box<dyn HostCallbacks>>>,
+    pub(crate) callbacks: Option<Rc<RefCell<Box<dyn HostCallbacks>>>>,
 }
 
 impl Default for Host {
@@ -111,8 +112,14 @@ impl Host {
     /// If another callback handler was already set, it is replaced.
     #[inline]
     pub fn with_callbacks(mut self, callbacks: impl HostCallbacks) -> Self {
-        self.callbacks = Some(RefCell::new(Box::new(callbacks)));
+        self.callbacks = Some(Rc::new(RefCell::new(Box::new(callbacks))));
         self
+    }
+
+    /// Shared handle to the host callbacks, used by window resize requests that must go through
+    /// the host rather than resizing the child window directly.
+    pub(crate) fn callbacks_handle(&self) -> Option<Rc<RefCell<Box<dyn HostCallbacks>>>> {
+        self.callbacks.clone()
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]

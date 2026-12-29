@@ -19,15 +19,50 @@ mod widgets;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use egui::{Color32, Rect, Stroke};
+use egui::{Color32, Rect, Stroke, Vec2};
 use eq_core::{BandKind, BandParams as CoreBandParams};
 use nice_plug::context::gui::{GuiContext, ParamSetter};
+use nice_plug_egui::baseview::dpi::{LogicalSize, Size as BaseviewSize};
+use nice_plug_egui::resizable_window::paint_resize_corner;
 use nice_plug_egui::{Frame, NiceEguiApp};
 
 use crate::analyzer::{AnalyzerShared, AuditionState, ListenMode, ANALYZER_FFT_SIZE};
 use crate::params::{EqParams, ScSection, MAX_DYN_INSTANCES, NUM_BANDS, SC_SRC_EXT, SC_SRC_FULL};
 use modifiers::UiMods;
 use widgets::{apply_core, release_transient_focus, reset_band};
+
+pub(crate) const INITIAL_WINDOW_SIZE: (f32, f32) = (1040.0, 640.0);
+const PANEL_MARGIN: i8 = 8;
+const PANEL_MARGIN_SIZE: f32 = PANEL_MARGIN as f32;
+const SIDEBAR_DEFAULT_WIDTH: f32 = 340.0;
+/// Narrower sidebars clip their control rows, so the minimum matches the default.
+const SIDEBAR_MIN_WIDTH: f32 = SIDEBAR_DEFAULT_WIDTH;
+const SIDEBAR_MAX_WIDTH: f32 = 520.0;
+/// Graph width at the initial window size and default sidebar width.
+const REFERENCE_GRAPH_WIDTH: f32 =
+    INITIAL_WINDOW_SIZE.0 - SIDEBAR_DEFAULT_WIDTH - 2.0 * PANEL_MARGIN_SIZE;
+/// Half the reference graph width and height. The minimum window keeps at least this much graph.
+const MIN_GRAPH_WIDTH: f32 = REFERENCE_GRAPH_WIDTH * 0.5;
+/// Graph height at the initial window size with the one-line toolbar and panel margins.
+const REFERENCE_GRAPH_HEIGHT: f32 = 591.0;
+const MIN_GRAPH_HEIGHT: f32 = REFERENCE_GRAPH_HEIGHT * 0.5;
+pub(crate) const MIN_WINDOW_SIZE: (f32, f32) = (
+    SIDEBAR_MIN_WIDTH + MIN_GRAPH_WIDTH + 2.0 * PANEL_MARGIN_SIZE,
+    // Round the half-point minimum up so a whole-point window stays above the graph floor.
+    INITIAL_WINDOW_SIZE.1 - REFERENCE_GRAPH_HEIGHT + MIN_GRAPH_HEIGHT + 0.5,
+);
+/// How long we wait until a too-small window during a resize gets corrected, to avoid flickering.
+const MIN_SIZE_SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
+/// Retry interval for a minimum-size request the host may have ignored or dropped.
+const MIN_SIZE_RETRY: std::time::Duration = std::time::Duration::from_millis(150);
+const SCALE_OPTIONS: [(f32, &str, &str); 6] = [
+    (0.75, "75%", "Scale the interface to 75%"),
+    (1.0, "100%", "Scale the interface to 100%"),
+    (1.25, "125%", "Scale the interface to 125%"),
+    (1.5, "150%", "Scale the interface to 150%"),
+    (1.75, "175%", "Scale the interface to 175%"),
+    (2.0, "200%", "Scale the interface to 200%"),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SettingsTab {
@@ -101,6 +136,15 @@ pub struct EqUi {
     settings_tab: SettingsTab,
     /// Pin the band list at the bottom of the sidebar instead of scrolling it with the editor.
     band_list_fixed: bool,
+    /// Last undersized viewport, minimum-size request and when it was sent. Repeating requests
+    /// are rate limited, but retried because a request made during a resize drag may be dropped.
+    last_min_size_request: Option<(Vec2, Vec2, std::time::Instant)>,
+    /// Undersized viewport and when it was last seen to change, used to wait for the user to
+    /// finish resizing before restoring the minimum.
+    undersized_since: Option<(Vec2, std::time::Instant)>,
+    /// Zoom factor seen on the previous pass. egui reports a transiently scaled viewport on the
+    /// pass where a zoom change takes effect, which must not trigger the minimum-size fallback.
+    last_zoom: f32,
     // Analyzer scratch buffers and per-band curve cache (allocated once).
     curves: graph::CurveCache,
     an_raw_l: Vec<f32>,
@@ -171,6 +215,9 @@ impl EqUi {
             mods: UiMods::default(),
             settings_tab: SettingsTab::Visualizer,
             band_list_fixed: false,
+            last_min_size_request: None,
+            undersized_since: None,
+            last_zoom: 1.0,
             curves: graph::CurveCache::default(),
             an_raw_l: vec![0.0; ANALYZER_FFT_SIZE],
             an_raw_r: vec![0.0; ANALYZER_FFT_SIZE],
@@ -362,7 +409,140 @@ impl EqUi {
         self.selected = Some(idx);
         true
     }
+
+    /// Read the current viewport size as egui sees it (logical points). If the host has resized
+    /// below the minimum, ask it for the missing axis back at the minimum size.
+    fn request_minimum_window_size(&mut self, ctx: &egui::Context, frame: &mut Frame) {
+        let current = ctx.content_rect().size();
+        let min = Vec2::new(MIN_WINDOW_SIZE.0, MIN_WINDOW_SIZE.1);
+        let Some(target) = min_size_request(current, min) else {
+            self.last_min_size_request = None;
+            self.undersized_since = None;
+            return;
+        };
+        let now = std::time::Instant::now();
+        let stable_since = match self.undersized_since {
+            Some((last, since)) if sizes_close(last, current) => since,
+            _ => {
+                self.undersized_since = Some((current, now));
+                ctx.request_repaint_after(MIN_SIZE_SETTLE);
+                return;
+            }
+        };
+        let stable_for = now.saturating_duration_since(stable_since);
+        if stable_for < MIN_SIZE_SETTLE {
+            ctx.request_repaint_after(MIN_SIZE_SETTLE - stable_for);
+            return;
+        }
+        if let Some((last_current, last_target, sent_at)) = self.last_min_size_request {
+            if sizes_close(last_current, current) && sizes_close(last_target, target) {
+                let elapsed = now.saturating_duration_since(sent_at);
+                if elapsed < MIN_SIZE_RETRY {
+                    ctx.request_repaint_after(MIN_SIZE_RETRY - elapsed);
+                    return;
+                }
+            }
+        }
+        // A zoom-aware ResizeHint in nice-plug-egui would let the host enforce the scaled minimum
+        // directly. Until we get that, this is our ugly fallback.
+        request_host_window_size(frame, target * ctx.zoom_factor());
+        self.last_min_size_request = Some((current, target, now));
+        ctx.request_repaint_after(MIN_SIZE_RETRY);
+    }
+
+    /// Resize grip at the bottom-right corner. It clamps to the minimum in egui points and asks
+    /// the host for the resulting host-logical size.
+    fn draw_resize_grip(&self, ui: &mut egui::Ui, frame: &mut Frame) {
+        const GRIP_ID: &str = "editor_resize_grip";
+        let viewport = ui.clip_rect();
+        let corner = Rect::from_min_size(viewport.max - Vec2::splat(16.0), Vec2::splat(16.0));
+        let response = ui.interact(corner, egui::Id::unique(GRIP_ID), egui::Sense::drag());
+        let state_id = egui::Id::unique((GRIP_ID, "drag_start"));
+        if response.dragged() {
+            if let Some(delta) = response.total_drag_delta() {
+                let start = ui.data_mut(|data| {
+                    *data.get_persisted_mut_or_insert_with(state_id, || viewport.max.to_vec2())
+                });
+                let min = Vec2::new(MIN_WINDOW_SIZE.0, MIN_WINDOW_SIZE.1);
+                let desired = (start + delta).max(min);
+                request_host_window_size(frame, desired * ui.ctx().zoom_factor());
+            }
+        } else if response.drag_stopped() {
+            ui.data_mut(|data| data.remove::<Vec2>(state_id));
+        }
+        paint_resize_corner(ui, &response);
+    }
+
+    fn draw_editor(&mut self, ui: &mut egui::Ui, gui_context: &GuiContext) {
+        // Header with a small margin from the view border; the sidebar and graph share the same
+        // top margin so their contents start on the same line.
+        egui::Frame::new()
+            .inner_margin(egui::Margin {
+                left: 8,
+                right: 8,
+                top: 8,
+                bottom: 2,
+            })
+            .show(ui, |ui| self.draw_toolbar(ui, gui_context));
+        let panel_margin = egui::Margin::same(PANEL_MARGIN);
+        let sidebar_max = sidebar_max_width(ui.available_width());
+        egui::Panel::right("band_panel")
+            .resizable(true)
+            .default_size(SIDEBAR_DEFAULT_WIDTH)
+            .size_range(SIDEBAR_MIN_WIDTH..=sidebar_max)
+            .frame(egui::Frame::new().inner_margin(panel_margin))
+            .show(ui, |ui| {
+                self.draw_side_panel(ui, gui_context);
+            });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().inner_margin(panel_margin))
+            .show(ui, |ui| self.draw_graph(ui, gui_context));
+        let any_dynamics = (0..NUM_BANDS)
+            .any(|i| self.params.bands[i].is_enabled() && self.params.bands[i].any_dynamics_on());
+        // Publish button clicks made this frame and clear modes whose target became invalid.
+        self.sync_listening_state();
+        if any_dynamics || self.analyzer_visible() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(33));
+        }
+        release_transient_focus(ui.ctx());
+    }
 }
+
+/// Upper bound for the sidebar's outer width at the current window width: the graph must keep
+/// its minimum width even when the sidebar is dragged as wide as possible.
+fn sidebar_max_width(available_width: f32) -> f32 {
+    (available_width - MIN_GRAPH_WIDTH - 2.0 * PANEL_MARGIN_SIZE)
+        .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
+}
+
+/// Requested viewport size when either axis is below `min`, leaving the other axis unchanged.
+fn min_size_request(current: Vec2, min: Vec2) -> Option<Vec2> {
+    const TOLERANCE: f32 = 0.5;
+    let mut target = current;
+    if current.x + TOLERANCE < min.x {
+        target.x = min.x;
+    }
+    if current.y + TOLERANCE < min.y {
+        target.y = min.y;
+    }
+    (target != current).then_some(target)
+}
+
+fn sizes_close(a: Vec2, b: Vec2) -> bool {
+    (a.x - b.x).abs() < 0.5 && (a.y - b.y).abs() < 0.5
+}
+
+/// Ask the host to resize the editor window. `host_logical` is in the host's logical units
+/// (egui points multiplied by the zoom factor).
+fn request_host_window_size(frame: &Frame, host_logical: Vec2) {
+    let size = BaseviewSize::Logical(LogicalSize::new(
+        host_logical.x as f64,
+        host_logical.y as f64,
+    ));
+    let _ = frame.baseview_window().request_resize(size);
+}
+
 impl NiceEguiApp for EqUi {
     fn build(
         &mut self,
@@ -381,49 +561,31 @@ impl NiceEguiApp for EqUi {
             style.visuals.widgets.hovered.corner_radius = 3.0.into();
             style.visuals.widgets.inactive.corner_radius = 2.0.into();
         });
+        // Scale changes go through the fixed presets in Appearance; egui's built-in shortcuts
+        // step by 10% over a much wider range.
+        egui_ctx.options_mut(|options| options.zoom_with_keyboard = false);
         self.gui_context = Some(nice_gui_ctx);
         Ok(())
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut Frame) {
         let Some(gui_context) = self.gui_context.clone() else {
             return;
         };
+        let zoom = ui.ctx().zoom_factor();
+        if (zoom - self.last_zoom).abs() > 0.001 {
+            self.last_zoom = zoom;
+            self.last_min_size_request = None;
+            self.undersized_since = None;
+        } else {
+            self.request_minimum_window_size(ui.ctx(), frame);
+        }
         self.mods = UiMods::from_ui(ui);
         self.reconcile_used_flags();
         self.sync_listening_state();
         self.validate_sidechain_eq_editor();
-        // Header with a small margin from the view border; the sidebar and graph share the same
-        // top margin so their contents start on the same line.
-        egui::Frame::new()
-            .inner_margin(egui::Margin {
-                left: 8,
-                right: 8,
-                top: 8,
-                bottom: 2,
-            })
-            .show(ui, |ui| self.draw_toolbar(ui, &gui_context));
-        let panel_margin = egui::Margin::same(8);
-        egui::Panel::right("band_panel")
-            .resizable(true)
-            .default_size(340.0)
-            .size_range(320.0..=520.0)
-            .frame(egui::Frame::new().inner_margin(panel_margin))
-            .show(ui, |ui| {
-                self.draw_side_panel(ui, &gui_context);
-            });
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().inner_margin(panel_margin))
-            .show(ui, |ui| self.draw_graph(ui, &gui_context));
-        let any_dynamics = (0..NUM_BANDS)
-            .any(|i| self.params.bands[i].is_enabled() && self.params.bands[i].any_dynamics_on());
-        // Publish button clicks made this frame and clear modes whose target became invalid.
-        self.sync_listening_state();
-        if any_dynamics || self.analyzer_visible() {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(33));
-        }
-        release_transient_focus(ui.ctx());
+        self.draw_editor(ui, &gui_context);
+        self.draw_resize_grip(ui, frame);
     }
 }
 
@@ -440,6 +602,82 @@ mod tests {
     use super::*;
     use crate::params::{BandKindParam, BandParamSet};
     use nice_plug::prelude::*;
+
+    #[test]
+    fn minimum_window_keeps_half_the_initial_graph() {
+        struct MockCtx;
+        impl GuiContextInner for MockCtx {
+            fn plugin_api(&self) -> PluginApi {
+                PluginApi::Clap
+            }
+            unsafe fn raw_begin_set_parameter(&self, _param: ParamPtr) {}
+            unsafe fn raw_set_parameter_normalized(&self, _param: ParamPtr, _normalized: f32) {}
+            unsafe fn raw_end_set_parameter(&self, _param: ParamPtr) {}
+            fn get_state(&self) -> PluginState {
+                unimplemented!("not needed for layout")
+            }
+            fn set_state(&self, _state: PluginState) {}
+            fn request_restart(&self) {}
+        }
+
+        fn graph_rect_at(size: Vec2) -> Rect {
+            let params = Arc::new(EqParams::default());
+            let mut ui_state = EqUi::new(
+                params,
+                Arc::new(AtomicU32::new(48_000.0f32.to_bits())),
+                Arc::new(AtomicU32::new(0)),
+                Arc::new((0..NUM_BANDS).map(|_| AtomicU32::new(0)).collect()),
+                Arc::new(AnalyzerShared::new()),
+                Arc::new(AuditionState::new()),
+            );
+            let gui_context = GuiContext::new(Arc::new(MockCtx));
+            ui_state.gui_context = Some(gui_context.clone());
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| ui_state.draw_editor(ui, &gui_context));
+            output.textures_delta.clear();
+            ui_state.graph_rect.expect("graph drawn")
+        }
+
+        let initial = graph_rect_at(Vec2::new(INITIAL_WINDOW_SIZE.0, INITIAL_WINDOW_SIZE.1));
+        let minimum = graph_rect_at(Vec2::new(MIN_WINDOW_SIZE.0, MIN_WINDOW_SIZE.1));
+        assert!(
+            minimum.width() >= initial.width() * 0.5 - 0.5,
+            "initial graph {} wide, minimum graph {} wide",
+            initial.width(),
+            minimum.width()
+        );
+        assert!(
+            minimum.height() >= initial.height() * 0.5 - 0.5,
+            "initial graph {} tall, minimum graph {} tall",
+            initial.height(),
+            minimum.height()
+        );
+    }
+
+    #[test]
+    fn minimum_size_request_only_raises_undersized_axes() {
+        let min = Vec2::new(698.0, 345.0);
+        assert_eq!(min_size_request(Vec2::new(900.0, 500.0), min), None);
+        assert_eq!(
+            min_size_request(Vec2::new(600.0, 500.0), min),
+            Some(Vec2::new(698.0, 500.0))
+        );
+        assert_eq!(
+            min_size_request(Vec2::new(900.0, 300.0), min),
+            Some(Vec2::new(900.0, 345.0))
+        );
+        assert_eq!(min_size_request(Vec2::new(600.0, 300.0), min), Some(min));
+        assert_eq!(
+            min_size_request(Vec2::new(698.2, 345.2), min),
+            None,
+            "sub-pixel rounding must not trigger a resize"
+        );
+    }
+
     #[test]
     fn used_flag_tracks_band_added_to_band_deleted() {
         let b = BandParamSet::new(0);

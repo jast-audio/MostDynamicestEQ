@@ -102,6 +102,16 @@ impl WindowState {
         Ok(())
     }
 
+    /// Asks the host to resize a parented window, or resizes directly when there is no host.
+    /// The request is posted to the event loop because callers may be inside a draw callback,
+    /// where a synchronous resize would re-enter the window handler.
+    pub fn request_resize(&self, size: Size) -> Result<(), super::PlatformError> {
+        let new_size = self.shared.sizing_strategy.adjust_size(size, self.size());
+        self.shared.pending_host_resize.set(Some(new_size));
+        self.hwnd.post_request_host_resize();
+        Ok(())
+    }
+
     pub fn set_mouse_cursor(&self, mouse_cursor: MouseCursor) -> Result<(), super::PlatformError> {
         self.cursor_icon.set(mouse_cursor);
         if let Ok(cursor) = SystemCursor::load(mouse_cursor) {
@@ -171,6 +181,8 @@ pub struct WindowSharedState {
     pub fallback_scale_factor: Cell<Option<f64>>,
     pub resize_host_originated: Cell<bool>,
     pub destroy_host_originated: Cell<bool>,
+    pub host_callbacks: Option<Rc<RefCell<Box<dyn crate::host::HostCallbacks>>>>,
+    pub pending_host_resize: Cell<Option<WindowSize>>,
     pub dpi_scaling_strategy: Cell<DpiScalingStrategy>,
 
     pub user32: LibraryModule<ExtendedUser32>,
@@ -182,8 +194,24 @@ pub struct WindowSharedState {
 
 impl WindowSharedState {
     pub fn new(user32: LibraryModule<ExtendedUser32>, init: &WindowInitializer) -> Rc<Self> {
+        let configured_sizing = SizingStrategy::from_settings(&init.settings);
+        let host_callbacks = init.host.callbacks_handle();
+        // A hosted window must follow the size the host gives it. Clamping it locally to the
+        // minimum can make the child larger than its host frame, which clips the editor instead
+        // of letting the plugin ask the host to restore the minimum size.
+        let sizing_strategy = if host_callbacks.is_some() {
+            match configured_sizing {
+                SizingStrategy::Resizable { .. } => SizingStrategy::Resizable {
+                    min_size: None,
+                    max_size: None,
+                },
+                SizingStrategy::Fixed => SizingStrategy::Fixed,
+            }
+        } else {
+            configured_sizing
+        };
         let state = Self {
-            sizing_strategy: SizingStrategy::from_settings(&init.settings),
+            sizing_strategy,
             user32,
             hwnd: None.into(),
 
@@ -191,6 +219,8 @@ impl WindowSharedState {
             is_alive: true.into(),
             resize_host_originated: false.into(),
             destroy_host_originated: false.into(),
+            host_callbacks,
+            pending_host_resize: None.into(),
             delayed_redraw_timers: TimerList::new(BaseviewWindow::handle_delayed_redraw_wm_timer),
             user_timers: TimerList::new(BaseviewWindow::handle_user_wm_timer),
             window_waker_source: WindowWakerSource::new(),

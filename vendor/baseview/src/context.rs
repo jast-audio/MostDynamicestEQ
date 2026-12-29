@@ -61,6 +61,22 @@ impl WindowContext {
         Ok(())
     }
 
+    /// Requests a resize from the host when the window is parented, falling back to resizing the
+    /// window directly when there is no host callback. Use this for plugin-initiated resizes;
+    /// [`Self::resize`] only applies the size locally and does not notify the host.
+    #[cfg(target_os = "windows")]
+    pub fn request_resize(&self, size: impl Into<Size>) -> Result<(), Error> {
+        self.inner.request_resize(size.into())?;
+        Ok(())
+    }
+
+    /// Requests a resize from the host when supported, falling back to resizing the window
+    /// directly.
+    #[cfg(not(target_os = "windows"))]
+    pub fn request_resize(&self, size: impl Into<Size>) -> Result<(), Error> {
+        self.resize(size)
+    }
+
     /// Resizes this window to the given `size`.
     ///
     /// The given `size` can either be in [physical](dpi::PhysicalSize) or

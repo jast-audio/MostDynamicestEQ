@@ -273,6 +273,15 @@ impl EqUi {
                             }
                         }
                         SettingsTab::Appearance => {
+                            let current_scale = ui.ctx().zoom_factor();
+                            if let Some(scale) = choice_row(
+                                ui,
+                                "Scale",
+                                current_scale,
+                                &super::SCALE_OPTIONS,
+                            ) {
+                                ui.ctx().set_zoom_factor(scale);
+                            }
                             ui.checkbox(&mut self.band_list_fixed, "Pin band list")
                                 .on_hover_text("Keep the band list always visible at the bottom of the sidebar");
                             ui.small(if self.band_list_fixed {
@@ -1125,7 +1134,7 @@ impl EqUi {
                             }
                         });
                     });
-                    header.body(|ui| {
+                    header.body_unindented(|ui| {
                         if action != DynCardAction::Remove {
                             self.draw_dynamics_tab_inner(
                                 ui,

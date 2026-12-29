@@ -439,7 +439,8 @@ impl Default for EqPlugin {
             solo_delay: ModeDelay::new(),
             egui_state: EguiEditorState::from_size(
                 nice_plug::editor::dpi::Size::Logical(nice_plug::editor::dpi::LogicalSize::new(
-                    1040.0, 640.0,
+                    ui::INITIAL_WINDOW_SIZE.0 as f64,
+                    ui::INITIAL_WINDOW_SIZE.1 as f64,
                 )),
                 1.0,
             ),
@@ -756,6 +757,12 @@ impl Plugin for EqPlugin {
             RepaintNotifier::new(),
             EguiNiceSettings {
                 title: "MostDynamicestEQ".to_owned(),
+                resize_hint: ResizeHint::resizable().with_min_logical_size(
+                    nice_plug::editor::dpi::LogicalSize::new(
+                        ui::MIN_WINDOW_SIZE.0,
+                        ui::MIN_WINDOW_SIZE.1,
+                    ),
+                ),
                 ..Default::default()
             },
             ui::EqUi::new(

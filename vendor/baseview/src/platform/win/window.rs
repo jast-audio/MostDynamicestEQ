@@ -919,6 +919,19 @@ unsafe fn wnd_proc_inner(
             window_bv.handle_poll();
             Some(0)
         }
+
+        BV_REQUEST_HOST_RESIZE => {
+            if let Some(new_size) = window_state.shared.pending_host_resize.take() {
+                if window_state.shared.host_callbacks.is_some() {
+                    if let Err(e) = window_bv.request_host_resize(new_size) {
+                        warn!("Host resize request failed: {}", e);
+                    }
+                } else if let Err(e) = window_state.resize(new_size.into()) {
+                    warn!("Window resize failed: {}", e);
+                }
+            }
+            Some(0)
+        }
         _ => None,
     }
 }

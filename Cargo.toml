@@ -5,8 +5,10 @@ members = ["crates/eq-core", "crates/eq-plugin"]
 # Local patch: on Windows baseview's keyboard hook blindly removed every key message addressed
 # to the plugin window, so keys the editor ignores (e.g. Space for REAPER's play toggle) never
 # reached the host's own keyboard hooks. The patched copy only removes keys the handler captured
-# and leaves ignored ones in the queue. Drop this once baseview (or its successor used by
-# nice-plug-egui) ships that behaviour upstream.
+# and leaves ignored ones in the queue. It also adds a host-aware resize request so editor-driven
+# resizes (scale changes and minimum-size enforcement) go through the host instead of only moving
+# the embedded child window. Drop this once baseview (or its successor used by nice-plug-egui)
+# ships those behaviours upstream.
 [patch.crates-io]
 baseview = { path = "vendor/baseview" }
 

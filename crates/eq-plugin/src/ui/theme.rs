@@ -20,9 +20,23 @@ pub(super) fn with_alpha(c: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
 }
 
+const BAND_HSV_SATURATION: f32 = 0.58;
+const BAND_HSV_VALUE: f32 = 0.96;
+const BAND_HSV_DIM_VALUE: f32 = 0.52;
+
 pub(super) fn band_color(i: usize) -> Color32 {
+    band_color_with_value(i, BAND_HSV_VALUE)
+}
+
+/// Darkened opaque variant used for non-focused handles/markers so the graph behind them does not
+/// show through.
+pub(super) fn band_color_dim(i: usize) -> Color32 {
+    band_color_with_value(i, BAND_HSV_DIM_VALUE)
+}
+
+fn band_color_with_value(i: usize, value: f32) -> Color32 {
     let h = (i as f32 * 0.618_034) % 1.0;
-    hsv_to_rgb(h, 0.58, 0.96)
+    hsv_to_rgb(h, BAND_HSV_SATURATION, value)
 }
 
 fn hsv_to_rgb(h: f32, s: f32, v: f32) -> Color32 {
@@ -55,6 +69,17 @@ pub(super) fn lighten(c: Color32, amount: f32) -> Color32 {
 mod tests {
     use super::*;
     use crate::params::NUM_BANDS;
+
+    #[test]
+    fn dim_band_colors_are_opaque_and_darker() {
+        for i in 0..NUM_BANDS {
+            let full = band_color(i);
+            let dim = band_color_dim(i);
+            assert_eq!(dim.a(), 255);
+            let sum = |c: Color32| c.r() as u32 + c.g() as u32 + c.b() as u32;
+            assert!(sum(dim) < sum(full), "band {i} dim colour is not darker");
+        }
+    }
 
     #[test]
     fn band_colors_are_distinct_and_opaque() {

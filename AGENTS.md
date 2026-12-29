@@ -44,5 +44,6 @@ Message structure: title always, rest only where it truly adds something relevan
 * Paragraph(s): for bug fixes, the problem and what caused it. Concise but enough to understand the
   full interaction.
 * Paragraph(s): for features/refactors, the reasoning/goal.
-* Details: concrete units of change as bullets, on a logical level, not code level. If more than 5,
-  group into logical sections with a short header for each.
+* Details: concrete units of change as bullets, on a logical level, not code level. If a unit of
+  change was already fully covered by the previous paragraphs, omit it. If there are more than 5
+  units of change left, split into logical sub-sections (e.g. by subsection and/or common goal).

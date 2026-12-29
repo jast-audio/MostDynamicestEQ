@@ -9,7 +9,7 @@ use nice_plug::context::gui::ParamSetter;
 use nice_plug::params::InternalParamMut;
 use nice_plug::prelude::*;
 
-use super::theme::{lighten, COL_DANGER, COL_TEXT};
+use super::theme::{lighten, with_alpha, COL_DANGER, COL_TEXT};
 use crate::params::{BandKindParam, BandParamSet, DynamicsParamSet, ShapeParam};
 /// Fixed-width label column shared by the control rows so the controls line up even for long
 /// labels.
@@ -420,7 +420,7 @@ fn paint_toggle_frame(
         }
     } else if hovered {
         match tint {
-            Some(c) => Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 45),
+            Some(c) => with_alpha(c, 45),
             None => visuals.weak_bg_fill,
         }
     } else {

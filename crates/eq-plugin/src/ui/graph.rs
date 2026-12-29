@@ -11,7 +11,8 @@ use nice_plug::context::gui::GuiContext;
 
 use super::modifiers::UiMods;
 use super::theme::{
-    band_color, COL_BG, COL_GRID, COL_GRID_DIM, COL_GRID_STRONG, COL_OVERALL, COL_PHASE, COL_TEXT,
+    band_color, with_alpha, COL_BG, COL_GRID, COL_GRID_DIM, COL_GRID_STRONG, COL_OVERALL,
+    COL_PHASE, COL_TEXT,
 };
 use super::widgets::{fill_between, set_f32};
 use super::{EqUi, SidechainEqTarget};
@@ -360,7 +361,7 @@ impl EqUi {
         let painter = painter.with_clip_rect(rect);
         painter.rect_filled(rect, 0.0, COL_BG);
         self.draw_grid(&painter, rect, range);
-        if self.analyzer_on {
+        if self.analyzer_visible() {
             self.draw_analyzer(&painter, rect, fs);
         }
 
@@ -395,7 +396,7 @@ impl EqUi {
         for (idx, curve) in &curves {
             let selected = *idx == self.sidechain_eq_selected;
             if selected && chain.enabled {
-                let fill = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 45);
+                let fill = with_alpha(color, 45);
                 fill_curve_to_zero(&painter, rect, curve, range, fill);
             }
             let c = if selected {
@@ -446,7 +447,7 @@ impl EqUi {
 
         painter.rect_filled(rect, 0.0, COL_BG);
         self.draw_grid(&painter, rect, range);
-        if self.analyzer_on {
+        if self.analyzer_visible() {
             self.draw_analyzer(&painter, rect, fs);
         }
         if let Some(pr) = phase_rect {
@@ -724,8 +725,7 @@ impl EqUi {
             } else {
                 51
             };
-            let fill =
-                Color32::from_rgba_unmultiplied(v.color.r(), v.color.g(), v.color.b(), alpha);
+            let fill = with_alpha(v.color, alpha);
             fill_curve_to_zero(&painter, rect, &v.curve, range, fill);
         }
         for v in &views {
@@ -759,7 +759,7 @@ impl EqUi {
         // Ghost curve + handle for the hovered hot zone
         if let Some((_, _, core)) = ghost {
             let design = design_band(&core, fs);
-            let ghost_color = Color32::from_rgba_unmultiplied(255, 255, 255, 32);
+            let ghost_color = with_alpha(Color32::WHITE, 32);
             let ghost_curve: Vec<f32> = freqs
                 .iter()
                 .map(|&f| design.response_db(f, fs) as f32)
@@ -786,7 +786,7 @@ impl EqUi {
             } else if selected {
                 v.color
             } else {
-                Color32::from_rgba_unmultiplied(v.color.r(), v.color.g(), v.color.b(), 128)
+                with_alpha(v.color, 128)
             };
             let marker = |offset: Vec2| {
                 let rect = Rect::from_center_size(v.handle + offset, Vec2::splat(r));
@@ -803,11 +803,7 @@ impl EqUi {
                 }
             }
             if v.inactive {
-                painter.circle_filled(
-                    v.handle,
-                    r,
-                    Color32::from_rgba_unmultiplied(22, 24, 28, 190),
-                );
+                painter.circle_filled(v.handle, r, with_alpha(COL_BG, 190));
                 painter.circle_stroke(v.handle, r, Stroke::new(1.6, v.color.gamma_multiply(0.5)));
                 painter.text(
                     v.handle,
@@ -821,7 +817,7 @@ impl EqUi {
                     v.color
                 } else {
                     // 50 % transparent fill for handles that are not currently focused.
-                    Color32::from_rgba_unmultiplied(v.color.r(), v.color.g(), v.color.b(), 128)
+                    with_alpha(v.color, 128)
                 };
                 painter.circle_filled(v.handle, r, fill);
                 painter.circle_stroke(
@@ -893,11 +889,11 @@ impl EqUi {
                 w.inactive.bg_fill = Color32::TRANSPARENT;
                 w.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(86, 94, 108));
                 w.inactive.fg_stroke = Stroke::new(1.0, COL_TEXT);
-                w.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 16);
-                w.hovered.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 16);
+                w.hovered.weak_bg_fill = with_alpha(Color32::WHITE, 16);
+                w.hovered.bg_fill = with_alpha(Color32::WHITE, 16);
                 w.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(120, 128, 142));
-                w.open.weak_bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 16);
-                w.open.bg_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 16);
+                w.open.weak_bg_fill = with_alpha(Color32::WHITE, 16);
+                w.open.bg_fill = with_alpha(Color32::WHITE, 16);
                 ui.spacing_mut().button_padding = Vec2::new(4.0, 1.0);
                 let range = egui::ComboBox::from_id_salt("db_range")
                     .selected_text(format!("±{:.0}", new_range))

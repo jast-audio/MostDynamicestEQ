@@ -67,23 +67,61 @@ impl Default for CaptureRing {
     }
 }
 
+/// Stereo pair of capture rings, pushed in lockstep so the UI can compute per-channel
+/// spectra and link them by frequency bin.
+pub struct StereoCaptureRing {
+    pub left: CaptureRing,
+    pub right: CaptureRing,
+}
+
+impl StereoCaptureRing {
+    pub fn new() -> Self {
+        Self {
+            left: CaptureRing::new(),
+            right: CaptureRing::new(),
+        }
+    }
+
+    #[inline]
+    pub fn push(&self, l: f32, r: f32) {
+        self.left.push(l);
+        self.right.push(r);
+    }
+
+    /// Copy the most recent `out_l.len()` samples of each channel (oldest first).
+    pub fn latest_into(&self, out_l: &mut [f32], out_r: &mut [f32]) {
+        self.left.latest_into(out_l);
+        self.right.latest_into(out_r);
+    }
+
+    pub fn clear(&self) {
+        self.left.clear();
+        self.right.clear();
+    }
+}
+
+impl Default for StereoCaptureRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Shared analyzer tap state: input, output and external-sidechain capture rings plus an enable
-/// flag so the audio thread skips the atomics while no editor is showing the analyzer.
+/// flag so the audio thread skips the atomics while no analyzer view is showing.
 pub struct AnalyzerShared {
     pub enabled: AtomicBool,
-    pub input: CaptureRing,
-    pub output: CaptureRing,
-    /// External sidechain (aux input) mono mixdown, used by the sidechain EQ analyzer view.
-    pub ext_input: CaptureRing,
+    pub input: StereoCaptureRing,
+    pub output: StereoCaptureRing,
+    pub ext_input: StereoCaptureRing,
 }
 
 impl AnalyzerShared {
     pub fn new() -> Self {
         Self {
             enabled: AtomicBool::new(false),
-            input: CaptureRing::new(),
-            output: CaptureRing::new(),
-            ext_input: CaptureRing::new(),
+            input: StereoCaptureRing::new(),
+            output: StereoCaptureRing::new(),
+            ext_input: StereoCaptureRing::new(),
         }
     }
 }

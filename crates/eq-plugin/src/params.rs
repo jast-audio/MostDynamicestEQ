@@ -13,8 +13,9 @@ mod sidechain;
 pub use band::BandParamSet;
 pub use dynamics::{BandDynSnap, DynSnap, DynStructure, DynamicsParamSet};
 pub use enums::{
-    BandKindParam, ChannelModeParam, DetectorParam, DynamicsModeParam, KernelPresetParam,
-    OversampleParam, PhaseModeParam, SaturationKindParam, ShapeParam, WeightingParam,
+    AnalyzerResolutionParam, AnalyzerTiltParam, BandKindParam, ChannelModeParam, DetectorParam,
+    DynamicsModeParam, KernelPresetParam, OversampleParam, PhaseModeParam, SaturationKindParam,
+    ShapeParam, WeightingParam,
 };
 pub use persisted::{DynOrder, Persisted};
 pub use sidechain::{sc_eq_supported, PersistedSidechain, ScEntry, ScSection, ScSourcePreset};
@@ -46,6 +47,20 @@ pub struct EqParams {
     pub bypass: BoolParam,
     #[nested(array, group = "Bands")]
     pub bands: [BandParamSet; NUM_BANDS],
+    #[persist = "an_io"]
+    analyzer_io: Persisted<bool>,
+    #[persist = "an_ext"]
+    analyzer_ext: Persisted<bool>,
+    #[persist = "an_range"]
+    analyzer_range_db: Persisted<f32>,
+    #[persist = "an_resolution"]
+    analyzer_resolution: Persisted<AnalyzerResolutionParam>,
+    #[persist = "an_attack"]
+    analyzer_attack_ms: Persisted<f32>,
+    #[persist = "an_release"]
+    analyzer_release_ms: Persisted<f32>,
+    #[persist = "an_tilt"]
+    analyzer_tilt: Persisted<AnalyzerTiltParam>,
 }
 
 impl Default for EqParams {
@@ -53,6 +68,86 @@ impl Default for EqParams {
         Self {
             bypass: BoolParam::new("Bypass", false),
             bands: std::array::from_fn(BandParamSet::new),
+            analyzer_io: Persisted::new(true),
+            analyzer_ext: Persisted::new(false),
+            analyzer_range_db: Persisted::new(80.0),
+            analyzer_resolution: Persisted::new(AnalyzerResolutionParam::Max),
+            analyzer_attack_ms: Persisted::new(15.0),
+            analyzer_release_ms: Persisted::new(150.0),
+            analyzer_tilt: Persisted::new(AnalyzerTiltParam::DbOct3),
         }
+    }
+}
+
+impl EqParams {
+    pub fn analyzer_io(&self) -> bool {
+        self.analyzer_io.get()
+    }
+
+    pub fn set_analyzer_io(&self, on: bool) {
+        self.analyzer_io.set(on);
+    }
+
+    pub fn analyzer_ext(&self) -> bool {
+        self.analyzer_ext.get()
+    }
+
+    pub fn set_analyzer_ext(&self, on: bool) {
+        self.analyzer_ext.set(on);
+    }
+
+    pub fn analyzer_range_db(&self) -> f32 {
+        let v = self.analyzer_range_db.get();
+        if v.is_finite() {
+            v.clamp(40.0, 140.0)
+        } else {
+            80.0
+        }
+    }
+
+    pub fn set_analyzer_range_db(&self, value: f32) {
+        self.analyzer_range_db.set(value);
+    }
+
+    pub fn analyzer_resolution(&self) -> AnalyzerResolutionParam {
+        self.analyzer_resolution.get()
+    }
+
+    pub fn set_analyzer_resolution(&self, value: AnalyzerResolutionParam) {
+        self.analyzer_resolution.set(value);
+    }
+
+    pub fn analyzer_attack_ms(&self) -> f32 {
+        let v = self.analyzer_attack_ms.get();
+        if v.is_finite() {
+            v.clamp(15.0, 100.0)
+        } else {
+            15.0
+        }
+    }
+
+    pub fn set_analyzer_attack_ms(&self, value: f32) {
+        self.analyzer_attack_ms.set(value);
+    }
+
+    pub fn analyzer_release_ms(&self) -> f32 {
+        let v = self.analyzer_release_ms.get();
+        if v.is_finite() {
+            v.clamp(25.0, 1000.0)
+        } else {
+            150.0
+        }
+    }
+
+    pub fn set_analyzer_release_ms(&self, value: f32) {
+        self.analyzer_release_ms.set(value);
+    }
+
+    pub fn analyzer_tilt(&self) -> AnalyzerTiltParam {
+        self.analyzer_tilt.get()
+    }
+
+    pub fn set_analyzer_tilt(&self, value: AnalyzerTiltParam) {
+        self.analyzer_tilt.set(value);
     }
 }

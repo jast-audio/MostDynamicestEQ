@@ -11,6 +11,14 @@ pub(super) const COL_DANGER: Color32 = Color32::from_rgb(224, 96, 96);
 pub(super) const COL_OVERALL: Color32 = Color32::from_rgb(240, 242, 246);
 /// Combined phase curve: pure magenta at 50 % opacity.
 pub(super) const COL_PHASE: Color32 = Color32::from_rgba_unmultiplied_const(255, 0, 255, 128);
+/// Base colours of the analyzer spectra and its dBFS axis labels.
+pub(super) const COL_ANALYZER_INPUT: Color32 = Color32::from_rgb(130, 145, 170);
+pub(super) const COL_ANALYZER_OUTPUT: Color32 = Color32::from_rgb(110, 210, 255);
+pub(super) const COL_ANALYZER_EXT: Color32 = Color32::from_rgb(255, 160, 80);
+
+pub(super) fn with_alpha(c: Color32, alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
+}
 
 pub(super) fn band_color(i: usize) -> Color32 {
     let h = (i as f32 * 0.618_034) % 1.0;
@@ -37,7 +45,10 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> Color32 {
 /// Lighten a colour towards white by `amount` (0..=1), keeping its alpha.
 pub(super) fn lighten(c: Color32, amount: f32) -> Color32 {
     let lift = |v: u8| (v as f32 + (255.0 - v as f32) * amount).clamp(0.0, 255.0) as u8;
-    Color32::from_rgba_unmultiplied(lift(c.r()), lift(c.g()), lift(c.b()), c.a())
+    with_alpha(
+        Color32::from_rgb(lift(c.r()), lift(c.g()), lift(c.b())),
+        c.a(),
+    )
 }
 
 #[cfg(test)]

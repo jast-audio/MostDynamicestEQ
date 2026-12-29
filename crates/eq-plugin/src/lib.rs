@@ -30,16 +30,18 @@ mod params;
 mod sidechain;
 mod ui;
 
-use analyzer::{AnalyzerShared, AuditionState, CaptureRing, DelayRing, ListenMode, ModeDelay};
+use analyzer::{
+    AnalyzerShared, AuditionState, DelayRing, ListenMode, ModeDelay, StereoCaptureRing,
+};
 use dynamics_slot::DynamicsSlot;
 use sidechain::SidechainSourceBank;
 
 pub use params::{
-    sc_band_source, BandDynSnap, BandKindParam, BandParamSet, ChannelModeParam, DetectorParam,
-    DynSnap, DynStructure, DynamicsModeParam, EqParams, KernelPresetParam, OversampleParam,
-    PhaseModeParam, SaturationKindParam, ScEntry, ScSection, ScSourcePreset, ShapeParam,
-    WeightingParam, MAX_DYN_INSTANCES, NUM_BANDS, NUM_SC_SOURCES, SC_BAND_BASE, SC_SRC_EXT,
-    SC_SRC_FULL, SC_SRC_OWN,
+    sc_band_source, AnalyzerResolutionParam, AnalyzerTiltParam, BandDynSnap, BandKindParam,
+    BandParamSet, ChannelModeParam, DetectorParam, DynSnap, DynStructure, DynamicsModeParam,
+    EqParams, KernelPresetParam, OversampleParam, PhaseModeParam, SaturationKindParam, ScEntry,
+    ScSection, ScSourcePreset, ShapeParam, WeightingParam, MAX_DYN_INSTANCES, NUM_BANDS,
+    NUM_SC_SOURCES, SC_BAND_BASE, SC_SRC_EXT, SC_SRC_FULL, SC_SRC_OWN,
 };
 
 use linear_phase::{snapshot_latency, BandInput, LinearEngine, SatBandSnap, SatSlots};
@@ -670,7 +672,7 @@ impl EqPlugin {
     ) -> ProcessStatus {
         self.clear_live_reductions();
         if analyzer_on {
-            capture_mono(channels, num_channels, samples, &self.analyzer.output);
+            capture_stereo(channels, num_channels, samples, &self.analyzer.output);
         }
         ProcessStatus::Normal
     }
@@ -820,12 +822,12 @@ impl Plugin for EqPlugin {
 
         let analyzer_on = self.analyzer.enabled.load(Ordering::Relaxed);
         if analyzer_on {
-            capture_mono(channels, num_channels, samples, &self.analyzer.input);
+            capture_stereo(channels, num_channels, samples, &self.analyzer.input);
             if let Some(bus) = aux.inputs.first_mut() {
                 let ext = bus.as_slice();
                 let ext_channels = ext.len().min(2);
                 if ext_channels > 0 {
-                    capture_mono(ext, ext_channels, samples, &self.analyzer.ext_input);
+                    capture_stereo(ext, ext_channels, samples, &self.analyzer.ext_input);
                 }
             }
         }
@@ -1031,7 +1033,7 @@ impl Plugin for EqPlugin {
         }
 
         if analyzer_on {
-            capture_mono(channels, num_channels, samples, &self.analyzer.output);
+            capture_stereo(channels, num_channels, samples, &self.analyzer.output);
         }
         self.publish_reductions(&run);
         ProcessStatus::Normal
@@ -1069,15 +1071,21 @@ fn render_filter_mode(
     }
 }
 
-/// Average the input/output channels to mono and append to an analyzer capture ring.
-fn capture_mono(channels: &[&mut [f32]], num_channels: usize, samples: usize, ring: &CaptureRing) {
+/// Push the input channels as stereo pairs into an analyzer capture ring, duplicating mono input
+/// into both channels.
+fn capture_stereo(
+    channels: &[&mut [f32]],
+    num_channels: usize,
+    samples: usize,
+    ring: &StereoCaptureRing,
+) {
     if num_channels >= 2 {
         for (&l, &r) in channels[0][..samples].iter().zip(&channels[1][..samples]) {
-            ring.push(0.5 * (l + r));
+            ring.push(l, r);
         }
     } else {
         for &x in &channels[0][..samples] {
-            ring.push(x);
+            ring.push(x, x);
         }
     }
 }

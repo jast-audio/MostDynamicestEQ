@@ -26,7 +26,6 @@ use nice_plug_egui::{Frame, NiceEguiApp};
 
 use crate::analyzer::{AnalyzerShared, AuditionState, ListenMode, ANALYZER_FFT_SIZE};
 use crate::params::{EqParams, ScSection, MAX_DYN_INSTANCES, NUM_BANDS, SC_SRC_EXT, SC_SRC_FULL};
-use analyzer_view::ANALYZER_DEFAULT_RANGE_DB;
 use modifiers::UiMods;
 use widgets::{apply_core, release_transient_focus, reset_band};
 
@@ -71,8 +70,10 @@ pub struct EqUi {
     analyzer: Arc<AnalyzerShared>,
     /// Shared transient solo/delta state (UI → audio).
     audition: Arc<AuditionState>,
-    /// UI-local toggle: draw the input/output FFT overlay. Defaults on with a fresh editor.
+    /// UI-local toggle: draw the input/output FFT overlay. Defaults to the persisted setting.
     analyzer_on: bool,
+    /// UI-local toggle: draw the external-sidechain FFT overlay.
+    analyzer_ext_on: bool,
     /// Analyzer vertical range in dB below 0 dBFS (the floor is minus this value).
     analyzer_range_db: f32,
     /// UI-local toggle: overlay the combined wrapped EQ phase on the lower half of the graph.
@@ -102,17 +103,26 @@ pub struct EqUi {
     band_list_fixed: bool,
     // Analyzer scratch buffers and per-band curve cache (allocated once).
     curves: graph::CurveCache,
-    an_raw_in: Vec<f32>,
-    an_raw_out: Vec<f32>,
+    an_raw_l: Vec<f32>,
+    an_raw_r: Vec<f32>,
     an_fft: Vec<eq_core::C>,
+    an_tmp_l: Vec<f32>,
+    an_tmp_r: Vec<f32>,
     an_db_in: Vec<f32>,
     an_db_out: Vec<f32>,
+    an_db_ext: Vec<f32>,
+    an_vals_in: Vec<f32>,
+    an_vals_out: Vec<f32>,
+    an_vals_ext: Vec<f32>,
     an_smooth_in: Vec<f32>,
     an_smooth_out: Vec<f32>,
-    /// Per-bin pixel x positions and pixel-domain pre-smoothed analyser values.
+    an_smooth_ext: Vec<f32>,
+    an_smooth_key: Option<u64>,
+    an_weight_db: Vec<f32>,
+    an_prefix: Vec<f32>,
+    an_freqs: Vec<f64>,
     an_x: Vec<f32>,
-    an_px_in: Vec<f32>,
-    an_px_out: Vec<f32>,
+    an_last_time: Option<std::time::Instant>,
 }
 
 impl EqUi {
@@ -125,8 +135,14 @@ impl EqUi {
         audition: Arc<AuditionState>,
     ) -> Self {
         let bins = ANALYZER_FFT_SIZE / 2 + 1;
-        // Fresh editor: listening modes always start off; the analyzer starts on.
-        analyzer.enabled.store(true, Ordering::Relaxed);
+        // Fresh editor: listening modes always start off; analyzer toggles/range load from
+        // persisted state.
+        let analyzer_on = params.analyzer_io();
+        let analyzer_ext_on = params.analyzer_ext();
+        let analyzer_range_db = params.analyzer_range_db();
+        analyzer
+            .enabled
+            .store(analyzer_on || analyzer_ext_on, Ordering::Relaxed);
         audition.clear();
         Self {
             params,
@@ -142,8 +158,9 @@ impl EqUi {
             graph_rect: None,
             analyzer,
             audition,
-            analyzer_on: true,
-            analyzer_range_db: ANALYZER_DEFAULT_RANGE_DB,
+            analyzer_on,
+            analyzer_ext_on,
+            analyzer_range_db,
             phase_view: false,
             delta: false,
             solo_on: false,
@@ -155,17 +172,37 @@ impl EqUi {
             settings_tab: SettingsTab::Visualizer,
             band_list_fixed: false,
             curves: graph::CurveCache::default(),
-            an_raw_in: vec![0.0; ANALYZER_FFT_SIZE],
-            an_raw_out: vec![0.0; ANALYZER_FFT_SIZE],
+            an_raw_l: vec![0.0; ANALYZER_FFT_SIZE],
+            an_raw_r: vec![0.0; ANALYZER_FFT_SIZE],
             an_fft: vec![eq_core::C::ZERO; ANALYZER_FFT_SIZE],
+            an_tmp_l: vec![-120.0; bins],
+            an_tmp_r: vec![-120.0; bins],
             an_db_in: vec![-120.0; bins],
             an_db_out: vec![-120.0; bins],
-            an_smooth_in: vec![-ANALYZER_DEFAULT_RANGE_DB; bins],
-            an_smooth_out: vec![-ANALYZER_DEFAULT_RANGE_DB; bins],
+            an_db_ext: vec![-120.0; bins],
+            an_vals_in: vec![0.0; bins],
+            an_vals_out: vec![0.0; bins],
+            an_vals_ext: vec![0.0; bins],
+            an_smooth_in: vec![-80.0; bins],
+            an_smooth_out: vec![-80.0; bins],
+            an_smooth_ext: vec![-80.0; bins],
+            an_smooth_key: None,
+            an_weight_db: vec![0.0; bins],
+            an_prefix: vec![0.0; bins + 1],
+            an_freqs: vec![0.0; bins],
             an_x: vec![0.0; bins],
-            an_px_in: vec![0.0; bins],
-            an_px_out: vec![0.0; bins],
+            an_last_time: None,
         }
+    }
+
+    pub(super) fn analyzer_visible(&self) -> bool {
+        self.analyzer_on || self.analyzer_ext_on
+    }
+
+    fn sync_analyzer_enabled(&self) {
+        self.analyzer
+            .enabled
+            .store(self.analyzer_visible(), Ordering::Relaxed);
     }
 
     fn sample_rate(&self) -> f64 {
@@ -382,7 +419,7 @@ impl NiceEguiApp for EqUi {
             .any(|i| self.params.bands[i].is_enabled() && self.params.bands[i].any_dynamics_on());
         // Publish button clicks made this frame and clear modes whose target became invalid.
         self.sync_listening_state();
-        if any_dynamics || self.analyzer_on {
+        if any_dynamics || self.analyzer_visible() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(33));
         }

@@ -1,8 +1,6 @@
 //! Header toolbar and focused-band editor: filter, dynamics and saturation sections plus the
 //! phase engine popout.
 
-use std::sync::atomic::Ordering;
-
 use egui::Color32;
 use eq_core::dynamics::{SidechainEqBand, SidechainEqChain, SC_EQ_MAX_BANDS};
 use eq_core::params::{
@@ -22,11 +20,11 @@ use super::widgets::{
 };
 use super::{EqUi, SettingsTab, SidechainEqTarget};
 use crate::params::{
-    sc_band_source, sc_eq_supported, BandKindParam, BandParamSet, ChannelModeParam, DetectorParam,
-    DynamicsModeParam, DynamicsParamSet, KernelPresetParam, OversampleParam, PhaseModeParam,
-    SaturationKindParam, ScEntry, ScSection, ScSourcePreset, ShapeParam, WeightingParam,
-    MAX_DYN_INSTANCES, NUM_BANDS, NUM_SC_SOURCES, SC_BAND_BASE, SC_SRC_EXT, SC_SRC_FULL,
-    SC_SRC_OWN,
+    sc_band_source, sc_eq_supported, AnalyzerResolutionParam, AnalyzerTiltParam, BandKindParam,
+    BandParamSet, ChannelModeParam, DetectorParam, DynamicsModeParam, DynamicsParamSet,
+    KernelPresetParam, OversampleParam, PhaseModeParam, SaturationKindParam, ScEntry, ScSection,
+    ScSourcePreset, ShapeParam, WeightingParam, MAX_DYN_INSTANCES, NUM_BANDS, NUM_SC_SOURCES,
+    SC_BAND_BASE, SC_SRC_EXT, SC_SRC_FULL, SC_SRC_OWN,
 };
 
 fn sat_summary(b: &BandParamSet, pre: bool) -> String {
@@ -143,7 +141,8 @@ impl EqUi {
             let ms = latency as f64 * 1000.0 / self.sample_rate();
             ui.label(egui::RichText::new(format!("Latency: {latency} samples ({ms:.2} ms)")).small().color(COL_TEXT));
             ui.separator();
-            let settings_active = self.analyzer_on || self.phase_view || self.band_list_fixed;
+            let settings_active =
+                self.analyzer_visible() || self.phase_view || self.band_list_fixed;
             let settings = toggle_button(ui, settings_active, "Settings")
                 .on_hover_text("Visualizer and appearance options");
             egui::Popup::menu(&settings)
@@ -174,14 +173,25 @@ impl EqUi {
                     ui.separator();
                     match self.settings_tab {
                         SettingsTab::Visualizer => {
-                            let analyzer_changed = ui
-                                .checkbox(&mut self.analyzer_on, "Analyzer")
-                                .on_hover_text("Show the input/output spectrum analyzer")
-                                .changed();
-                            if analyzer_changed {
-                                self.analyzer
-                                    .enabled
-                                    .store(self.analyzer_on, Ordering::Relaxed);
+                            let mut io = self.analyzer_on;
+                            if ui
+                                .checkbox(&mut io, "Input/output spectrum")
+                                .on_hover_text("Show the input and output spectrum analyzer")
+                                .changed()
+                            {
+                                self.analyzer_on = io;
+                                self.params.set_analyzer_io(io);
+                                self.sync_analyzer_enabled();
+                            }
+                            let mut ext = self.analyzer_ext_on;
+                            if ui
+                                .checkbox(&mut ext, "External sidechain spectrum")
+                                .on_hover_text("Show the external sidechain input spectrum")
+                                .changed()
+                            {
+                                self.analyzer_ext_on = ext;
+                                self.params.set_analyzer_ext(ext);
+                                self.sync_analyzer_enabled();
                             }
                             // Sidebar-style button row instead of a ComboBox: a nested popup would
                             // close this one on the first click. Range is shown in dB below 0 dBFS.
@@ -199,6 +209,64 @@ impl EqUi {
                             );
                             if let Some(range) = range {
                                 self.analyzer_range_db = range;
+                                self.params.set_analyzer_range_db(range);
+                            }
+                            let res_options = choices(
+                                AnalyzerResolutionParam::ALL,
+                                AnalyzerResolutionParam::short_label,
+                                AnalyzerResolutionParam::label,
+                            );
+                            if let Some(res) = choice_row(
+                                ui,
+                                "Resolution",
+                                self.params.analyzer_resolution(),
+                                &res_options,
+                            ) {
+                                self.params.set_analyzer_resolution(res);
+                            }
+                            ui.label(egui::RichText::new("Speed").strong());
+                            let mut attack = self.params.analyzer_attack_ms();
+                            let attack_changed = ui
+                                .horizontal(|ui| {
+                                    label_cell(ui, "Attack");
+                                    ui.add(
+                                        egui::Slider::new(&mut attack, 15.0..=100.0)
+                                            .suffix(" ms")
+                                            .fixed_decimals(0),
+                                    )
+                                    .changed()
+                                })
+                                .inner;
+                            if attack_changed {
+                                self.params.set_analyzer_attack_ms(attack);
+                            }
+                            let mut release = self.params.analyzer_release_ms();
+                            let release_changed = ui
+                                .horizontal(|ui| {
+                                    label_cell(ui, "Release");
+                                    ui.add(
+                                        egui::Slider::new(&mut release, 25.0..=1000.0)
+                                            .suffix(" ms")
+                                            .fixed_decimals(0),
+                                    )
+                                    .changed()
+                                })
+                                .inner;
+                            if release_changed {
+                                self.params.set_analyzer_release_ms(release);
+                            }
+                            let tilt_options = choices(
+                                AnalyzerTiltParam::ALL,
+                                AnalyzerTiltParam::short_label,
+                                AnalyzerTiltParam::label,
+                            );
+                            if let Some(tilt) = choice_row(
+                                ui,
+                                "Tilt",
+                                self.params.analyzer_tilt(),
+                                &tilt_options,
+                            ) {
+                                self.params.set_analyzer_tilt(tilt);
                             }
                             ui.checkbox(&mut self.phase_view, "Phase response")
                                 .on_hover_text("Show the combined phase response of all filters in the bottom half of the graph");

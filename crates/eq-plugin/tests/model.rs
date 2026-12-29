@@ -6,9 +6,9 @@ use eq_core::dynamics::{DetectorMode, DynamicsMode, SidechainEqBand, SidechainEq
 use eq_core::params::{GAIN_MAX_DB, TILT_MAX_GAIN_DB};
 use eq_core::{BandKind, NEUTRAL_Q};
 use eq_plugin::{
-    BandKindParam, BandParamSet, ChannelModeParam, DetectorParam, DynamicsModeParam, EqParams,
-    KernelPresetParam, PhaseModeParam, ScEntry, ScSection, WeightingParam, MAX_DYN_INSTANCES,
-    NUM_BANDS, SC_SRC_FULL, SC_SRC_OWN,
+    AnalyzerResolutionParam, AnalyzerTiltParam, BandKindParam, BandParamSet, ChannelModeParam,
+    DetectorParam, DynamicsModeParam, EqParams, KernelPresetParam, PhaseModeParam, ScEntry,
+    ScSection, WeightingParam, MAX_DYN_INSTANCES, NUM_BANDS, SC_SRC_FULL, SC_SRC_OWN,
 };
 use nice_plug::prelude::*;
 
@@ -197,6 +197,39 @@ fn persisted_mode_settings_survive_state_round_trip() {
 }
 
 #[test]
+fn persisted_analyzer_settings_survive_state_round_trip() {
+    let source = EqParams::default();
+    assert!(source.analyzer_io());
+    assert!(!source.analyzer_ext());
+    assert_eq!(source.analyzer_range_db(), 80.0);
+    assert_eq!(source.analyzer_resolution(), AnalyzerResolutionParam::Max);
+    assert_eq!(source.analyzer_attack_ms(), 15.0);
+    assert_eq!(source.analyzer_release_ms(), 150.0);
+    assert_eq!(source.analyzer_tilt(), AnalyzerTiltParam::DbOct3);
+    source.set_analyzer_io(false);
+    source.set_analyzer_ext(true);
+    source.set_analyzer_range_db(120.0);
+    source.set_analyzer_resolution(AnalyzerResolutionParam::Bpo3);
+    source.set_analyzer_attack_ms(40.0);
+    source.set_analyzer_release_ms(400.0);
+    source.set_analyzer_tilt(AnalyzerTiltParam::Iso226_80Phon);
+    let fields = source.serialize_fields();
+
+    let restored = EqParams::default();
+    restored.deserialize_fields(&fields);
+    assert!(!restored.analyzer_io());
+    assert!(restored.analyzer_ext());
+    assert_eq!(restored.analyzer_range_db(), 120.0);
+    assert_eq!(
+        restored.analyzer_resolution(),
+        AnalyzerResolutionParam::Bpo3
+    );
+    assert_eq!(restored.analyzer_attack_ms(), 40.0);
+    assert_eq!(restored.analyzer_release_ms(), 400.0);
+    assert_eq!(restored.analyzer_tilt(), AnalyzerTiltParam::Iso226_80Phon);
+}
+
+#[test]
 fn persisted_sidechain_matrix_survives_state_round_trip() {
     use eq_plugin::ScSourcePreset;
 
@@ -336,6 +369,8 @@ fn persisted_enum_discriminants_match_all_indices_and_round_trip() {
 
     check!(PhaseModeParam, PhaseModeParam::Minimum);
     check!(ChannelModeParam, ChannelModeParam::Stereo);
+    check!(AnalyzerResolutionParam, AnalyzerResolutionParam::Max);
+    check!(AnalyzerTiltParam, AnalyzerTiltParam::DbOct3);
     check!(KernelPresetParam, KernelPresetParam::Balanced);
     check!(SaturationKindParam, SaturationKindParam::Off);
     check!(OversampleParam, OversampleParam::X2);

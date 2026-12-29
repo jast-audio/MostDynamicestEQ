@@ -378,6 +378,41 @@ fn rms_coeff(mode: DetectorMode, fs: f64) -> f64 {
     }
 }
 
+/// Coefficients (ascending) of a degree-4 polynomial approximation to
+/// `10·log10(1 + u)` for `u ∈ [0, 1]`, max error ~3.5e-4 dB.
+const LOG10_MANTISSA_POLY: [f64; 5] = [
+    0.000_344_920_049_770_27,
+    4.325_424_437_797_681,
+    -2.019_558_099_548_548_5,
+    0.940_024_794_058_266_1,
+    -0.236_129_964_191_097_83,
+];
+
+/// `10·log10(2)` (dB per binary exponent).
+const DB_PER_OCTAVE: f64 = 3.010_299_956_639_812;
+
+/// Convert a nonnegative power `x²` to dB (`10·log10(power)`), floored at [`LEVEL_FLOOR_DB`].
+///
+/// Extracts the binary exponent and evaluates a small polynomial for the mantissa instead of
+/// calling `f64::log10`; max error is ~3.5e-4 dB.
+#[inline]
+fn power_to_db(power: f64) -> f64 {
+    const FLOOR_POWER: f64 = 1e-16;
+    if power.is_nan() || power <= FLOOR_POWER {
+        return LEVEL_FLOOR_DB;
+    }
+    if power.is_infinite() {
+        return f64::INFINITY;
+    }
+    let bits = power.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    let mantissa = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52));
+    let u = mantissa - 1.0;
+    let c = &LOG10_MANTISSA_POLY;
+    let mantissa_db = (((c[4] * u + c[3]) * u + c[2]) * u + c[1]) * u + c[0];
+    exponent as f64 * DB_PER_OCTAVE + mantissa_db
+}
+
 #[derive(Clone, Debug)]
 pub struct Detector {
     pub mode: DetectorMode,
@@ -414,15 +449,17 @@ impl Detector {
     /// [`LEVEL_FLOOR_DB`].
     #[inline]
     pub fn process(&mut self, x: f64) -> f64 {
-        let level = match self.mode {
-            DetectorMode::Peak => x.abs(),
+        let power = match self.mode {
+            // Peak amplitude squared; 10·log10(x²) = 20·log10(|x|).
+            DetectorMode::Peak => x * x,
+            // The RMS state is already mean-square power: convert directly to dB without sqrt.
             DetectorMode::Rms { .. } => {
                 let c = self.coeff;
                 self.state = c * self.state + (1.0 - c) * x * x;
-                self.state.max(0.0).sqrt()
+                self.state.max(0.0)
             }
         };
-        (20.0 * level.max(1e-30).log10()).max(LEVEL_FLOOR_DB)
+        power_to_db(power)
     }
 }
 
@@ -1104,4 +1141,29 @@ pub fn effective_value_db(static_db: f64, r_db: f64, limit_db: f64) -> f64 {
 #[inline]
 pub fn effective_tilt_db_oct(static_db_oct: f64, r_db: f64) -> f64 {
     effective_value_db(static_db_oct, r_db, TILT_MAX_GAIN_DB)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn power_to_db_matches_log10_within_accuracy_target() {
+        let mut worst = 0.0f64;
+        for i in -1590..=640 {
+            let db = i as f64 / 10.0;
+            let power = 10f64.powf(db / 10.0);
+            let expected = 10.0 * power.log10();
+            let got = power_to_db(power);
+            worst = worst.max((got - expected).abs());
+        }
+        assert!(
+            worst < 0.001,
+            "power_to_db max error {worst} dB exceeds target"
+        );
+        assert_eq!(power_to_db(0.0), LEVEL_FLOOR_DB);
+        assert_eq!(power_to_db(-1.0), LEVEL_FLOOR_DB);
+        assert_eq!(power_to_db(f64::NAN), LEVEL_FLOOR_DB);
+        assert_eq!(power_to_db(f64::INFINITY), f64::INFINITY);
+    }
 }

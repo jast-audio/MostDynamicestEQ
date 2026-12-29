@@ -338,8 +338,8 @@ fn ballistics_attack_release_direction_and_reset() {
 #[test]
 fn peak_and_rms_detectors() {
     let mut peak = Detector::new(DetectorMode::Peak, FS);
-    approx(peak.process(0.5), 20.0 * 0.5f64.log10(), 1e-9, "peak 0.5");
-    approx(peak.process(-1.0), 0.0, 1e-9, "peak full scale");
+    approx(peak.process(0.5), 20.0 * 0.5f64.log10(), 1e-3, "peak 0.5");
+    approx(peak.process(-1.0), 0.0, 1e-3, "peak full scale");
     approx(
         peak.process(0.0),
         LEVEL_FLOOR_DB,
@@ -569,7 +569,7 @@ fn upward_modes_boost_and_map_to_gain_like_bands_only() {
     approx(
         effective_value_db(0.0, r, 36.0),
         15.0,
-        1e-9,
+        1e-3,
         "bell boost from upward compression",
     );
     approx(

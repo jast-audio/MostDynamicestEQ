@@ -393,9 +393,14 @@ pub(super) fn step_slope(options: &[f64], current: f64, dir: i32) -> f64 {
 pub(super) fn step_arrow(ui: &mut egui::Ui, glyph: &str, tip: &str) -> bool {
     ui.spacing_mut().button_padding.x = 2.0;
     ui.spacing_mut().item_spacing.x = 4.0;
-    ui.add(egui::Button::new(glyph).small())
-        .on_hover_text(tip)
-        .clicked()
+    let side = ui.spacing().interact_size.y;
+    ui.add(
+        egui::Button::new(glyph)
+            .small()
+            .min_size(Vec2::new(side, side)),
+    )
+    .on_hover_text(tip)
+    .clicked()
 }
 
 /// Paint the frame of a selectable button-like widget: selected buttons are blue and get a
@@ -457,9 +462,10 @@ pub(super) fn toggle_button(ui: &mut egui::Ui, selected: bool, text: &str) -> eg
         .painter()
         .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER);
     let padding = ui.spacing().button_padding;
+    let min_height = ui.spacing().interact_size.y;
     let size = Vec2::new(
-        galley.size().x + 2.0 * padding.x,
-        (galley.size().y + 2.0 * padding.y).max(ui.spacing().interact_size.y),
+        (galley.size().x + 2.0 * padding.x).max(min_height),
+        (galley.size().y + 2.0 * padding.y).max(min_height),
     );
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let fg = paint_toggle_frame(ui, rect, &response, selected, None);

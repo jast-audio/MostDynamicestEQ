@@ -13,10 +13,9 @@ use nice_plug::context::gui::{GuiContext, ParamSetter};
 use super::theme::{band_color, COL_TEXT};
 use super::widgets::{
     attach_value_context_menu, ballistics_shape_buttons, band_kind_row, chevron_button, choice_row,
-    choices, compact_button_spacing, compact_label, compact_param_field, fmt_freq,
-    headphones_button, label_cell, reset_dynamics_instance, set_bool, set_enum, set_f32,
-    slider_row, slider_row_with_range, slope_row, toggle_button, trash_button, value_slider_row,
-    Precision,
+    choices, compact_button_spacing, compact_param_field, fmt_freq, headphones_button, label_cell,
+    reset_dynamics_instance, set_bool, set_enum, set_f32, slider_row, slider_row_with_range,
+    slope_row, toggle_button, trash_button, value_slider_row, Precision, FONT_SIZE_MID,
 };
 use super::{EqUi, SettingsTab, SidechainEqTarget};
 use crate::params::{
@@ -34,12 +33,12 @@ fn sat_summary(b: &BandParamSet, pre: bool) -> String {
     if kind == SaturationKindParam::Off {
         "Off".to_owned()
     } else {
-        format!(
-            "{} · {:+.1} dB · {}",
-            kind.short_label(),
-            drive,
-            os.short_label()
-        )
+        let mut s = format!("{} · {:+.1} dB", kind.short_label(), drive);
+        if os != OversampleParam::Off {
+            s.push_str(" · ");
+            s.push_str(os.short_label());
+        }
+        s
     }
 }
 /// Whether the Filter tab shows the Q slider: order-1 LP/HP and shelves are a single real pole
@@ -523,9 +522,9 @@ impl EqUi {
         slider_row(
             ui,
             "Mix",
-            "",
+            " %",
             Precision::General,
-            "Blend between clean (0) and saturated (1)",
+            "Blend between clean (0 %) and saturated (100 %)",
             setter,
             b.sat_mix(pre),
         );
@@ -705,16 +704,7 @@ impl EqUi {
             }
         };
         if let Some(caption) = caption {
-            ui.horizontal(|ui| {
-                compact_label(ui, caption);
-                if source == SC_SRC_OWN {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        feedback_toggle(ui);
-                    });
-                }
-            });
-        } else if source == SC_SRC_OWN {
-            ui.horizontal(|ui| feedback_toggle(ui));
+            ui.label(egui::RichText::new(caption).strong());
         }
         if show_weight {
             if let Some(w) = Self::entry_slider(
@@ -776,6 +766,11 @@ impl EqUi {
                 attach_value_context_menu(&response, rms, 5.0, 1.0, 100.0, |v| {
                     e.rms_ms = v;
                     b.set_sc_entry(section, source, e);
+                });
+            }
+            if source == SC_SRC_OWN {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    feedback_toggle(ui)
                 });
             }
         });
@@ -884,6 +879,7 @@ impl EqUi {
         b: &DynamicsParamSet,
         section: ScSection,
         title: &str,
+        tooltip: &str,
         band_labels: &[String],
         available_bands: &[(usize, String)],
         band_idx: usize,
@@ -891,7 +887,8 @@ impl EqUi {
         open_target: &mut Option<SidechainEqTarget>,
     ) {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(title).strong());
+            ui.label(egui::RichText::new(title).strong())
+                .on_hover_text(tooltip);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 Self::draw_add_source_menu(ui, b, section, available_bands);
             });
@@ -946,15 +943,20 @@ impl EqUi {
                         removed.enabled = false;
                         b.set_sc_entry(section, s, removed);
                     }
-                    let resp = ui.button(format!(
-                        "{} · {}",
-                        e.detector.short_label(),
-                        e.weighting.short_label()
-                    ));
+                    let resp = if e.weighting == WeightingParam::None {
+                        ui.button(e.detector.short_label())
+                    } else {
+                        ui.button(format!(
+                            "{} · {}",
+                            e.detector.short_label(),
+                            e.weighting.short_label()
+                        ))
+                    };
                     egui::Popup::menu(&resp)
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .show(|ui| {
                             ui.set_min_width(200.0);
+                            ui.set_max_width(300.0);
                             Self::draw_contributor_settings(
                                 ui,
                                 setter,
@@ -1087,8 +1089,10 @@ impl EqUi {
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 ui.add(
-                                    egui::Label::new(egui::RichText::new(summary).small())
-                                        .truncate(),
+                                    egui::Label::new(
+                                        egui::RichText::new(summary).size(FONT_SIZE_MID),
+                                    )
+                                    .truncate(),
                                 )
                                 .on_hover_text(
                                     "Mode, threshold, ratio, attack/release and sidechain preset",
@@ -1130,7 +1134,9 @@ impl EqUi {
                             }
                             if let Some(live) = live {
                                 let color = if on { band_color(i) } else { COL_TEXT };
-                                ui.label(egui::RichText::new(live).small().color(color));
+                                ui.label(
+                                    egui::RichText::new(live).size(FONT_SIZE_MID).color(color),
+                                );
                             }
                         });
                     });
@@ -1235,7 +1241,7 @@ impl EqUi {
             "Attack",
             " ms",
             Precision::General,
-            "Attack time (10-90 %) in ms.",
+            "Attack time (10-90 %) in ms",
             setter,
             &b.attack,
         );
@@ -1244,7 +1250,7 @@ impl EqUi {
             "Release",
             " ms",
             Precision::General,
-            "Release time (10-90 %) in ms.",
+            "Release time (10-90 %) in ms",
             setter,
             &b.release,
         );
@@ -1272,7 +1278,7 @@ impl EqUi {
                 &b.range,
                 " dB",
                 Precision::General,
-                "Maximum gain change in dB.",
+                "Maximum gain change in dB",
                 56.0,
             );
         });
@@ -1349,7 +1355,7 @@ impl EqUi {
                 (
                     ScSourcePreset::Custom,
                     "Custom",
-                    "Build a custom additive / relative sidechain",
+                    "Build a custom sidechain. You can subtract a baseline level from the sidechain signal",
                 ),
             ] {
                 if toggle_button(ui, source == value, label)
@@ -1370,20 +1376,13 @@ impl EqUi {
         } else {
             source
         };
-        let amount_tip = "How strongly the relative sources influence detection";
 
         match source {
             ScSourcePreset::Band | ScSourcePreset::Full | ScSourcePreset::Ext => {
-                let (section, src, label) = match source {
-                    ScSourcePreset::Band => (ScSection::Additive, SC_SRC_OWN, "Band (additive)"),
-                    ScSourcePreset::Full => {
-                        (ScSection::Additive, SC_SRC_FULL, "Fullband (additive)")
-                    }
-                    _ => (
-                        ScSection::Additive,
-                        SC_SRC_EXT,
-                        "External sidechain (additive)",
-                    ),
+                let (section, src) = match source {
+                    ScSourcePreset::Band => (ScSection::Additive, SC_SRC_OWN),
+                    ScSourcePreset::Full => (ScSection::Additive, SC_SRC_FULL),
+                    _ => (ScSection::Additive, SC_SRC_EXT),
                 };
                 ui.add_space(3.0);
                 Self::draw_contributor_settings(
@@ -1393,7 +1392,7 @@ impl EqUi {
                     section,
                     src,
                     false,
-                    Some(label),
+                    None,
                     band_idx,
                     slot,
                     &mut open_target,
@@ -1401,9 +1400,9 @@ impl EqUi {
             }
             ScSourcePreset::Rel | ScSourcePreset::RelExt => {
                 let (rel_src, rel_label) = if source == ScSourcePreset::Rel {
-                    (SC_SRC_FULL, "Wideband (relative to)")
+                    (SC_SRC_FULL, "Fullband (baseline)")
                 } else {
-                    (SC_SRC_EXT, "External sidechain (relative to)")
+                    (SC_SRC_EXT, "External sidechain (baseline)")
                 };
                 ui.add_space(3.0);
                 Self::draw_contributor_settings(
@@ -1413,7 +1412,7 @@ impl EqUi {
                     ScSection::Additive,
                     SC_SRC_OWN,
                     false,
-                    Some("Band (additive)"),
+                    None,
                     band_idx,
                     slot,
                     &mut open_target,
@@ -1439,7 +1438,8 @@ impl EqUi {
                     setter,
                     b,
                     ScSection::Additive,
-                    "Additive",
+                    "Sidechain mix",
+                    "The signal used as input to the detector. You can add sources to the section below to have them subtracted from this",
                     band_labels,
                     available_bands,
                     band_idx,
@@ -1452,7 +1452,8 @@ impl EqUi {
                     setter,
                     b,
                     ScSection::Relative,
-                    "Relative to",
+                    "Baseline mix (subtracted)",
+                    "If any sources are active here, they will be subtracted from the sources above, giving you a relative signal level",
                     band_labels,
                     available_bands,
                     band_idx,
@@ -1467,11 +1468,11 @@ impl EqUi {
                 compact_param_field(
                     ui,
                     setter,
-                    "Amount",
+                    "Baseline amount",
                     &b.amount,
                     " %",
                     Precision::Percent,
-                    amount_tip,
+                    "How strongly the baseline sources influence the final level, e.g. if set to 50%, only half of the baseline's difference will be subtracted",
                     48.0,
                 );
                 ui.add_space(6.0);
@@ -1482,7 +1483,7 @@ impl EqUi {
                     &b.offset,
                     " dB",
                     Precision::General,
-                    "Centre of the relative difference in dB; where the detector level ends up if both are the same level",
+                    "Centre of the relative difference in dB; where the detector level ends up if signal and baseline are the same level",
                     60.0,
                 );
             });
@@ -1746,7 +1747,7 @@ fn dynamics_summary(d: &DynamicsParamSet) -> String {
         DynamicsModeParam::UpwardExpansion => "E+",
     };
     let preset = match derive_sc_preset(d) {
-        ScSourcePreset::Band => "Band",
+        ScSourcePreset::Band => "",
         ScSourcePreset::Full => "Full",
         ScSourcePreset::Ext => "Ext",
         ScSourcePreset::Rel => "Rel",

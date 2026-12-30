@@ -72,10 +72,11 @@ fn label_cell_styled(ui: &mut egui::Ui, label: &str, font_id: egui::FontId) {
     );
 }
 
-static BODY_SMALL: egui::FontId = egui::FontId::proportional(11.0);
+pub(super) static FONT_SIZE_MID: f32 = 11.0;
+pub(super) static BODY_MID: egui::FontId = egui::FontId::proportional(FONT_SIZE_MID);
 
 pub(super) fn label_cell(ui: &mut egui::Ui, label: &str) {
-    label_cell_styled(ui, label, BODY_SMALL.clone());
+    label_cell_styled(ui, label, BODY_MID.clone());
 }
 
 /// Compact inline label using the same small font as [`label_cell`], without reserving the fixed
@@ -83,7 +84,7 @@ pub(super) fn label_cell(ui: &mut egui::Ui, label: &str) {
 pub(super) fn compact_label(ui: &mut egui::Ui, label: &str) {
     ui.label(
         egui::RichText::new(label)
-            .font(BODY_SMALL.clone())
+            .font(BODY_MID.clone())
             .color(COL_TEXT),
     );
 }

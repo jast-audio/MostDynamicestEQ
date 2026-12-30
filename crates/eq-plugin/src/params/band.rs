@@ -155,8 +155,11 @@ impl BandParamSet {
             .with_step_size(0.01),
             sat_pre_mix: FloatParam::new(
                 name("Pre mix"),
-                1.0,
-                FloatRange::Linear { min: 0.0, max: 1.0 },
+                100.0,
+                FloatRange::Linear {
+                    min: 0.0,
+                    max: 100.0,
+                },
             )
             .with_step_size(0.01),
             sat_pre_trim: FloatParam::new(
@@ -181,8 +184,11 @@ impl BandParamSet {
             .with_step_size(0.01),
             sat_post_mix: FloatParam::new(
                 name("Post mix"),
-                1.0,
-                FloatRange::Linear { min: 0.0, max: 1.0 },
+                100.0,
+                FloatRange::Linear {
+                    min: 0.0,
+                    max: 100.0,
+                },
             )
             .with_step_size(0.01),
             sat_post_trim: FloatParam::new(
@@ -372,7 +378,7 @@ impl BandParamSet {
         SaturatorParams {
             kind: kind.to_core(),
             drive_db: drive as f64,
-            mix: mix.clamp(0.0, 1.0) as f64,
+            mix: (mix.clamp(0.0, 100.0) / 100.0) as f64,
             output_db: trim as f64,
             oversample: os.to_core(),
         }

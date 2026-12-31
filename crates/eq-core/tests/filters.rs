@@ -1,6 +1,6 @@
 use core::f64::consts::PI;
 
-use eq_core::params::{slope_to_order, Q_MAX, Q_MIN};
+use eq_core::params::{Q_MAX, Q_MIN, slope_to_order};
 use eq_core::proto::*;
 use eq_core::*;
 
@@ -259,7 +259,9 @@ fn stability_over_parameter_sweep() {
                         for &gain in &[-36.0, -9.0, 0.0, 6.0, 36.0] {
                             let d = band(kind, freq, gain, q, slope, fs);
                             if !d.is_stable() {
-                                panic!("unstable: {kind:?} order={order} f={freq} q={q} g={gain} fs={fs}");
+                                panic!(
+                                    "unstable: {kind:?} order={order} f={freq} q={q} g={gain} fs={fs}"
+                                );
                             }
                             for b in &d.branches {
                                 assert!(b.gain.is_finite());
@@ -274,7 +276,10 @@ fn stability_over_parameter_sweep() {
                             for &probe in &[20.0f64, 1000.0, 20000.0] {
                                 let p: f64 = probe.min(0.45 * fs);
                                 let v = d.response_db(p, fs);
-                                assert!(v.is_finite(), "non-finite response: {kind:?} order={order} f={freq} q={q} g={gain}");
+                                assert!(
+                                    v.is_finite(),
+                                    "non-finite response: {kind:?} order={order} f={freq} q={q} g={gain}"
+                                );
                             }
                         }
                     }

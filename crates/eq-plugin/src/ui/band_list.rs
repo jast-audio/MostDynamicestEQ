@@ -4,9 +4,9 @@ use egui::{Align2, Color32, FontId, Pos2, Sense, Vec2};
 use eq_core::BandKind;
 use nice_plug::context::gui::ParamSetter;
 
-use super::theme::{band_color, COL_TEXT};
-use super::widgets::fmt_freq;
 use super::EqUi;
+use super::theme::{COL_TEXT, band_color};
+use super::widgets::fmt_freq;
 use crate::params::{ChannelModeParam, NUM_BANDS};
 
 impl EqUi {

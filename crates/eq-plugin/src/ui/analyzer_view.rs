@@ -3,13 +3,13 @@
 use egui::{Align2, Color32, FontId, Pos2, Rect, Shape, Stroke};
 use eq_core::dynamics::{Weighting, WeightingFilter};
 use eq_core::params::{F_MAX, F_MIN};
-use eq_core::{design_band, BandDesign};
+use eq_core::{BandDesign, design_band};
 
 use super::graph::freq_to_x;
-use super::theme::{with_alpha, COL_ANALYZER_EXT, COL_ANALYZER_INPUT, COL_ANALYZER_OUTPUT};
+use super::theme::{COL_ANALYZER_EXT, COL_ANALYZER_INPUT, COL_ANALYZER_OUTPUT, with_alpha};
 use super::widgets::fill_between;
-use super::{smooth_db_curve, EqUi};
-use crate::analyzer::{spectrum_db, StereoCaptureRing, ANALYZER_FFT_SIZE, SPECTRUM_DB_FLOOR};
+use super::{EqUi, smooth_db_curve};
+use crate::analyzer::{ANALYZER_FFT_SIZE, SPECTRUM_DB_FLOOR, StereoCaptureRing, spectrum_db};
 use crate::params::{AnalyzerTiltParam, SC_SRC_FULL};
 
 /// Spatial pre-smoothing radius in graph pixels for the `Max` resolution mode. At low
@@ -299,10 +299,10 @@ fn draw_spectrum(
 ) {
     let mut pts = Vec::new();
     append_cubic_curve(xs, yvals, y_min, y_max, &mut pts);
-    if let Some(fill) = fill {
-        if pts.len() >= 2 {
-            fill_between(painter, &pts, y_max, fill);
-        }
+    if let Some(fill) = fill
+        && pts.len() >= 2
+    {
+        fill_between(painter, &pts, y_max, fill);
     }
     if pts.len() >= 2 {
         painter.add(Shape::line(pts, Stroke::new(line_width, line)));

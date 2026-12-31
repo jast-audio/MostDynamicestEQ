@@ -1,7 +1,7 @@
 use core::f64::consts::PI;
 
-use eq_core::dynamics::*;
 use eq_core::BandKind;
+use eq_core::dynamics::*;
 
 const FS: f64 = 48_000.0;
 

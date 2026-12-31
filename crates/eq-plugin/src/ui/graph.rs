@@ -4,21 +4,21 @@
 use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 use eq_core::params::{F_MAX, F_MIN, GAIN_MAX_DB, Q_MAX, Q_MIN, TILT_MAX_GAIN_DB};
 use eq_core::{
-    audition_design, design_band, effective_tilt_db_oct, effective_value_db, BandDesign, BandKind,
-    BandParams as CoreBandParams, NEUTRAL_Q,
+    BandDesign, BandKind, BandParams as CoreBandParams, NEUTRAL_Q, audition_design, design_band,
+    effective_tilt_db_oct, effective_value_db,
 };
 use nice_plug::context::gui::GuiContext;
 
 use super::modifiers::UiMods;
 use super::theme::{
-    band_color, band_color_dim, band_color_disabled, with_alpha, COL_BG, COL_GRID, COL_GRID_DIM,
-    COL_GRID_STRONG, COL_OVERALL, COL_PHASE, COL_TEXT,
+    COL_BG, COL_GRID, COL_GRID_DIM, COL_GRID_STRONG, COL_OVERALL, COL_PHASE, COL_TEXT, band_color,
+    band_color_dim, band_color_disabled, with_alpha,
 };
 use super::widgets::{fill_between, set_f32};
 use super::{EqUi, SidechainEqTarget};
-use crate::params::{ChannelModeParam, PhaseModeParam, NUM_BANDS};
-use crate::ui::theme::{COL_ANALYZER_EXT, COL_ANALYZER_OUTPUT};
 use crate::SC_SRC_FULL;
+use crate::params::{ChannelModeParam, NUM_BANDS, PhaseModeParam};
+use crate::ui::theme::{COL_ANALYZER_EXT, COL_ANALYZER_OUTPUT};
 /// Fraction of the graph height (from the bottom) that acts as the HP/LP hot strip.
 const BOTTOM_STRIP: f32 = 0.2;
 /// Fraction of the graph width on each side that acts as the shelf zone.
@@ -126,10 +126,11 @@ fn phase_curve_segments(phases: &[f32], rect: Rect, n: usize) -> Vec<Vec<Pos2>> 
     let denom = n.max(1) as f32;
     for (k, &raw_deg) in phases.iter().enumerate() {
         let deg = wrap_phase_deg(raw_deg);
-        if let Some(prev) = previous {
-            if (deg - prev).abs() > PHASE_BREAK_DEG && !current.is_empty() {
-                segments.push(std::mem::take(&mut current));
-            }
+        if let Some(prev) = previous
+            && (deg - prev).abs() > PHASE_BREAK_DEG
+            && !current.is_empty()
+        {
+            segments.push(std::mem::take(&mut current));
         }
         let x = rect.left() + rect.width() * k as f32 / denom;
         current.push(Pos2::new(x, phase_to_y(deg, rect)));
@@ -478,29 +479,29 @@ impl EqUi {
         };
 
         // Audition: dim the graph based on how much the band leaves of the signal
-        if let Some(core) = audition_core {
-            if let Some(design) = audition_design(&core, fs) {
-                let mags: Vec<f32> = freqs
-                    .iter()
-                    .map(|&f| design.response(f, fs).norm() as f32)
-                    .collect();
-                let peak = mags.iter().copied().fold(0.0f32, f32::max).max(1e-9);
-                for k in 0..n {
-                    let m = 0.5 * (mags[k] + mags[k + 1]);
-                    let silence = (1.0 - m / peak).clamp(0.0, 1.0);
-                    let alpha = (silence * 150.0) as u8;
-                    if alpha > 0 {
-                        let x0 = rect.left() + rect.width() * k as f32 / n as f32;
-                        let x1 = rect.left() + rect.width() * (k + 1) as f32 / n as f32;
-                        painter.rect_filled(
-                            Rect::from_min_max(
-                                Pos2::new(x0, rect.top()),
-                                Pos2::new(x1 + 0.5, rect.bottom()),
-                            ),
-                            0.0,
-                            Color32::from_black_alpha(alpha),
-                        );
-                    }
+        if let Some(core) = audition_core
+            && let Some(design) = audition_design(&core, fs)
+        {
+            let mags: Vec<f32> = freqs
+                .iter()
+                .map(|&f| design.response(f, fs).norm() as f32)
+                .collect();
+            let peak = mags.iter().copied().fold(0.0f32, f32::max).max(1e-9);
+            for k in 0..n {
+                let m = 0.5 * (mags[k] + mags[k + 1]);
+                let silence = (1.0 - m / peak).clamp(0.0, 1.0);
+                let alpha = (silence * 150.0) as u8;
+                if alpha > 0 {
+                    let x0 = rect.left() + rect.width() * k as f32 / n as f32;
+                    let x1 = rect.left() + rect.width() * (k + 1) as f32 / n as f32;
+                    painter.rect_filled(
+                        Rect::from_min_max(
+                            Pos2::new(x0, rect.top()),
+                            Pos2::new(x1 + 0.5, rect.bottom()),
+                        ),
+                        0.0,
+                        Color32::from_black_alpha(alpha),
+                    );
                 }
             }
         }
@@ -577,22 +578,22 @@ impl EqUi {
                 .map(|v| v.index)
         };
 
-        if response.drag_started() {
-            if let Some(pos) = response.interact_pointer_pos() {
-                if let Some(i) = hit(pos) {
-                    self.drag = Some(i);
-                    self.selected = Some(i);
-                    self.drag_origin = Some((pos.y, self.params.bands[i].q.value() as f64));
-                } else {
-                    self.drag = None;
-                    self.drag_origin = None;
-                }
+        if response.drag_started()
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            if let Some(i) = hit(pos) {
+                self.drag = Some(i);
+                self.selected = Some(i);
+                self.drag_origin = Some((pos.y, self.params.bands[i].q.value() as f64));
+            } else {
+                self.drag = None;
+                self.drag_origin = None;
             }
         }
-        if response.clicked() {
-            if let Some(i) = response.interact_pointer_pos().and_then(hit) {
-                self.selected = Some(i);
-            }
+        if response.clicked()
+            && let Some(i) = response.interact_pointer_pos().and_then(hit)
+        {
+            self.selected = Some(i);
         }
         if response.drag_stopped() {
             self.drag = None;
@@ -600,41 +601,41 @@ impl EqUi {
         }
 
         // Handle dragging: x -> frequency, y -> gain (bell/shelves/tilt) or Q (LP/HP)
-        if response.dragged() {
-            if let (Some(i), Some(pos)) = (self.drag, response.interact_pointer_pos()) {
-                let b = &self.params.bands[i];
-                let kind = b.kind().to_core();
-                let freq = x_to_freq(pos.x, rect).clamp(F_MIN, F_MAX);
-                set_f32(&setter, &b.freq, freq as f32);
-                if kind.uses_gain() || kind.uses_tilt() {
-                    let max = if kind.uses_tilt() {
-                        TILT_MAX_GAIN_DB as f32
-                    } else {
-                        GAIN_MAX_DB as f32
-                    };
-                    let gain = y_to_db(pos.y, rect, range).clamp(-max, max);
-                    set_f32(&setter, &b.gain, gain);
-                } else if matches!(kind, BandKind::LowPass | BandKind::HighPass) {
-                    if let Some((y0, q0)) = self.drag_origin {
-                        let q = (q0 * (((y0 - pos.y) as f64) * 0.012).exp()).clamp(Q_MIN, Q_MAX);
-                        set_f32(&setter, &b.q, q as f32);
-                    }
-                }
+        if response.dragged()
+            && let (Some(i), Some(pos)) = (self.drag, response.interact_pointer_pos())
+        {
+            let b = &self.params.bands[i];
+            let kind = b.kind().to_core();
+            let freq = x_to_freq(pos.x, rect).clamp(F_MIN, F_MAX);
+            set_f32(&setter, &b.freq, freq as f32);
+            if kind.uses_gain() || kind.uses_tilt() {
+                let max = if kind.uses_tilt() {
+                    TILT_MAX_GAIN_DB as f32
+                } else {
+                    GAIN_MAX_DB as f32
+                };
+                let gain = y_to_db(pos.y, rect, range).clamp(-max, max);
+                set_f32(&setter, &b.gain, gain);
+            } else if matches!(kind, BandKind::LowPass | BandKind::HighPass)
+                && let Some((y0, q0)) = self.drag_origin
+            {
+                let q = (q0 * (((y0 - pos.y) as f64) * 0.012).exp()).clamp(Q_MIN, Q_MAX);
+                set_f32(&setter, &b.q, q as f32);
             }
         }
 
         // Double-click: materialize ghost curve
         let mut created_here = false;
-        if response.double_clicked() && self.drag.is_none() {
-            if let Some(pos) = response.interact_pointer_pos() {
-                if hit(pos).is_none() && rect.contains(pos) {
-                    let zone = zone_at(pos, rect, self.mods);
-                    let core =
-                        zone.params(x_to_freq(pos.x, rect), y_to_db(pos.y, rect, range) as f64);
-                    if self.create_band(&core, &setter) {
-                        created_here = true;
-                    }
-                }
+        if response.double_clicked()
+            && self.drag.is_none()
+            && let Some(pos) = response.interact_pointer_pos()
+            && hit(pos).is_none()
+            && rect.contains(pos)
+        {
+            let zone = zone_at(pos, rect, self.mods);
+            let core = zone.params(x_to_freq(pos.x, rect), y_to_db(pos.y, rect, range) as f64);
+            if self.create_band(&core, &setter) {
+                created_here = true;
             }
         }
 
@@ -1168,10 +1169,12 @@ mod tests {
         let (_, static_phase, _) = band_curve(&bell, fs, &freqs, false, 0.0, false);
         // Frozen live reduction of 8 dB lowers the effective gain from 18 to 10 dB.
         let (_, live_phase, label) = band_curve(&bell, fs, &freqs, true, 8.0, false);
-        assert!(live_phase
-            .iter()
-            .zip(static_phase.iter())
-            .any(|(live, stat)| (live - stat).abs() > 0.1));
+        assert!(
+            live_phase
+                .iter()
+                .zip(static_phase.iter())
+                .any(|(live, stat)| (live - stat).abs() > 0.1)
+        );
         assert!(label.is_some());
         // Linear-phase dynamics still render zero residual phase.
         let (_, live_lin_phase, _) = band_curve(&bell, fs, &freqs, true, 8.0, true);

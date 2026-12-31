@@ -10,7 +10,7 @@ use nice_plug::params::persist::PersistentField;
 
 use super::{
     AnalyzerResolutionParam, AnalyzerTiltParam, BandKindParam, ChannelModeParam, KernelPresetParam,
-    OversampleParam, PhaseModeParam, SaturationKindParam, MAX_DYN_INSTANCES,
+    MAX_DYN_INSTANCES, OversampleParam, PhaseModeParam, SaturationKindParam,
 };
 
 /// Value type of a [`Persisted`] field: a small enum, bool or integer stored as an

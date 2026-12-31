@@ -23,17 +23,17 @@ pub mod proto;
 pub mod saturate;
 
 pub use complex::C;
-pub use design::{bilinear_stage, AnalogStage, BandDesign, Branch, Stage, StageState};
+pub use design::{AnalogStage, BandDesign, Branch, Stage, StageState, bilinear_stage};
 pub use dynamics::{
-    effective_tilt_db_oct, effective_value_db, BallisticsShape, DetectorMode, DynamicsMode,
-    DynamicsParams, DynamicsUnit, SidechainContributor, SidechainEqBand, SidechainEqChain,
-    SidechainMatrix, SidechainRole, Weighting, LEVEL_FLOOR_DB, SC_EQ_MAX_BANDS, SC_MAX_DB,
+    BallisticsShape, DetectorMode, DynamicsMode, DynamicsParams, DynamicsUnit, LEVEL_FLOOR_DB,
+    SC_EQ_MAX_BANDS, SC_MAX_DB, SidechainContributor, SidechainEqBand, SidechainEqChain,
+    SidechainMatrix, SidechainRole, Weighting, effective_tilt_db_oct, effective_value_db,
 };
 pub use linear::{
-    design_magnitude_fir, design_zero_phase_fir, fft, gain_control_unit, gain_delta_mix,
-    zero_phase_response, zero_phase_response_db, DelayLine, FirConvolver, StereoConvolver, HOP,
+    DelayLine, FirConvolver, HOP, StereoConvolver, design_magnitude_fir, design_zero_phase_fir,
+    fft, gain_control_unit, gain_delta_mix, zero_phase_response, zero_phase_response_db,
 };
-pub use params::{BandKind, BandParams, KernelPreset, PhaseMode, F_MAX, F_MIN, NEUTRAL_Q};
-pub use process::{dry_effect_sum, BandProcessor};
-pub use proto::{audition_design, design_band, preview_db, GainBandFilter, AUDITION_MIN_GAIN_DB};
-pub use saturate::{OversampleFactor, SaturationKind, Saturator, SaturatorParams, OS_LATENCY};
+pub use params::{BandKind, BandParams, F_MAX, F_MIN, KernelPreset, NEUTRAL_Q, PhaseMode};
+pub use process::{BandProcessor, dry_effect_sum};
+pub use proto::{AUDITION_MIN_GAIN_DB, GainBandFilter, audition_design, design_band, preview_db};
+pub use saturate::{OS_LATENCY, OversampleFactor, SaturationKind, Saturator, SaturatorParams};

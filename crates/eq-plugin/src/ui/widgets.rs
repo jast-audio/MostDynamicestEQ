@@ -3,13 +3,13 @@
 //! (including the full-band reset).
 
 use egui::{Align2, Color32, Pos2, Rect, Sense, Shape, Stroke, Vec2};
-use eq_core::params::slope_to_order;
 use eq_core::BandParams as CoreBandParams;
+use eq_core::params::slope_to_order;
 use nice_plug::context::gui::ParamSetter;
 use nice_plug::params::InternalParamMut;
 use nice_plug::prelude::*;
 
-use super::theme::{lighten, with_alpha, COL_BG, COL_DANGER, COL_TEXT};
+use super::theme::{COL_BG, COL_DANGER, COL_TEXT, lighten, with_alpha};
 use crate::params::{BandKindParam, BandParamSet, DynamicsParamSet, ShapeParam};
 /// Fixed-width label column shared by the control rows so the controls line up even for long
 /// labels.
@@ -763,6 +763,7 @@ pub(super) fn slider_row_with_range(
 
 /// [`slider_row`] with a live level fill drawn on the rail up to `level` in the parameter's own
 /// units. The fill is visual only and does not affect the slider value or interaction.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn slider_row_with_level(
     ui: &mut egui::Ui,
     label: &str,
@@ -952,11 +953,9 @@ fn fine_slider(
             max,
             logarithmic,
         );
-    } else if !shift {
-        if let Some(pos) = response.interact_pointer_pos() {
-            let t = (pos.x - track_left) / track_span;
-            *value = slider_denorm(t, min, max, logarithmic);
-        }
+    } else if !shift && let Some(pos) = response.interact_pointer_pos() {
+        let t = (pos.x - track_left) / track_span;
+        *value = slider_denorm(t, min, max, logarithmic);
     }
     if *value != old {
         response.mark_changed();
@@ -1070,10 +1069,10 @@ pub(super) fn attach_value_context_menu(
             ui.close();
         }
         if ui.button("Paste value").clicked() {
-            if let Some(text) = read_clipboard_text() {
-                if let Some(v) = parse_numeric_text(&text) {
-                    set(v.clamp(min, max));
-                }
+            if let Some(text) = read_clipboard_text()
+                && let Some(v) = parse_numeric_text(&text)
+            {
+                set(v.clamp(min, max));
             }
             ui.close();
         }
@@ -1215,8 +1214,8 @@ pub(super) fn reset_band(setter: &ParamSetter, b: &BandParamSet, index: usize) {
 mod tests {
     use super::*;
     use crate::params::{
-        DynamicsModeParam, KernelPresetParam, OversampleParam, PhaseModeParam, SaturationKindParam,
-        MAX_DYN_INSTANCES,
+        DynamicsModeParam, KernelPresetParam, MAX_DYN_INSTANCES, OversampleParam, PhaseModeParam,
+        SaturationKindParam,
     };
     use eq_core::BandKind;
 

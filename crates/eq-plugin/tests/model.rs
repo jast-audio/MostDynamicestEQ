@@ -7,8 +7,8 @@ use eq_core::params::{GAIN_MAX_DB, TILT_MAX_GAIN_DB};
 use eq_core::{BandKind, NEUTRAL_Q};
 use eq_plugin::{
     AnalyzerResolutionParam, AnalyzerTiltParam, BandKindParam, BandParamSet, ChannelModeParam,
-    DetectorParam, DynamicsModeParam, EqParams, KernelPresetParam, PhaseModeParam, ScEntry,
-    ScSection, WeightingParam, MAX_DYN_INSTANCES, NUM_BANDS, SC_SRC_FULL, SC_SRC_OWN,
+    DetectorParam, DynamicsModeParam, EqParams, KernelPresetParam, MAX_DYN_INSTANCES, NUM_BANDS,
+    PhaseModeParam, SC_SRC_FULL, SC_SRC_OWN, ScEntry, ScSection, WeightingParam,
 };
 use nice_plug::prelude::*;
 

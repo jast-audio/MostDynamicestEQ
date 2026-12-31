@@ -7,9 +7,9 @@ use eq_core::dynamics::{
 use nice_plug::prelude::*;
 
 use super::{
-    DetectorParam, DynamicsModeParam, Persisted, PersistedSidechain, ScEntry, ScSection,
-    ScSourcePreset, ShapeParam, MAX_DYN_INSTANCES, NUM_SC_SOURCES, SC_SRC_EXT, SC_SRC_FULL,
-    SC_SRC_OWN,
+    DetectorParam, DynamicsModeParam, MAX_DYN_INSTANCES, NUM_SC_SOURCES, Persisted,
+    PersistedSidechain, SC_SRC_EXT, SC_SRC_FULL, SC_SRC_OWN, ScEntry, ScSection, ScSourcePreset,
+    ShapeParam,
 };
 
 /// Parameters of one dynamics mode instance.

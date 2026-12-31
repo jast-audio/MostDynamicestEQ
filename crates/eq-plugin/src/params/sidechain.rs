@@ -3,15 +3,15 @@
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use eq_core::dynamics::{SidechainEqBand, SidechainEqChain, SC_EQ_MAX_BANDS};
+use base64::engine::general_purpose::STANDARD;
+use eq_core::dynamics::{SC_EQ_MAX_BANDS, SidechainEqBand, SidechainEqChain};
 use nice_plug::params::persist::PersistentField;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    BandKindParam, DetectorParam, WeightingParam, NUM_SC_SOURCES, SC_SRC_EXT, SC_SRC_FULL,
-    SC_SRC_OWN,
+    BandKindParam, DetectorParam, NUM_SC_SOURCES, SC_SRC_EXT, SC_SRC_FULL, SC_SRC_OWN,
+    WeightingParam,
 };
 
 /// Sidechain EQ is offered only for wideband input and external sidechain contributors.

@@ -21,7 +21,7 @@
 use core::f64::consts::PI;
 
 use crate::complex::C;
-use crate::design::{bilinear_stage, AnalogStage, Stage, StageState};
+use crate::design::{AnalogStage, Stage, StageState, bilinear_stage};
 use crate::params::{BandKind, BandParams, SLOPE_STEP_DB_OCT, TILT_MAX_GAIN_DB};
 use crate::process::BandProcessor;
 use crate::proto::design_band;

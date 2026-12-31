@@ -16,8 +16,8 @@ mod modifiers;
 mod theme;
 mod widgets;
 
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use egui::{Color32, Rect, Stroke, Vec2};
 use eq_core::dynamics::LEVEL_FLOOR_DB;
@@ -27,8 +27,8 @@ use nice_plug_egui::baseview::dpi::{LogicalSize, Size as BaseviewSize};
 use nice_plug_egui::resizable_window::paint_resize_corner;
 use nice_plug_egui::{Frame, NiceEguiApp};
 
-use crate::analyzer::{AnalyzerShared, AuditionState, ListenMode, ANALYZER_FFT_SIZE};
-use crate::params::{EqParams, ScSection, MAX_DYN_INSTANCES, NUM_BANDS, SC_SRC_EXT, SC_SRC_FULL};
+use crate::analyzer::{ANALYZER_FFT_SIZE, AnalyzerShared, AuditionState, ListenMode};
+use crate::params::{EqParams, MAX_DYN_INSTANCES, NUM_BANDS, SC_SRC_EXT, SC_SRC_FULL, ScSection};
 use modifiers::UiMods;
 use widgets::{apply_core, release_transient_focus, reset_band};
 
@@ -184,6 +184,7 @@ pub struct EqUi {
 }
 
 impl EqUi {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         params: Arc<EqParams>,
         sample_rate_bits: Arc<AtomicU32>,
@@ -500,13 +501,14 @@ impl EqUi {
             ctx.request_repaint_after(MIN_SIZE_SETTLE - stable_for);
             return;
         }
-        if let Some((last_current, last_target, sent_at)) = self.last_min_size_request {
-            if sizes_close(last_current, current) && sizes_close(last_target, target) {
-                let elapsed = now.saturating_duration_since(sent_at);
-                if elapsed < MIN_SIZE_RETRY {
-                    ctx.request_repaint_after(MIN_SIZE_RETRY - elapsed);
-                    return;
-                }
+        if let Some((last_current, last_target, sent_at)) = self.last_min_size_request
+            && sizes_close(last_current, current)
+            && sizes_close(last_target, target)
+        {
+            let elapsed = now.saturating_duration_since(sent_at);
+            if elapsed < MIN_SIZE_RETRY {
+                ctx.request_repaint_after(MIN_SIZE_RETRY - elapsed);
+                return;
             }
         }
         // A zoom-aware ResizeHint in nice-plug-egui would let the host enforce the scaled minimum

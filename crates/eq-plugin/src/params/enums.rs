@@ -1,9 +1,9 @@
 //! Host-visible parameter enums and their mappings to `eq_core` types.
 
+use eq_core::BandKind;
 use eq_core::dynamics::{BallisticsShape, DynamicsMode, Weighting};
 use eq_core::params::{KernelPreset, PhaseMode};
 use eq_core::saturate::{OversampleFactor, SaturationKind};
-use eq_core::BandKind;
 use nice_plug::prelude::*;
 
 /// Generate the `to_core` conversion for a parameter enum whose variants match an `eq_core`

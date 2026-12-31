@@ -8,8 +8,8 @@
 use core::f64::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-use eq_core::linear::fft;
 use eq_core::C;
+use eq_core::linear::fft;
 
 /// Power-of-two analyzer capture ring length (samples per tap).
 pub const ANALYZER_RING_LEN: usize = 16384;

@@ -17,15 +17,15 @@
 //! stage layout and latency are unchanged the convolvers crossfade from the old kernel to the new
 //! one; layout/latency changes rebuild the stage chain.
 
-use eq_core::dynamics::{effective_tilt_db_oct, effective_value_db, LEVEL_FLOOR_DB};
+use eq_core::dynamics::{LEVEL_FLOOR_DB, effective_tilt_db_oct, effective_value_db};
 use eq_core::linear::{
-    design_magnitude_fir, design_zero_phase_fir, gain_control_unit, DelayLine, StereoConvolver, HOP,
+    DelayLine, HOP, StereoConvolver, design_magnitude_fir, design_zero_phase_fir, gain_control_unit,
 };
 use eq_core::params::{
-    BandKind, BandParams as CoreBandParams, KernelPreset, PhaseMode, GAIN_MAX_DB,
+    BandKind, BandParams as CoreBandParams, GAIN_MAX_DB, KernelPreset, PhaseMode,
 };
 use eq_core::saturate::{Saturator, SaturatorParams};
-use eq_core::{design_band, dry_effect_sum, BandDesign, BandProcessor};
+use eq_core::{BandDesign, BandProcessor, design_band, dry_effect_sum};
 
 use crate::dynamics_slot::DynamicsSlot;
 use crate::params::{BandDynSnap, ChannelModeParam, NUM_BANDS, NUM_SC_SOURCES, SC_SRC_FULL};

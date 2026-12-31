@@ -9,18 +9,18 @@
 //! sit on a dry + effect branch. The editor lives in `ui/`, the lock-free analyzer/listening
 //! state in `analyzer`, and parameter mapping + persisted mode fields in `params`.
 
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use eq_core::dynamics::{effective_tilt_db_oct, effective_value_db, LEVEL_FLOOR_DB};
-use eq_core::linear::{design_magnitude_fir, DelayLine, StereoConvolver, HOP};
+use eq_core::dynamics::{LEVEL_FLOOR_DB, effective_tilt_db_oct, effective_value_db};
+use eq_core::linear::{DelayLine, HOP, StereoConvolver, design_magnitude_fir};
 use eq_core::{
-    audition_design, design_band, dry_effect_sum, BandKind, BandParams as CoreBandParams,
-    BandProcessor, GainBandFilter, KernelPreset, PhaseMode,
+    BandKind, BandParams as CoreBandParams, BandProcessor, GainBandFilter, KernelPreset, PhaseMode,
+    audition_design, design_band, dry_effect_sum,
 };
 use nice_plug::prelude::*;
 use nice_plug_egui::{
-    create_egui_editor, EguiEditor, EguiEditorState, EguiNiceSettings, RepaintNotifier,
+    EguiEditor, EguiEditorState, EguiNiceSettings, RepaintNotifier, create_egui_editor,
 };
 
 mod analyzer;
@@ -37,14 +37,14 @@ use dynamics_slot::DynamicsSlot;
 use sidechain::SidechainSourceBank;
 
 pub use params::{
-    sc_band_source, AnalyzerResolutionParam, AnalyzerTiltParam, BandDynSnap, BandKindParam,
-    BandParamSet, ChannelModeParam, DetectorParam, DynSnap, DynStructure, DynamicsModeParam,
-    EqParams, KernelPresetParam, OversampleParam, PhaseModeParam, SaturationKindParam, ScEntry,
-    ScSection, ScSourcePreset, ShapeParam, WeightingParam, MAX_DYN_INSTANCES, NUM_BANDS,
-    NUM_SC_SOURCES, SC_BAND_BASE, SC_SRC_EXT, SC_SRC_FULL, SC_SRC_OWN,
+    AnalyzerResolutionParam, AnalyzerTiltParam, BandDynSnap, BandKindParam, BandParamSet,
+    ChannelModeParam, DetectorParam, DynSnap, DynStructure, DynamicsModeParam, EqParams,
+    KernelPresetParam, MAX_DYN_INSTANCES, NUM_BANDS, NUM_SC_SOURCES, OversampleParam,
+    PhaseModeParam, SC_BAND_BASE, SC_SRC_EXT, SC_SRC_FULL, SC_SRC_OWN, SaturationKindParam,
+    ScEntry, ScSection, ScSourcePreset, ShapeParam, WeightingParam, sc_band_source,
 };
 
-use linear_phase::{snapshot_latency, BandInput, LinearEngine, SatBandSnap, SatSlots};
+use linear_phase::{BandInput, LinearEngine, SatBandSnap, SatSlots, snapshot_latency};
 
 /// One playing band: filter processor, dynamics unit and the cached state used to detect changes.
 struct BandSlot {

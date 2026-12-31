@@ -2,29 +2,29 @@
 //! phase engine popout.
 
 use egui::Color32;
-use eq_core::dynamics::{SidechainEqBand, SidechainEqChain, SC_EQ_MAX_BANDS};
-use eq_core::params::{
-    slope_to_order, F_MAX, F_MIN, GAIN_MAX_DB, NEUTRAL_Q, Q_MAX, Q_MIN, SLOPE_STEP_DB_OCT,
-    TILT_MAX_GAIN_DB,
-};
 use eq_core::BandKind;
+use eq_core::dynamics::{SC_EQ_MAX_BANDS, SidechainEqBand, SidechainEqChain};
+use eq_core::params::{
+    F_MAX, F_MIN, GAIN_MAX_DB, NEUTRAL_Q, Q_MAX, Q_MIN, SLOPE_STEP_DB_OCT, TILT_MAX_GAIN_DB,
+    slope_to_order,
+};
 use nice_plug::context::gui::{GuiContext, ParamSetter};
 
-use super::theme::{band_color, COL_TEXT};
+use super::theme::{COL_TEXT, band_color};
 use super::widgets::{
-    attach_value_context_menu, ballistics_shape_buttons, band_kind_row, chevron_button, choice_row,
-    choices, compact_button_spacing, compact_param_field, fmt_freq, headphones_button, label_cell,
-    reset_dynamics_instance, set_bool, set_enum, set_f32, slider_row, slider_row_with_level,
-    slider_row_with_range, slope_row, toggle_button, trash_button, value_slider_row, Precision,
-    FONT_SIZE_MID,
+    FONT_SIZE_MID, Precision, attach_value_context_menu, ballistics_shape_buttons, band_kind_row,
+    chevron_button, choice_row, choices, compact_button_spacing, compact_param_field, fmt_freq,
+    headphones_button, label_cell, reset_dynamics_instance, set_bool, set_enum, set_f32,
+    slider_row, slider_row_with_level, slider_row_with_range, slope_row, toggle_button,
+    trash_button, value_slider_row,
 };
 use super::{EqUi, SettingsTab, SidechainEqTarget};
 use crate::params::{
-    sc_band_source, sc_eq_supported, AnalyzerResolutionParam, AnalyzerTiltParam, BandKindParam,
-    BandParamSet, ChannelModeParam, DetectorParam, DynamicsModeParam, DynamicsParamSet,
-    KernelPresetParam, OversampleParam, PhaseModeParam, SaturationKindParam, ScEntry, ScSection,
-    ScSourcePreset, ShapeParam, WeightingParam, MAX_DYN_INSTANCES, NUM_BANDS, NUM_SC_SOURCES,
-    SC_BAND_BASE, SC_SRC_EXT, SC_SRC_FULL, SC_SRC_OWN,
+    AnalyzerResolutionParam, AnalyzerTiltParam, BandKindParam, BandParamSet, ChannelModeParam,
+    DetectorParam, DynamicsModeParam, DynamicsParamSet, KernelPresetParam, MAX_DYN_INSTANCES,
+    NUM_BANDS, NUM_SC_SOURCES, OversampleParam, PhaseModeParam, SC_BAND_BASE, SC_SRC_EXT,
+    SC_SRC_FULL, SC_SRC_OWN, SaturationKindParam, ScEntry, ScSection, ScSourcePreset, ShapeParam,
+    WeightingParam, sc_band_source, sc_eq_supported,
 };
 
 fn sat_summary(b: &BandParamSet, pre: bool) -> String {
@@ -302,17 +302,17 @@ impl EqUi {
         // unchanged.
         ui.spacing_mut().button_padding.x *= 0.5;
         let setter = gui_context.param_setter();
-        if let Some(target) = self.sidechain_eq_editor {
-            if !target.hovering {
-                egui::ScrollArea::vertical()
-                    .id_salt("sidechain_eq_editor_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        self.draw_sidechain_eq_editor(ui, target);
-                    });
-                return;
-            }
+        if let Some(target) = self.sidechain_eq_editor
+            && !target.hovering
+        {
+            egui::ScrollArea::vertical()
+                .id_salt("sidechain_eq_editor_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    self.draw_sidechain_eq_editor(ui, target);
+                });
+            return;
         }
         let removed = self.draw_band_header(ui, &setter);
         if self.band_list_fixed {
@@ -728,8 +728,8 @@ impl EqUi {
         if let Some(caption) = caption {
             ui.label(egui::RichText::new(caption).strong());
         }
-        if show_weight {
-            if let Some(w) = Self::entry_slider(
+        if show_weight
+            && let Some(w) = Self::entry_slider(
                 ui,
                 "Weight",
                 "",
@@ -739,10 +739,10 @@ impl EqUi {
                 e.weight,
                 1.0,
                 "Increase to give this source a higher percentage, decrease to give it a lower percentage",
-            ) {
-                e.weight = w;
-                b.set_sc_entry(section, source, e);
-            }
+            )
+        {
+            e.weight = w;
+            b.set_sc_entry(section, source, e);
         }
         ui.horizontal(|ui| {
             label_cell(ui, "Detector");
@@ -1515,10 +1515,11 @@ impl EqUi {
             });
         }
         // Remove hover preview if nobody is hovering right now
-        if let Some(target) = self.sidechain_eq_editor {
-            if open_target.is_none() && target.hovering {
-                self.sidechain_eq_editor = None;
-            }
+        if let Some(target) = self.sidechain_eq_editor
+            && open_target.is_none()
+            && target.hovering
+        {
+            self.sidechain_eq_editor = None;
         }
         if let Some(target) = open_target {
             self.sidechain_eq_editor = Some(target);

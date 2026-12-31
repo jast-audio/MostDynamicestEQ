@@ -9,8 +9,8 @@ use nice_plug::prelude::*;
 
 use super::{
     BandDynSnap, BandKindParam, ChannelModeParam, DynOrder, DynSnap, DynamicsParamSet,
-    KernelPresetParam, OversampleParam, Persisted, PhaseModeParam, SaturationKindParam,
-    MAX_DYN_INSTANCES, NUM_BANDS,
+    KernelPresetParam, MAX_DYN_INSTANCES, NUM_BANDS, OversampleParam, Persisted, PhaseModeParam,
+    SaturationKindParam,
 };
 
 /// Parameters of one band: filter section, saturation and fixed dynamics instance slots.

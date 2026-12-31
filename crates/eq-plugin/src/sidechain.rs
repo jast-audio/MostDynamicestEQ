@@ -10,7 +10,7 @@
 //! own stage timeline. Own-band sources stay local to the consuming dynamics section.
 
 use eq_core::{
-    audition_design, design_band, BandDesign, BandParams as CoreBandParams, BandProcessor,
+    BandDesign, BandParams as CoreBandParams, BandProcessor, audition_design, design_band,
 };
 
 use crate::linear_phase::BandInput;
@@ -261,7 +261,7 @@ impl Default for SidechainSourceBank {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::params::{DetectorParam, ScEntry, WeightingParam, SC_BAND_BASE};
+    use crate::params::{DetectorParam, SC_BAND_BASE, ScEntry, WeightingParam};
     use crate::test_util::{band_input as base_input, core_band};
     use eq_core::params::BandKind;
 

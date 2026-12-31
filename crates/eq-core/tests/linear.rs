@@ -2,7 +2,7 @@ use core::f64::consts::PI;
 
 use eq_core::linear::*;
 use eq_core::params::{BandKind, BandParams, KernelPreset};
-use eq_core::{design_band, BandDesign, C, NEUTRAL_Q};
+use eq_core::{BandDesign, C, NEUTRAL_Q, design_band};
 
 const FS: f64 = 48_000.0;
 

@@ -198,7 +198,7 @@ impl DynamicsSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::params::{DetectorParam, ScEntry, WeightingParam, SC_SRC_FULL};
+    use crate::params::{DetectorParam, SC_SRC_FULL, ScEntry, WeightingParam};
     use eq_core::dynamics::DynamicsParams;
 
     fn dyn_snap(

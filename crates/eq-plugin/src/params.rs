@@ -18,7 +18,7 @@ pub use enums::{
     ShapeParam, WeightingParam,
 };
 pub use persisted::{DynOrder, Persisted};
-pub use sidechain::{sc_eq_supported, PersistedSidechain, ScEntry, ScSection, ScSourcePreset};
+pub use sidechain::{PersistedSidechain, ScEntry, ScSection, ScSourcePreset, sc_eq_supported};
 
 use nice_plug::prelude::*;
 

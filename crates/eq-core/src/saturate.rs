@@ -121,10 +121,52 @@ impl SaturationKind {
     }
 }
 
+const TUBE_BIAS: f64 = 0.28;
+const TUBE_SCALE: f64 = 1.15;
+const DIODE_SCALE: f64 = 0.85;
+const DIODE_BIAS: f64 = 0.12;
+const TAPE_SCALE: f64 = 1.15;
+const TAPE_MEM_GAIN: f64 = 0.45;
+const TAPE_MEM_COEFF: f64 = 0.35;
+
+/// Small-signal gain of each nonlinearity at zero input.
+fn small_signal_slope(kind: SaturationKind) -> f64 {
+    let sech2 = |x: f64| 1.0 - x.tanh().powi(2);
+    match kind {
+        SaturationKind::Off | SaturationKind::SoftClip => 1.0,
+        SaturationKind::Tube => TUBE_SCALE * sech2(TUBE_BIAS),
+        SaturationKind::DiodeFold => 0.5 * DIODE_SCALE * (1.0 + sech2(DIODE_BIAS)),
+        SaturationKind::Tape => TAPE_SCALE * (1.0 + TAPE_MEM_GAIN),
+    }
+}
+
+/// Largest absolute output of the nonlinearity over a full-scale input driven by `drive`.
+fn full_scale_output(kind: SaturationKind, drive: f64) -> f64 {
+    match kind {
+        SaturationKind::Off | SaturationKind::SoftClip => drive.tanh(),
+        SaturationKind::Tube => {
+            let curve = |v: f64| (v * TUBE_SCALE + TUBE_BIAS).tanh() - TUBE_BIAS.tanh();
+            curve(drive).abs().max(curve(-drive).abs())
+        }
+        SaturationKind::DiodeFold => {
+            // The fold is periodic, so use the largest fold reached over the driven range
+            // instead of evaluating at a single point that could sit on a zero crossing.
+            let folded = (drive * DIODE_SCALE).min(std::f64::consts::FRAC_PI_2).sin();
+            let curve = |v: f64| 0.5 * (v + (v + DIODE_BIAS).tanh() - DIODE_BIAS.tanh());
+            curve(folded).abs().max(curve(-folded).abs())
+        }
+        // Tape's memory makes its small-signal gain frequency-dependent; use the static
+        // low-frequency curve where the memory follows the driven signal.
+        SaturationKind::Tape => (drive * TAPE_SCALE * (1.0 + TAPE_MEM_GAIN)).tanh(),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SaturatorParams {
     pub kind: SaturationKind,
-    /// Input drive in dB.
+    /// Input drive in dB. The wet path has unity small-signal gain at 0 dB drive: negative drive
+    /// only reduces saturation, while positive drive boosts quiet signals and keeps full-scale
+    /// peaks at the 0 dB-drive full-scale level.
     pub drive_db: f64,
     /// Wet/dry mix, 0 = clean, 1 = fully saturated.
     pub mix: f64,
@@ -360,6 +402,8 @@ struct SaturatorInner {
     /// Parameters `drive`/`out_gain`/`mix` were derived from (`None` before the first prepare).
     prepared: Option<SaturatorParams>,
     drive: f64,
+    /// Inverse of the wet path's full-scale output at the current drive.
+    wet_gain: f64,
     out_gain: f64,
     mix: f64,
 }
@@ -393,6 +437,7 @@ impl Saturator {
                 os: OsState::new(),
                 prepared: None,
                 drive: 1.0,
+                wet_gain: 1.0,
                 out_gain: 1.0,
                 mix: 1.0,
             }),
@@ -407,6 +452,18 @@ impl Saturator {
     pub fn prepare(&mut self, p: &SaturatorParams) {
         let inner = &mut *self.inner;
         inner.drive = 10f64.powf(p.drive_db / 20.0);
+        let slope = small_signal_slope(p.kind);
+        let zero_db_full_scale = full_scale_output(p.kind, 1.0);
+        let reference = if inner.drive <= 1.0 {
+            inner.drive * slope
+        } else {
+            slope * full_scale_output(p.kind, inner.drive) / zero_db_full_scale
+        };
+        inner.wet_gain = if reference.is_finite() && reference > 0.0 {
+            1.0 / reference
+        } else {
+            1.0
+        };
         inner.out_gain = 10f64.powf(p.output_db / 20.0);
         inner.mix = p.mix.clamp(0.0, 1.0);
         inner.prepared = Some(*p);
@@ -427,8 +484,7 @@ impl Saturator {
             SaturationKind::SoftClip => v.tanh(),
             SaturationKind::Tube => {
                 // Asymmetric softness + DC blocker (keeps the asymmetric offset out of the mix).
-                const BIAS: f64 = 0.28;
-                let y = (v * 1.15 + BIAS).tanh() - BIAS.tanh();
+                let y = (v * TUBE_SCALE + TUBE_BIAS).tanh() - TUBE_BIAS.tanh();
                 let out = y - self.dc_x1 + 0.999 * self.dc_y1;
                 self.dc_x1 = y;
                 self.dc_y1 = out;
@@ -436,15 +492,15 @@ impl Saturator {
             }
             SaturationKind::DiodeFold => {
                 // Smooth diode-like conduction that folds over smoothly past full scale.
-                let folded = (v * 0.85).sin();
+                let folded = (v * DIODE_SCALE).sin();
                 // Slight asymmetry biases toward the positive half like a diode.
-                0.5 * (folded + (folded + 0.12).tanh() - 0.12f64.tanh())
+                0.5 * (folded + (folded + DIODE_BIAS).tanh() - DIODE_BIAS.tanh())
             }
             SaturationKind::Tape => {
                 // Hysteresis-ish magnetic memory before the soft clip.
-                let driven = v * 1.15;
-                let y = (self.tape_mem + 0.45 * driven).tanh();
-                self.tape_mem += 0.35 * (driven - self.tape_mem);
+                let driven = v * TAPE_SCALE;
+                let y = (self.tape_mem + TAPE_MEM_GAIN * driven).tanh();
+                self.tape_mem += TAPE_MEM_COEFF * (driven - self.tape_mem);
                 y
             }
         }
@@ -461,11 +517,16 @@ impl Saturator {
         if self.inner.prepared != Some(*p) {
             self.prepare(p);
         }
-        let (drive, out_gain, mix) = (self.inner.drive, self.inner.out_gain, self.inner.mix);
+        let (drive, wet_gain, out_gain, mix) = (
+            self.inner.drive,
+            self.inner.wet_gain,
+            self.inner.out_gain,
+            self.inner.mix,
+        );
         let factor = p.oversample.factor().clamp(1, MAX_FACTOR);
 
         if factor <= 1 {
-            let wet = self.nonlinear(p.kind, x * drive);
+            let wet = self.nonlinear(p.kind, x * drive) * wet_gain;
             let y = x * (1.0 - mix) + wet * mix;
             return y * out_gain;
         }
@@ -506,7 +567,7 @@ impl Saturator {
             buf = next;
             len /= 2;
         }
-        let wet_base = self.inner.os.pad(buf[0]);
+        let wet_base = self.inner.os.pad(buf[0]) * wet_gain;
 
         let dry = self.inner.os.dry_delayed(x);
         let y = dry * (1.0 - mix) + wet_base * mix;

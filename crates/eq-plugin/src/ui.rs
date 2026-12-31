@@ -52,9 +52,9 @@ pub(crate) const MIN_WINDOW_SIZE: (f32, f32) = (
     // Round the half-point minimum up so a whole-point window stays above the graph floor.
     INITIAL_WINDOW_SIZE.1 - REFERENCE_GRAPH_HEIGHT + MIN_GRAPH_HEIGHT + 0.5,
 );
-/// Minimal smoothing for the threshold slider's live detector fill.
-const DETECTOR_FILL_ATTACK_MS: f32 = 15.0;
-const DETECTOR_FILL_RELEASE_MS: f32 = 25.0;
+/// Minimal smoothing for the live meter fills on the threshold and saturation drive sliders.
+const LIVE_METER_ATTACK_MS: f32 = 15.0;
+const LIVE_METER_RELEASE_MS: f32 = 25.0;
 /// How long we wait until a too-small window during a resize gets corrected, to avoid flickering.
 const MIN_SIZE_SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
 /// Retry interval for a minimum-size request the host may have ignored or dropped.
@@ -95,9 +95,13 @@ pub struct EqUi {
     live_reduction_bits: Arc<Vec<AtomicU32>>,
     /// Per-band live effective detector level in dB (f32 bits), shared with the audio thread.
     live_detector_bits: Arc<Vec<AtomicU32>>,
+    /// Per-band pre/post saturator input levels in dBFS (f32 bits), shared with the audio thread.
+    live_sat_level_bits: Arc<Vec<AtomicU32>>,
     /// UI-smoothed detector level per band and dynamics instance.
     detector_smooth: [[f32; MAX_DYN_INSTANCES]; NUM_BANDS],
-    detector_smooth_last: Option<std::time::Instant>,
+    /// UI-smoothed saturator input level per band and slot (pre = 0, post = 1).
+    sat_smooth: [[f32; 2]; NUM_BANDS],
+    meter_smooth_last: Option<std::time::Instant>,
     gui_context: Option<GuiContext>,
     /// Focused band.
     selected: Option<usize>,
@@ -186,6 +190,7 @@ impl EqUi {
         latency_bits: Arc<AtomicU32>,
         live_reduction_bits: Arc<Vec<AtomicU32>>,
         live_detector_bits: Arc<Vec<AtomicU32>>,
+        live_sat_level_bits: Arc<Vec<AtomicU32>>,
         analyzer: Arc<AnalyzerShared>,
         audition: Arc<AuditionState>,
     ) -> Self {
@@ -205,8 +210,10 @@ impl EqUi {
             latency_bits,
             live_reduction_bits,
             live_detector_bits,
+            live_sat_level_bits,
             detector_smooth: [[LEVEL_FLOOR_DB as f32; MAX_DYN_INSTANCES]; NUM_BANDS],
-            detector_smooth_last: None,
+            sat_smooth: [[LEVEL_FLOOR_DB as f32; 2]; NUM_BANDS],
+            meter_smooth_last: None,
             gui_context: None,
             selected: None,
             drag: None,
@@ -287,22 +294,38 @@ impl EqUi {
         self.detector_smooth[band][instance]
     }
 
-    /// Advance the detector-level smoothing once per editor frame.
-    fn advance_detector_smoothing(&mut self) {
+    /// UI-smoothed base-rate input level in dBFS of a band's pre- or post-saturator.
+    fn smoothed_sat_input_db(&self, band: usize, pre: bool) -> f32 {
+        self.sat_smooth[band][usize::from(!pre)]
+    }
+
+    /// Advance the live meter smoothing once per editor frame.
+    fn advance_meter_smoothing(&mut self) {
         let now = std::time::Instant::now();
-        let dt_ms = match self.detector_smooth_last {
+        let dt_ms = match self.meter_smooth_last {
             Some(t) => (now - t).as_secs_f32() * 1000.0,
             None => 1000.0 / 60.0,
         };
-        self.detector_smooth_last = Some(now);
+        self.meter_smooth_last = Some(now);
         let dt_ms = dt_ms.clamp(0.1, 200.0);
-        let attack_a = 1.0 - (-dt_ms / DETECTOR_FILL_ATTACK_MS).exp();
-        let release_a = 1.0 - (-dt_ms / DETECTOR_FILL_RELEASE_MS).exp();
+        let attack_a = 1.0 - (-dt_ms / LIVE_METER_ATTACK_MS).exp();
+        let release_a = 1.0 - (-dt_ms / LIVE_METER_RELEASE_MS).exp();
         for (band, states) in self.detector_smooth.iter_mut().enumerate() {
             for (instance, state) in states.iter_mut().enumerate() {
                 let index = band * MAX_DYN_INSTANCES + instance;
                 let target = self
                     .live_detector_bits
+                    .get(index)
+                    .map(|a| f32::from_bits(a.load(Ordering::Relaxed)))
+                    .unwrap_or(LEVEL_FLOOR_DB as f32);
+                smooth_db_curve(&[target], std::slice::from_mut(state), attack_a, release_a);
+            }
+        }
+        for (band, states) in self.sat_smooth.iter_mut().enumerate() {
+            for (slot, state) in states.iter_mut().enumerate() {
+                let index = band * 2 + slot;
+                let target = self
+                    .live_sat_level_bits
                     .get(index)
                     .map(|a| f32::from_bits(a.load(Ordering::Relaxed)))
                     .unwrap_or(LEVEL_FLOOR_DB as f32);
@@ -517,7 +540,7 @@ impl EqUi {
     }
 
     fn draw_editor(&mut self, ui: &mut egui::Ui, gui_context: &GuiContext) {
-        self.advance_detector_smoothing();
+        self.advance_meter_smoothing();
         // Header with a small margin from the view border; the sidebar and graph share the same
         // top margin so their contents start on the same line.
         egui::Frame::new()
@@ -684,6 +707,7 @@ mod tests {
                         .map(|_| AtomicU32::new(0))
                         .collect(),
                 ),
+                Arc::new((0..NUM_BANDS * 2).map(|_| AtomicU32::new(0)).collect()),
                 Arc::new(AnalyzerShared::new()),
                 Arc::new(AuditionState::new()),
             );
@@ -782,6 +806,7 @@ mod tests {
                     .map(|_| AtomicU32::new(0))
                     .collect(),
             ),
+            Arc::new((0..NUM_BANDS * 2).map(|_| AtomicU32::new(0)).collect()),
             Arc::new(AnalyzerShared::new()),
             Arc::new(AuditionState::new()),
         );
@@ -811,6 +836,7 @@ mod tests {
                     .map(|_| AtomicU32::new(0))
                     .collect(),
             ),
+            Arc::new((0..NUM_BANDS * 2).map(|_| AtomicU32::new(0)).collect()),
             Arc::new(AnalyzerShared::new()),
             Arc::new(AuditionState::new()),
         );
@@ -847,6 +873,7 @@ mod tests {
                         .map(|_| AtomicU32::new(0))
                         .collect(),
                 ),
+                Arc::new((0..NUM_BANDS * 2).map(|_| AtomicU32::new(0)).collect()),
                 Arc::new(AnalyzerShared::new()),
                 audition.clone(),
             );
@@ -911,6 +938,7 @@ mod tests {
                     .map(|_| AtomicU32::new(0))
                     .collect(),
             ),
+            Arc::new((0..NUM_BANDS * 2).map(|_| AtomicU32::new(0)).collect()),
             analyzer.clone(),
             Arc::new(AuditionState::new()),
         );

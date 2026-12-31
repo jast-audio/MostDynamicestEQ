@@ -9,7 +9,7 @@ use nice_plug::context::gui::ParamSetter;
 use nice_plug::params::InternalParamMut;
 use nice_plug::prelude::*;
 
-use super::theme::{lighten, with_alpha, COL_DANGER, COL_TEXT};
+use super::theme::{lighten, with_alpha, COL_BG, COL_DANGER, COL_TEXT};
 use crate::params::{BandKindParam, BandParamSet, DynamicsParamSet, ShapeParam};
 /// Fixed-width label column shared by the control rows so the controls line up even for long
 /// labels.
@@ -847,7 +847,7 @@ fn slider_row_impl(
         label_cell(ui, label);
         ui.spacing_mut().slider_width = rail;
         let mut v = value.clamp(min, max);
-        let mut r = fine_slider(ui, &mut v, min, max, logarithmic, fill_level);
+        let mut r = fine_slider(ui, &mut v, min, max, logarithmic, default, fill_level);
         if !tip.is_empty() {
             r = r.on_hover_text(tip);
         }
@@ -922,6 +922,7 @@ fn fine_slider(
     min: f32,
     max: f32,
     logarithmic: bool,
+    default: f32,
     fill_level: Option<f32>,
 ) -> egui::Response {
     let height = ui
@@ -987,6 +988,15 @@ fn fine_slider(
             );
         }
     }
+    let default_x = track_left + slider_norm(default, min, max, logarithmic) * track_span;
+    let tick_half_height = rail_rect.height() * 0.4;
+    painter.line_segment(
+        [
+            Pos2::new(default_x, rail_rect.center().y - tick_half_height),
+            Pos2::new(default_x, rail_rect.center().y + tick_half_height),
+        ],
+        Stroke::new(1.0, with_alpha(COL_BG, 128)),
+    );
     let center = Pos2::new(track_left + t * track_span, rect.center().y);
     let interaction = ui.style().interact(&response);
     let handle_fill = interaction.bg_fill.gamma_multiply(0.5);
@@ -1496,7 +1506,7 @@ mod tests {
                     label_cell(ui, label);
                     ui.spacing_mut().slider_width = rail;
                     let mut v = val;
-                    let slider = fine_slider(ui, &mut v, -80.0, 100.0, false, None);
+                    let slider = fine_slider(ui, &mut v, -80.0, 100.0, false, 0.0, None);
                     let (value_rect, _) = ui.allocate_exact_size(
                         Vec2::new(VALUE_COL_WIDTH, ui.spacing().interact_size.y),
                         Sense::hover(),

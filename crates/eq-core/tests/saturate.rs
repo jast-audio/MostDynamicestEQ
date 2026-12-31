@@ -221,6 +221,78 @@ fn tube_dc_blocker_removes_offset() {
 }
 
 #[test]
+fn low_drive_normalization_keeps_small_signal_gain_near_unity() {
+    let fs = 48_000.0;
+    for kind in [
+        SaturationKind::SoftClip,
+        SaturationKind::Tube,
+        SaturationKind::DiodeFold,
+        SaturationKind::Tape,
+    ] {
+        let p = params(kind, -24.0, 1.0, 0.0, OversampleFactor::X1);
+        let mut sat = Saturator::new();
+        let mut acc_out = 0.0;
+        let mut acc_in = 0.0;
+        for i in 0..12_000 {
+            let x = 1e-4 * (2.0 * PI * 100.0 * i as f64 / fs).sin();
+            let y = sat.process(x, &p);
+            if i >= 2000 {
+                acc_out += y * y;
+                acc_in += x * x;
+            }
+        }
+        let gain_db = 10.0 * (acc_out / acc_in).log10();
+        assert!(
+            gain_db.abs() < 0.05,
+            "{kind:?} at -24 dB drive: small-signal gain {gain_db:+.4} dB"
+        );
+    }
+}
+
+#[test]
+fn full_scale_normalization_boosts_quiet_signals_and_bounds_full_scale_peaks() {
+    let fs = 48_000.0;
+    for kind in [
+        SaturationKind::SoftClip,
+        SaturationKind::Tube,
+        SaturationKind::DiodeFold,
+        SaturationKind::Tape,
+    ] {
+        let p = params(kind, 18.0, 1.0, 0.0, OversampleFactor::X1);
+        let mut quiet = Saturator::new();
+        let mut acc_out = 0.0;
+        let mut acc_in = 0.0;
+        for i in 0..12_000 {
+            let x = 0.01 * (2.0 * PI * 100.0 * i as f64 / fs).sin();
+            let y = quiet.process(x, &p);
+            if i >= 2000 {
+                acc_out += y * y;
+                acc_in += x * x;
+            }
+        }
+        let quiet_gain_db = 10.0 * (acc_out / acc_in).log10();
+        assert!(
+            quiet_gain_db > 6.0,
+            "{kind:?}: quiet signal gain {quiet_gain_db:+.1} dB is too subtle"
+        );
+
+        let mut loud = Saturator::new();
+        let mut peak = 0.0f64;
+        for i in 0..12_000 {
+            let x = (2.0 * PI * 100.0 * i as f64 / fs).sin();
+            let y = loud.process(x, &p);
+            if i >= 2000 {
+                peak = peak.max(y.abs());
+            }
+        }
+        assert!(
+            peak > 0.3 && peak < 1.5,
+            "{kind:?}: full-scale peak {peak:.3} is not bounded near full scale"
+        );
+    }
+}
+
+#[test]
 fn output_trim_scales_the_mixed_output() {
     let p0 = params(
         SaturationKind::SoftClip,

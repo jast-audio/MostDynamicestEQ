@@ -17,7 +17,7 @@
 //! stage layout and latency are unchanged the convolvers crossfade from the old kernel to the new
 //! one; layout/latency changes rebuild the stage chain.
 
-use eq_core::dynamics::{effective_tilt_db_oct, effective_value_db};
+use eq_core::dynamics::{effective_tilt_db_oct, effective_value_db, LEVEL_FLOOR_DB};
 use eq_core::linear::{
     design_magnitude_fir, design_zero_phase_fir, gain_control_unit, DelayLine, StereoConvolver, HOP,
 };
@@ -56,6 +56,9 @@ pub struct SatSlots {
     pub pre: [Saturator; 2],
     pub post: [Saturator; 2],
     snap: SatBandSnap,
+    /// Per-slot input power sums and sample counts for the block-rate saturation meter.
+    meter_sum_sq: [f64; 2],
+    meter_samples: [u64; 2],
 }
 
 impl Default for SatSlots {
@@ -70,7 +73,40 @@ impl SatSlots {
             pre: [Saturator::new(), Saturator::new()],
             post: [Saturator::new(), Saturator::new()],
             snap: SatBandSnap::default(),
+            meter_sum_sq: [0.0; 2],
+            meter_samples: [0; 2],
         }
+    }
+
+    fn meter_slot(pre: bool) -> usize {
+        usize::from(!pre)
+    }
+
+    pub fn reset_meters(&mut self) {
+        self.meter_sum_sq = [0.0; 2];
+        self.meter_samples = [0; 2];
+    }
+
+    /// Accumulate the base-rate signal entering a saturator this block.
+    pub fn meter_input(&mut self, pre: bool, x: f64) {
+        let slot = Self::meter_slot(pre);
+        self.meter_sum_sq[slot] += x * x;
+        self.meter_samples[slot] += 1;
+    }
+
+    /// RMS input level in dBFS of a saturator over the current block, or `None` without samples.
+    pub fn meter_db(&self, pre: bool) -> Option<f64> {
+        let slot = Self::meter_slot(pre);
+        let samples = self.meter_samples[slot];
+        if samples == 0 {
+            return None;
+        }
+        let power = self.meter_sum_sq[slot] / samples as f64;
+        Some(if power > 0.0 {
+            10.0 * power.log10()
+        } else {
+            LEVEL_FLOOR_DB
+        })
     }
 
     /// Reset both slots' processing state, keeping the remembered snapshot.
@@ -78,6 +114,7 @@ impl SatSlots {
         for s in self.pre.iter_mut().chain(self.post.iter_mut()) {
             s.reset();
         }
+        self.reset_meters();
     }
 
     /// Reset both slots' processing state and forget the snapshot.
@@ -93,6 +130,7 @@ impl SatSlots {
 
     /// Reset a slot whose kind changed while it was active, then remember `sat`.
     pub fn sync_kind_changes(&mut self, sat: &SatBandSnap) {
+        self.reset_meters();
         let pre_changed = self.snap.pre.kind != sat.pre.kind && self.snap.pre.is_active();
         let post_changed = self.snap.post.kind != sat.post.kind && self.snap.post.is_active();
         if pre_changed {
@@ -518,6 +556,14 @@ impl LinearEngine {
         })
     }
 
+    /// RMS input level in dBFS of a linear band's pre- or post-saturator over the last block.
+    pub fn sat_meter_db(&self, band: usize, pre: bool) -> Option<f64> {
+        self.states
+            .get(band)
+            .filter(|state| state.active_linear)
+            .and_then(|state| state.sat.meter_db(pre))
+    }
+
     pub fn reset(&mut self) {
         for stage in &mut self.stages {
             stage.reset();
@@ -760,12 +806,15 @@ impl LinearEngine {
                         if !active[ch] {
                             continue;
                         }
+                        state.sat.meter_input(true, w[ch]);
                         let u = state.sat.pre[ch].process(w[ch], &sat.pre);
                         let conv = stage.conv.process(ch, u);
                         let u_del = stage.delay_u[ch].process(u);
+                        let effect = conv - u_del;
+                        state.sat.meter_input(false, effect);
                         out[ch] = dry_effect_sum(
                             x_del[ch],
-                            conv - u_del,
+                            effect,
                             state.mix,
                             &mut state.sat.post[ch],
                             &sat.post,
@@ -806,6 +855,7 @@ impl LinearEngine {
                         if !active[ch] {
                             continue;
                         }
+                        state.sat.meter_input(true, w[ch]);
                         u[ch] = state.sat.pre[ch].process(w[ch], &sat.pre);
                         conv[ch] = stage.conv.process(ch, u[ch]);
                         let u_del = stage.delay_u[ch].process(u[ch]);
@@ -823,6 +873,7 @@ impl LinearEngine {
                             continue;
                         }
                         let effect = gain * conv[ch];
+                        state.sat.meter_input(false, effect);
                         out[ch] = dry_effect_sum(
                             x_del[ch],
                             effect,

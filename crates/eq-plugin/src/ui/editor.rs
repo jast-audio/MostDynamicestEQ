@@ -406,7 +406,9 @@ impl EqUi {
         let post_warning = post_sat_warning(&self.params.bands[i]);
         ui.spacing_mut().item_spacing.y = 2.0;
 
-        Self::draw_sat_section(ui, setter, &self.params.bands[i], i, true, None);
+        let pre_sat_db = self.smoothed_sat_input_db(i, true);
+        let post_sat_db = self.smoothed_sat_input_db(i, false);
+        Self::draw_sat_section(ui, setter, &self.params.bands[i], i, true, None, pre_sat_db);
         ui.add_space(6.0);
         ui.separator();
         ui.add_space(6.0);
@@ -424,7 +426,15 @@ impl EqUi {
         ui.add_space(6.0);
         ui.separator();
         ui.add_space(6.0);
-        Self::draw_sat_section(ui, setter, &self.params.bands[i], i, false, post_warning);
+        Self::draw_sat_section(
+            ui,
+            setter,
+            &self.params.bands[i],
+            i,
+            false,
+            post_warning,
+            post_sat_db,
+        );
         ui.add_space(6.0);
         ui.separator();
         ui.add_space(6.0);
@@ -451,6 +461,7 @@ impl EqUi {
         band: usize,
         pre: bool,
         post_warning: Option<&'static str>,
+        sat_input_db: f32,
     ) {
         let kind = b.sat_kind(pre);
         let label = BandParamSet::sat_label(pre);
@@ -486,7 +497,7 @@ impl EqUi {
             .id_salt(id_salt)
             .default_open(true)
             .show_unindented(ui, |ui| {
-                Self::draw_sat_slot(ui, setter, b, pre);
+                Self::draw_sat_slot(ui, setter, b, pre, sat_input_db);
                 if let Some(msg) = post_warning {
                     ui.add_space(4.0);
                     ui.label(
@@ -499,7 +510,13 @@ impl EqUi {
             });
     }
 
-    fn draw_sat_slot(ui: &mut egui::Ui, setter: &ParamSetter, b: &BandParamSet, pre: bool) {
+    fn draw_sat_slot(
+        ui: &mut egui::Ui,
+        setter: &ParamSetter,
+        b: &BandParamSet,
+        pre: bool,
+        sat_input_db: f32,
+    ) {
         let kind_of = b.sat_kind(pre);
         let options = choices(
             SaturationKindParam::ALL,
@@ -513,14 +530,16 @@ impl EqUi {
         if kind_of == SaturationKindParam::Off {
             return;
         }
-        slider_row(
+        let drive = b.sat_drive(pre);
+        slider_row_with_level(
             ui,
             "Drive",
             " dB",
             Precision::General,
             "Input drive into the nonlinearity, in dB",
             setter,
-            b.sat_drive(pre),
+            drive,
+            sat_input_db + drive.value(),
         );
         slider_row(
             ui,

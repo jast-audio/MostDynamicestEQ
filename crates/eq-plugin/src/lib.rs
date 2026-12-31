@@ -215,6 +215,7 @@ impl BandSlot {
     #[inline]
     fn process_static_sample(&mut self, ch: usize, x: f64, sat: &SatBandSnap, mix: f64) -> f64 {
         let dry = x;
+        self.sat.meter_input(true, x);
         let u = self.sat.pre[ch].process(x, &sat.pre);
         let filtered = self.processor.process(ch, u);
         self.finish_sample(ch, dry, filtered - u, sat, mix)
@@ -253,6 +254,7 @@ impl BandSlot {
             Some(d) => d[ch].process(dry),
             None => dry,
         };
+        self.sat.meter_input(false, effect);
         dry_effect_sum(x_del, effect, mix, &mut self.sat.post[ch], &sat.post)
     }
 
@@ -279,6 +281,7 @@ impl BandSlot {
             if !active[ch] {
                 continue;
             }
+            self.sat.meter_input(true, w[ch]);
             u[ch] = self.sat.pre[ch].process(w[ch], &sat.pre);
             // Feedforward own-band detector tap: fixed-reference band effect signal before the
             // dynamics gain, gain-independent and non-zero even at 0 dB base gain.
@@ -389,6 +392,8 @@ pub struct EqPlugin {
     live_reduction_bits: Arc<Vec<AtomicU32>>,
     /// Per-band live effective detector level in dB (f32 bits), shared with the editor.
     live_detector_bits: Arc<Vec<AtomicU32>>,
+    /// Per-band pre/post saturator input levels in dBFS (f32 bits), shared with the editor.
+    live_sat_level_bits: Arc<Vec<AtomicU32>>,
     last_reported_latency: u32,
     bands: Vec<BandSlot>,
     linear: LinearEngine,
@@ -429,6 +434,11 @@ impl Default for EqPlugin {
             ),
             live_detector_bits: Arc::new(
                 (0..NUM_BANDS * MAX_DYN_INSTANCES)
+                    .map(|_| AtomicU32::new((LEVEL_FLOOR_DB as f32).to_bits()))
+                    .collect(),
+            ),
+            live_sat_level_bits: Arc::new(
+                (0..NUM_BANDS * 2)
                     .map(|_| AtomicU32::new((LEVEL_FLOOR_DB as f32).to_bits()))
                     .collect(),
             ),
@@ -479,6 +489,22 @@ impl EqPlugin {
                     Ordering::Relaxed,
                 );
             }
+            let (pre, post) = match band_run {
+                BandRun::Off => (
+                    self.linear.sat_meter_db(i, true),
+                    self.linear.sat_meter_db(i, false),
+                ),
+                _ => (
+                    self.bands[i].sat.meter_db(true),
+                    self.bands[i].sat.meter_db(false),
+                ),
+            };
+            for (slot, level) in [pre, post].into_iter().enumerate() {
+                self.live_sat_level_bits[i * 2 + slot].store(
+                    (level.unwrap_or(LEVEL_FLOOR_DB) as f32).to_bits(),
+                    Ordering::Relaxed,
+                );
+            }
         }
     }
 
@@ -487,6 +513,9 @@ impl EqPlugin {
             a.store(0, Ordering::Relaxed);
         }
         for a in self.live_detector_bits.iter() {
+            a.store((LEVEL_FLOOR_DB as f32).to_bits(), Ordering::Relaxed);
+        }
+        for a in self.live_sat_level_bits.iter() {
             a.store((LEVEL_FLOOR_DB as f32).to_bits(), Ordering::Relaxed);
         }
     }
@@ -791,6 +820,7 @@ impl Plugin for EqPlugin {
                 self.latency_bits.clone(),
                 self.live_reduction_bits.clone(),
                 self.live_detector_bits.clone(),
+                self.live_sat_level_bits.clone(),
                 self.analyzer.clone(),
                 self.audition.clone(),
             ),

@@ -931,6 +931,7 @@ pub struct DynamicsUnit {
     has_add: bool,
     has_rel: bool,
     ballistics: Ballistics,
+    detector_db: f64,
 }
 
 impl DynamicsUnit {
@@ -944,6 +945,7 @@ impl DynamicsUnit {
             offset_db: 0.0,
             has_add: false,
             has_rel: false,
+            detector_db: LEVEL_FLOOR_DB,
             ballistics: Ballistics::new(
                 params.attack_ms,
                 params.release_ms,
@@ -967,6 +969,7 @@ impl DynamicsUnit {
             }
         }
         self.ballistics.reset();
+        self.detector_db = LEVEL_FLOOR_DB;
     }
 
     /// Update continuous dynamics parameters in place (also precomputes ballistics coeffs).
@@ -1068,6 +1071,12 @@ impl DynamicsUnit {
         self.ballistics.value()
     }
 
+    /// Effective detector level in dB from the last processed frame: the sidechain level after
+    /// the matrix and relative offset that the gain computer compares against the threshold.
+    pub fn detector_db(&self) -> f64 {
+        self.detector_db
+    }
+
     /// Gain computer in use (for tests / UI readouts).
     pub fn gain_computer(&self) -> GainComputer {
         GainComputer {
@@ -1106,6 +1115,7 @@ impl DynamicsUnit {
             add_db
         };
         let sc_db = sc_db.clamp(LEVEL_FLOOR_DB, SC_MAX_DB);
+        self.detector_db = sc_db;
         let target = self.gain_computer().compute(sc_db);
         let target = clamp_reduction(target, self.params.max_range_db);
         self.ballistics.process(target)

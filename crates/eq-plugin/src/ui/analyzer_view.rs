@@ -8,7 +8,7 @@ use eq_core::{design_band, BandDesign};
 use super::graph::freq_to_x;
 use super::theme::{with_alpha, COL_ANALYZER_EXT, COL_ANALYZER_INPUT, COL_ANALYZER_OUTPUT};
 use super::widgets::fill_between;
-use super::EqUi;
+use super::{smooth_db_curve, EqUi};
 use crate::analyzer::{spectrum_db, StereoCaptureRing, ANALYZER_FFT_SIZE, SPECTRUM_DB_FLOOR};
 use crate::params::{AnalyzerTiltParam, SC_SRC_FULL};
 
@@ -283,13 +283,6 @@ fn stereo_spectrum_max_db(
     spectrum_db(raw_r, fft, tmp_r);
     for k in 0..out.len() {
         out[k] = tmp_l[k].max(tmp_r[k]);
-    }
-}
-
-fn smooth_db_curve(vals: &[f32], state: &mut [f32], attack: f32, release: f32) {
-    for (target, s) in vals.iter().zip(state.iter_mut()) {
-        let a = if *target > *s { attack } else { release };
-        *s += (*target - *s) * a;
     }
 }
 

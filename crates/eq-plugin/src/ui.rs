@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use egui::{Color32, Rect, Stroke, Vec2};
+use eq_core::dynamics::LEVEL_FLOOR_DB;
 use eq_core::{BandKind, BandParams as CoreBandParams};
 use nice_plug::context::gui::{GuiContext, ParamSetter};
 use nice_plug_egui::baseview::dpi::{LogicalSize, Size as BaseviewSize};
@@ -51,6 +52,9 @@ pub(crate) const MIN_WINDOW_SIZE: (f32, f32) = (
     // Round the half-point minimum up so a whole-point window stays above the graph floor.
     INITIAL_WINDOW_SIZE.1 - REFERENCE_GRAPH_HEIGHT + MIN_GRAPH_HEIGHT + 0.5,
 );
+/// Minimal smoothing for the threshold slider's live detector fill.
+const DETECTOR_FILL_ATTACK_MS: f32 = 15.0;
+const DETECTOR_FILL_RELEASE_MS: f32 = 25.0;
 /// How long we wait until a too-small window during a resize gets corrected, to avoid flickering.
 const MIN_SIZE_SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
 /// Retry interval for a minimum-size request the host may have ignored or dropped.
@@ -89,6 +93,11 @@ pub struct EqUi {
     latency_bits: Arc<AtomicU32>,
     /// Per-band live dynamics reduction `R` in dB (f32 bits), shared with the audio thread.
     live_reduction_bits: Arc<Vec<AtomicU32>>,
+    /// Per-band live effective detector level in dB (f32 bits), shared with the audio thread.
+    live_detector_bits: Arc<Vec<AtomicU32>>,
+    /// UI-smoothed detector level per band and dynamics instance.
+    detector_smooth: [[f32; MAX_DYN_INSTANCES]; NUM_BANDS],
+    detector_smooth_last: Option<std::time::Instant>,
     gui_context: Option<GuiContext>,
     /// Focused band.
     selected: Option<usize>,
@@ -176,6 +185,7 @@ impl EqUi {
         sample_rate_bits: Arc<AtomicU32>,
         latency_bits: Arc<AtomicU32>,
         live_reduction_bits: Arc<Vec<AtomicU32>>,
+        live_detector_bits: Arc<Vec<AtomicU32>>,
         analyzer: Arc<AnalyzerShared>,
         audition: Arc<AuditionState>,
     ) -> Self {
@@ -194,6 +204,9 @@ impl EqUi {
             sample_rate_bits,
             latency_bits,
             live_reduction_bits,
+            live_detector_bits,
+            detector_smooth: [[LEVEL_FLOOR_DB as f32; MAX_DYN_INSTANCES]; NUM_BANDS],
+            detector_smooth_last: None,
             gui_context: None,
             selected: None,
             drag: None,
@@ -267,6 +280,35 @@ impl EqUi {
             .get(band * MAX_DYN_INSTANCES + instance)
             .map(|a| f32::from_bits(a.load(Ordering::Relaxed)) as f64)
             .unwrap_or(0.0)
+    }
+
+    /// UI-smoothed effective detector level in dB of one dynamics instance.
+    fn smoothed_instance_detector_db(&self, band: usize, instance: usize) -> f32 {
+        self.detector_smooth[band][instance]
+    }
+
+    /// Advance the detector-level smoothing once per editor frame.
+    fn advance_detector_smoothing(&mut self) {
+        let now = std::time::Instant::now();
+        let dt_ms = match self.detector_smooth_last {
+            Some(t) => (now - t).as_secs_f32() * 1000.0,
+            None => 1000.0 / 60.0,
+        };
+        self.detector_smooth_last = Some(now);
+        let dt_ms = dt_ms.clamp(0.1, 200.0);
+        let attack_a = 1.0 - (-dt_ms / DETECTOR_FILL_ATTACK_MS).exp();
+        let release_a = 1.0 - (-dt_ms / DETECTOR_FILL_RELEASE_MS).exp();
+        for (band, states) in self.detector_smooth.iter_mut().enumerate() {
+            for (instance, state) in states.iter_mut().enumerate() {
+                let index = band * MAX_DYN_INSTANCES + instance;
+                let target = self
+                    .live_detector_bits
+                    .get(index)
+                    .map(|a| f32::from_bits(a.load(Ordering::Relaxed)))
+                    .unwrap_or(LEVEL_FLOOR_DB as f32);
+                smooth_db_curve(&[target], std::slice::from_mut(state), attack_a, release_a);
+            }
+        }
     }
 
     /// Total live dynamics reduction `R` in dB across all instances of `band`.
@@ -475,6 +517,7 @@ impl EqUi {
     }
 
     fn draw_editor(&mut self, ui: &mut egui::Ui, gui_context: &GuiContext) {
+        self.advance_detector_smoothing();
         // Header with a small margin from the view border; the sidebar and graph share the same
         // top margin so their contents start on the same line.
         egui::Frame::new()
@@ -507,6 +550,14 @@ impl EqUi {
                 .request_repaint_after(std::time::Duration::from_millis(33));
         }
         release_transient_focus(ui.ctx());
+    }
+}
+
+/// One-pole attack/release smoothing step for dB curves and scalar level readouts.
+pub(super) fn smooth_db_curve(vals: &[f32], state: &mut [f32], attack: f32, release: f32) {
+    for (target, s) in vals.iter().zip(state.iter_mut()) {
+        let a = if *target > *s { attack } else { release };
+        *s += (*target - *s) * a;
     }
 }
 
@@ -628,6 +679,11 @@ mod tests {
                 Arc::new(AtomicU32::new(48_000.0f32.to_bits())),
                 Arc::new(AtomicU32::new(0)),
                 Arc::new((0..NUM_BANDS).map(|_| AtomicU32::new(0)).collect()),
+                Arc::new(
+                    (0..NUM_BANDS * MAX_DYN_INSTANCES)
+                        .map(|_| AtomicU32::new(0))
+                        .collect(),
+                ),
                 Arc::new(AnalyzerShared::new()),
                 Arc::new(AuditionState::new()),
             );
@@ -721,6 +777,11 @@ mod tests {
             Arc::new(AtomicU32::new(48_000.0f32.to_bits())),
             Arc::new(AtomicU32::new(0)),
             Arc::new((0..NUM_BANDS).map(|_| AtomicU32::new(0)).collect()),
+            Arc::new(
+                (0..NUM_BANDS * MAX_DYN_INSTANCES)
+                    .map(|_| AtomicU32::new(0))
+                    .collect(),
+            ),
             Arc::new(AnalyzerShared::new()),
             Arc::new(AuditionState::new()),
         );
@@ -745,6 +806,11 @@ mod tests {
             Arc::new(AtomicU32::new(48_000.0f32.to_bits())),
             Arc::new(AtomicU32::new(0)),
             Arc::new((0..NUM_BANDS).map(|_| AtomicU32::new(0)).collect()),
+            Arc::new(
+                (0..NUM_BANDS * MAX_DYN_INSTANCES)
+                    .map(|_| AtomicU32::new(0))
+                    .collect(),
+            ),
             Arc::new(AnalyzerShared::new()),
             Arc::new(AuditionState::new()),
         );
@@ -776,6 +842,11 @@ mod tests {
                 Arc::new(AtomicU32::new(48_000.0f32.to_bits())),
                 Arc::new(AtomicU32::new(0)),
                 Arc::new((0..NUM_BANDS).map(|_| AtomicU32::new(0)).collect()),
+                Arc::new(
+                    (0..NUM_BANDS * MAX_DYN_INSTANCES)
+                        .map(|_| AtomicU32::new(0))
+                        .collect(),
+                ),
                 Arc::new(AnalyzerShared::new()),
                 audition.clone(),
             );
@@ -835,6 +906,11 @@ mod tests {
             Arc::new(AtomicU32::new(48_000.0f32.to_bits())),
             Arc::new(AtomicU32::new(0)),
             Arc::new((0..NUM_BANDS).map(|_| AtomicU32::new(0)).collect()),
+            Arc::new(
+                (0..NUM_BANDS * MAX_DYN_INSTANCES)
+                    .map(|_| AtomicU32::new(0))
+                    .collect(),
+            ),
             analyzer.clone(),
             Arc::new(AuditionState::new()),
         );

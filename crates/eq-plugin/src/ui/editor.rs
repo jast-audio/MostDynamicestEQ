@@ -14,8 +14,9 @@ use super::theme::{band_color, COL_TEXT};
 use super::widgets::{
     attach_value_context_menu, ballistics_shape_buttons, band_kind_row, chevron_button, choice_row,
     choices, compact_button_spacing, compact_param_field, fmt_freq, headphones_button, label_cell,
-    reset_dynamics_instance, set_bool, set_enum, set_f32, slider_row, slider_row_with_range,
-    slope_row, toggle_button, trash_button, value_slider_row, Precision, FONT_SIZE_MID,
+    reset_dynamics_instance, set_bool, set_enum, set_f32, slider_row, slider_row_with_level,
+    slider_row_with_range, slope_row, toggle_button, trash_button, value_slider_row, Precision,
+    FONT_SIZE_MID,
 };
 use super::{EqUi, SettingsTab, SidechainEqTarget};
 use crate::params::{
@@ -1230,7 +1231,7 @@ impl EqUi {
 
         // Primary controls stay as full-width sliders.
         ui.add_space(4.0);
-        slider_row(
+        slider_row_with_level(
             ui,
             "Threshold",
             " dB",
@@ -1238,6 +1239,7 @@ impl EqUi {
             "",
             setter,
             &b.threshold,
+            self.smoothed_instance_detector_db(band_idx, slot),
         );
         slider_row(ui, "Ratio", ":1", Precision::General, "", setter, &b.ratio);
         ui.add_space(2.0);

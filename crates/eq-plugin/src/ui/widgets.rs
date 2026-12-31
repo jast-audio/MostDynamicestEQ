@@ -756,6 +756,36 @@ pub(super) fn slider_row_with_range(
         max,
         range_is_logarithmic(param.range()),
         param.default_plain_value(),
+        None,
+        |v| set_f32(setter, param, v),
+    );
+}
+
+/// [`slider_row`] with a live level fill drawn on the rail up to `level` in the parameter's own
+/// units. The fill is visual only and does not affect the slider value or interaction.
+pub(super) fn slider_row_with_level(
+    ui: &mut egui::Ui,
+    label: &str,
+    suffix: &str,
+    precision: Precision,
+    tip: &str,
+    setter: &ParamSetter,
+    param: &FloatParam,
+    level: f32,
+) {
+    let (min, max) = range_bounds(param.range());
+    slider_row_impl(
+        ui,
+        label,
+        suffix,
+        precision,
+        tip,
+        param.value(),
+        min,
+        max,
+        range_is_logarithmic(param.range()),
+        param.default_plain_value(),
+        Some(level),
         |v| set_f32(setter, param, v),
     );
 }
@@ -788,6 +818,7 @@ pub(super) fn value_slider_row(
         max,
         logarithmic,
         default,
+        None,
         set,
     );
 }
@@ -808,6 +839,7 @@ fn slider_row_impl(
     max: f32,
     logarithmic: bool,
     default: f32,
+    fill_level: Option<f32>,
     mut set: impl FnMut(f32),
 ) {
     let rail = slider_rail_width(ui);
@@ -815,7 +847,7 @@ fn slider_row_impl(
         label_cell(ui, label);
         ui.spacing_mut().slider_width = rail;
         let mut v = value.clamp(min, max);
-        let mut r = fine_slider(ui, &mut v, min, max, logarithmic);
+        let mut r = fine_slider(ui, &mut v, min, max, logarithmic, fill_level);
         if !tip.is_empty() {
             r = r.on_hover_text(tip);
         }
@@ -890,6 +922,7 @@ fn fine_slider(
     min: f32,
     max: f32,
     logarithmic: bool,
+    fill_level: Option<f32>,
 ) -> egui::Response {
     let height = ui
         .text_style_height(&egui::TextStyle::Body)
@@ -941,14 +974,28 @@ fn fine_slider(
         visuals.inactive.bg_fill,
     );
     let t = slider_norm(*value, min, max, logarithmic);
+    if let Some(level) = fill_level {
+        let fill_t = slider_norm(level, min, max, logarithmic);
+        if fill_t > 0.0 {
+            let fill_right = track_left + fill_t * track_span;
+            let fill_rect =
+                Rect::from_min_max(rail_rect.min, Pos2::new(fill_right, rail_rect.max.y));
+            painter.rect_filled(
+                fill_rect,
+                visuals.inactive.corner_radius,
+                lighten(visuals.inactive.bg_fill, 0.25),
+            );
+        }
+    }
     let center = Pos2::new(track_left + t * track_span, rect.center().y);
     let interaction = ui.style().interact(&response);
+    let handle_fill = interaction.bg_fill.gamma_multiply(0.5);
     match handle_shape {
         egui::style::HandleShape::Circle => {
             painter.circle(
                 center,
                 handle_radius + interaction.expansion,
-                interaction.bg_fill,
+                handle_fill,
                 interaction.fg_stroke,
             );
         }
@@ -959,7 +1006,7 @@ fn fine_slider(
             painter.rect(
                 handle_rect,
                 interaction.corner_radius,
-                interaction.bg_fill,
+                handle_fill,
                 interaction.fg_stroke,
                 egui::StrokeKind::Inside,
             );
@@ -1449,7 +1496,7 @@ mod tests {
                     label_cell(ui, label);
                     ui.spacing_mut().slider_width = rail;
                     let mut v = val;
-                    let slider = fine_slider(ui, &mut v, -80.0, 100.0, false);
+                    let slider = fine_slider(ui, &mut v, -80.0, 100.0, false, None);
                     let (value_rect, _) = ui.allocate_exact_size(
                         Vec2::new(VALUE_COL_WIDTH, ui.spacing().interact_size.y),
                         Sense::hover(),

@@ -507,6 +507,17 @@ impl LinearEngine {
         })
     }
 
+    /// Effective detector level `sc_db` (dB) of one dynamics instance of a dynamic linear band,
+    /// if it is currently active.
+    pub fn instance_detector_db(&self, band: usize, instance: usize) -> Option<f64> {
+        self.states.get(band).and_then(|state| {
+            if !state.dyn_active {
+                return None;
+            }
+            state.dynamics.instance_detector_db(instance)
+        })
+    }
+
     pub fn reset(&mut self) {
         for stage in &mut self.stages {
             stage.reset();

@@ -643,6 +643,12 @@ fn normalized_additive_and_relative_sections() {
     // 12.48 dB; ratio 2 → R = 6.24 dB.
     let r = run_constant(&mut unit, &[0.5, 0.25], (FS * 0.5) as usize);
     approx(r, 6.24, 0.08, "normalized additive average");
+    approx(
+        unit.detector_db(),
+        -7.52,
+        0.1,
+        "detector level is the additive average",
+    );
 
     // Relative: additive source 0 (constant 0.5, −6.02 dB), relative source 1 (0.1, −20 dB).
     // amount = 1, offset = 0 → SC = L_add − L_rel = 13.98 dB.
@@ -671,6 +677,12 @@ fn normalized_additive_and_relative_sections() {
     let mut unit = DynamicsUnit::new(p, &m, FS);
     let r = run_constant(&mut unit, &[0.5, 0.1], (FS * 0.5) as usize);
     approx(r, 13.98 * 0.5, 0.12, "relative difference");
+    approx(
+        unit.detector_db(),
+        13.98,
+        0.1,
+        "detector level includes the relative subtraction",
+    );
 
     // Amount = 0 returns to pure additive detection; offset is ignored without relative sources.
     let m0 = SidechainMatrix::new(m.contributors().to_vec(), 0.0, -24.0);
@@ -680,6 +692,12 @@ fn normalized_additive_and_relative_sections() {
     let mut unit = DynamicsUnit::new(p0, &m0, FS);
     let r = run_constant(&mut unit, &[0.5, 0.1], (FS * 0.5) as usize);
     approx(r, 13.98 * 0.5, 0.12, "amount 0 is additive only");
+    approx(
+        unit.detector_db(),
+        -6.02,
+        0.1,
+        "amount 0 leaves the additive level",
+    );
 
     // Offset shifts the relative centre (default −24 dB maps equal levels to the default
     // threshold). Equal −6.02 dB levels on both sides with offset 0 → SC = 0.

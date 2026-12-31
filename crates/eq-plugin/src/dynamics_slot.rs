@@ -73,6 +73,10 @@ impl InstanceSlot {
     fn reduction_db(&self) -> Option<f64> {
         self.unit.as_ref().map(|unit| unit.reduction_db())
     }
+
+    fn detector_db(&self) -> Option<f64> {
+        self.unit.as_ref().map(|unit| unit.detector_db())
+    }
 }
 
 pub struct DynamicsSlot {
@@ -179,6 +183,15 @@ impl DynamicsSlot {
             return None;
         }
         self.instances[slot].reduction_db()
+    }
+
+    /// Effective detector level in dB from the last processed frame of one fixed instance slot,
+    /// or `None` when that slot is inactive.
+    pub fn instance_detector_db(&self, slot: usize) -> Option<f64> {
+        if slot >= MAX_DYN_INSTANCES || !self.active[slot] {
+            return None;
+        }
+        self.instances[slot].detector_db()
     }
 }
 

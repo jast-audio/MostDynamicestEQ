@@ -12,7 +12,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use eq_core::dynamics::{effective_tilt_db_oct, effective_value_db};
+use eq_core::dynamics::{effective_tilt_db_oct, effective_value_db, LEVEL_FLOOR_DB};
 use eq_core::linear::{design_magnitude_fir, DelayLine, StereoConvolver, HOP};
 use eq_core::{
     audition_design, design_band, dry_effect_sum, BandKind, BandParams as CoreBandParams,
@@ -387,6 +387,8 @@ pub struct EqPlugin {
     latency_bits: Arc<AtomicU32>,
     /// Per-band live dynamics reduction `R` in dB (f32 bits), shared with the editor.
     live_reduction_bits: Arc<Vec<AtomicU32>>,
+    /// Per-band live effective detector level in dB (f32 bits), shared with the editor.
+    live_detector_bits: Arc<Vec<AtomicU32>>,
     last_reported_latency: u32,
     bands: Vec<BandSlot>,
     linear: LinearEngine,
@@ -425,6 +427,11 @@ impl Default for EqPlugin {
                     .map(|_| AtomicU32::new(0))
                     .collect(),
             ),
+            live_detector_bits: Arc::new(
+                (0..NUM_BANDS * MAX_DYN_INSTANCES)
+                    .map(|_| AtomicU32::new((LEVEL_FLOOR_DB as f32).to_bits()))
+                    .collect(),
+            ),
             last_reported_latency: 0,
             bands: (0..NUM_BANDS).map(|_| BandSlot::new()).collect(),
             linear: LinearEngine::new(48_000.0),
@@ -449,25 +456,38 @@ impl Default for EqPlugin {
 }
 
 impl EqPlugin {
-    fn publish_reductions(&self, run: &[BandRun; NUM_BANDS]) {
+    fn publish_live_meters(&self, run: &[BandRun; NUM_BANDS]) {
         for (i, band_run) in run.iter().enumerate() {
             for instance in 0..MAX_DYN_INSTANCES {
-                let r = match band_run {
-                    BandRun::Dynamic { .. } => {
-                        self.bands[i].dynamics.instance_reduction_db(instance)
-                    }
-                    _ => self.linear.instance_reduction_db(i, instance),
-                }
-                .unwrap_or(0.0);
-                self.live_reduction_bits[i * MAX_DYN_INSTANCES + instance]
-                    .store((r as f32).to_bits(), Ordering::Relaxed);
+                let (reduction, detector) = match band_run {
+                    BandRun::Dynamic { .. } => (
+                        self.bands[i].dynamics.instance_reduction_db(instance),
+                        self.bands[i].dynamics.instance_detector_db(instance),
+                    ),
+                    _ => (
+                        self.linear.instance_reduction_db(i, instance),
+                        self.linear.instance_detector_db(i, instance),
+                    ),
+                };
+                let index = i * MAX_DYN_INSTANCES + instance;
+                self.live_reduction_bits[index].store(
+                    (reduction.unwrap_or(0.0) as f32).to_bits(),
+                    Ordering::Relaxed,
+                );
+                self.live_detector_bits[index].store(
+                    (detector.unwrap_or(LEVEL_FLOOR_DB) as f32).to_bits(),
+                    Ordering::Relaxed,
+                );
             }
         }
     }
 
-    fn clear_live_reductions(&self) {
+    fn clear_live_meters(&self) {
         for a in self.live_reduction_bits.iter() {
             a.store(0, Ordering::Relaxed);
+        }
+        for a in self.live_detector_bits.iter() {
+            a.store((LEVEL_FLOOR_DB as f32).to_bits(), Ordering::Relaxed);
         }
     }
 
@@ -671,7 +691,7 @@ impl EqPlugin {
         num_channels: usize,
         samples: usize,
     ) -> ProcessStatus {
-        self.clear_live_reductions();
+        self.clear_live_meters();
         if analyzer_on {
             capture_stereo(channels, num_channels, samples, &self.analyzer.output);
         }
@@ -770,6 +790,7 @@ impl Plugin for EqPlugin {
                 self.sample_rate_bits.clone(),
                 self.latency_bits.clone(),
                 self.live_reduction_bits.clone(),
+                self.live_detector_bits.clone(),
                 self.analyzer.clone(),
                 self.audition.clone(),
             ),
@@ -1042,7 +1063,7 @@ impl Plugin for EqPlugin {
         if analyzer_on {
             capture_stereo(channels, num_channels, samples, &self.analyzer.output);
         }
-        self.publish_reductions(&run);
+        self.publish_live_meters(&run);
         ProcessStatus::Normal
     }
 }

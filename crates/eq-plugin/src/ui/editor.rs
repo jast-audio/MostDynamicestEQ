@@ -302,14 +302,16 @@ impl EqUi {
         ui.spacing_mut().button_padding.x *= 0.5;
         let setter = gui_context.param_setter();
         if let Some(target) = self.sidechain_eq_editor {
-            egui::ScrollArea::vertical()
-                .id_salt("sidechain_eq_editor_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    self.draw_sidechain_eq_editor(ui, target);
-                });
-            return;
+            if !target.hovering {
+                egui::ScrollArea::vertical()
+                    .id_salt("sidechain_eq_editor_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        self.draw_sidechain_eq_editor(ui, target);
+                    });
+                return;
+            }
         }
         let removed = self.draw_band_header(ui, &setter);
         if self.band_list_fixed {
@@ -786,19 +788,22 @@ impl EqUi {
         if sc_eq_supported(source) {
             let chain = b.sc_eq(section, source);
             ui.horizontal(|ui| {
-                if ui
-                    .button("Sidechain EQ...")
-                    .on_hover_text(
-                        "Edit the filters applied to this source before weighting and detection",
-                    )
-                    .clicked()
-                {
+                let mut set_sc_target = |hovering| {
                     *open_target = Some(SidechainEqTarget {
                         band: band_idx,
                         instance: slot,
                         section,
                         source,
+                        hovering,
                     });
+                };
+                let seq_button = ui.button("Sidechain EQ...").on_hover_text(
+                    "Edit the filters applied to this source before weighting and detection",
+                );
+                if seq_button.clicked() {
+                    set_sc_target(false);
+                } else if seq_button.hovered() {
+                    set_sc_target(true);
                 }
                 if !chain.is_empty() {
                     let bands = chain.len as usize;
@@ -1487,6 +1492,12 @@ impl EqUi {
                     60.0,
                 );
             });
+        }
+        // Remove hover preview if nobody is hovering right now
+        if let Some(target) = self.sidechain_eq_editor {
+            if open_target.is_none() && target.hovering {
+                self.sidechain_eq_editor = None;
+            }
         }
         if let Some(target) = open_target {
             self.sidechain_eq_editor = Some(target);

@@ -78,6 +78,7 @@ pub(super) struct SidechainEqTarget {
     pub instance: usize,
     pub section: ScSection,
     pub source: usize,
+    pub hovering: bool,
 }
 
 pub struct EqUi {

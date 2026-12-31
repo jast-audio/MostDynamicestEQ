@@ -17,6 +17,8 @@ use super::theme::{
 use super::widgets::{fill_between, set_f32};
 use super::{EqUi, SidechainEqTarget};
 use crate::params::{ChannelModeParam, PhaseModeParam, NUM_BANDS};
+use crate::ui::theme::{COL_ANALYZER_EXT, COL_ANALYZER_OUTPUT};
+use crate::SC_SRC_FULL;
 /// Fraction of the graph height (from the bottom) that acts as the HP/LP hot strip.
 const BOTTOM_STRIP: f32 = 0.2;
 /// Fraction of the graph width on each side that acts as the shelf zone.
@@ -348,19 +350,24 @@ fn draw_cursor_readout(painter: &egui::Painter, rect: Rect, pointer: Pos2, text:
 }
 
 impl EqUi {
+    fn sidechain_curve_color(&self, target: &SidechainEqTarget) -> egui::Color32 {
+        if target.source == SC_SRC_FULL {
+            COL_ANALYZER_OUTPUT
+        } else {
+            COL_ANALYZER_EXT
+        }
+    }
     /// Simplified graph for the sidechain EQ editor
     ///
     /// This renders the sidechain EQ in/out signal and a curve without handles
-    fn draw_sidechain_eq_graph(&mut self, ui: &mut egui::Ui, target: SidechainEqTarget) {
+    fn draw_sidechain_eq_graph(&mut self, painter: &egui::Painter, target: SidechainEqTarget) {
         let params = self.params.clone();
         let fs = self.sample_rate();
         let range = self.db_range;
-        let avail = ui.available_rect_before_wrap();
-        let (response, painter) = ui.allocate_painter(avail.size(), Sense::hover());
-        let rect = response.rect;
+        let (_, rect) = painter.clip_rect().split_top_bottom_at_fraction(0.5);
         let painter = painter.with_clip_rect(rect);
-        painter.rect_filled(rect, 0.0, COL_BG);
-        self.draw_grid(&painter, rect, range);
+        painter.rect_filled(rect, 0.0, with_alpha(egui::Color32::BLACK, 159));
+        self.draw_grid(&painter, rect, range, true);
         if self.analyzer_visible() {
             self.draw_analyzer(&painter, rect, fs);
         }
@@ -386,6 +393,7 @@ impl EqUi {
             }
             curves.push((idx, curve));
         }
+        let main_color = self.sidechain_curve_color(&target);
         let color = band_color(target.band);
         let draw_curve = |painter: &egui::Painter, curve: &[f32], stroke: Stroke| {
             let pts = curve_points(rect, range, curve);
@@ -411,7 +419,7 @@ impl EqUi {
             );
         }
         if chain.enabled {
-            draw_curve(&painter, &overall, Stroke::new(2.2, COL_OVERALL));
+            draw_curve(&painter, &overall, Stroke::new(2.2, main_color));
         }
         let label = if chain.is_empty() {
             "Sidechain EQ: no bands (raw source)".to_owned()
@@ -421,19 +429,15 @@ impl EqUi {
             format!("Sidechain EQ chain bypassed ({} bands)", chain.len)
         };
         painter.text(
-            Pos2::new(rect.left() + 6.0, rect.top() + 4.0),
+            Pos2::new(rect.left() + 24.0, rect.top() + 4.0),
             Align2::LEFT_TOP,
             label,
             FontId::proportional(11.0),
-            COL_TEXT,
+            Color32::WHITE,
         );
     }
 
     pub(super) fn draw_graph(&mut self, ui: &mut egui::Ui, gui_context: &GuiContext) {
-        if let Some(target) = self.sidechain_eq_editor {
-            self.draw_sidechain_eq_graph(ui, target);
-            return;
-        }
         let setter = gui_context.param_setter();
         let fs = self.sample_rate();
         let range = self.db_range;
@@ -446,8 +450,8 @@ impl EqUi {
         let phase_rect = phase_overlay_rect(rect, self.phase_view);
 
         painter.rect_filled(rect, 0.0, COL_BG);
-        self.draw_grid(&painter, rect, range);
-        if self.analyzer_visible() {
+        self.draw_grid(&painter, rect, range, false);
+        if self.analyzer_visible() && self.sidechain_eq_editor.is_none() {
             self.draw_analyzer(&painter, rect, fs);
         }
         if let Some(pr) = phase_rect {
@@ -904,10 +908,14 @@ impl EqUi {
                     .on_hover_text("Maximum display range for EQ graph")
             });
         self.db_range = new_range;
+
+        if let Some(target) = self.sidechain_eq_editor {
+            self.draw_sidechain_eq_graph(&painter, target);
+        }
     }
 
     /// Full-height magnitude graph grid: frequency and dB lines, with labels.
-    fn draw_grid(&self, painter: &egui::Painter, rect: Rect, range: f32) {
+    fn draw_grid(&self, painter: &egui::Painter, rect: Rect, range: f32, is_sidechain: bool) {
         let font = FontId::proportional(10.0);
         // Frequency lines and labels
         for &f in &[
@@ -963,7 +971,11 @@ impl EqUi {
                         format!("{db:+.1}")
                     },
                     font.clone(),
-                    COL_TEXT,
+                    if is_sidechain {
+                        self.sidechain_curve_color(self.sidechain_eq_editor.as_ref().unwrap())
+                    } else {
+                        COL_TEXT
+                    },
                 );
             }
             db += step;

@@ -109,6 +109,12 @@ impl SatSlots {
         })
     }
 
+    pub fn set_sample_rate(&mut self, sample_rate: f64) {
+        for s in self.pre.iter_mut().chain(self.post.iter_mut()) {
+            s.set_sample_rate(sample_rate);
+        }
+    }
+
     /// Reset both slots' processing state, keeping the remembered snapshot.
     pub fn reset_state(&mut self) {
         for s in self.pre.iter_mut().chain(self.post.iter_mut()) {
@@ -131,8 +137,10 @@ impl SatSlots {
     /// Reset a slot whose kind changed while it was active, then remember `sat`.
     pub fn sync_kind_changes(&mut self, sat: &SatBandSnap) {
         self.reset_meters();
-        let pre_changed = self.snap.pre.kind != sat.pre.kind && self.snap.pre.is_active();
-        let post_changed = self.snap.post.kind != sat.post.kind && self.snap.post.is_active();
+        let pre_changed =
+            !self.snap.pre.kind.same_algorithm(sat.pre.kind) && self.snap.pre.is_active();
+        let post_changed =
+            !self.snap.post.kind.same_algorithm(sat.post.kind) && self.snap.post.is_active();
         if pre_changed {
             for s in &mut self.pre {
                 s.reset();
@@ -520,9 +528,15 @@ pub struct LinearEngine {
 
 impl LinearEngine {
     pub fn new(sample_rate: f64) -> Self {
+        let sample_rate = sample_rate.max(1.0);
+        let mut states: [LinBandState; NUM_BANDS] =
+            std::array::from_fn(|_| LinBandState::default());
+        for state in &mut states {
+            state.sat.set_sample_rate(sample_rate);
+        }
         Self {
-            sample_rate: sample_rate.max(1.0),
-            states: std::array::from_fn(|_| LinBandState::default()),
+            sample_rate,
+            states,
             stages: Vec::new(),
             active_keys: Vec::with_capacity(NUM_BANDS),
             scratch_keys: Vec::with_capacity(NUM_BANDS),
@@ -581,6 +595,7 @@ impl LinearEngine {
         // Forced full rebuild on the next sync (units, kernels and saturators depend on it).
         for state in &mut self.states {
             state.clear();
+            state.sat.set_sample_rate(self.sample_rate);
         }
         self.active_keys.clear();
         self.stages.clear();

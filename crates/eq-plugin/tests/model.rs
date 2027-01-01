@@ -28,11 +28,21 @@ const DYNAMICS_IDS: [&str; 13] = [
     "dyn_amount",
     "dyn_offset",
 ];
-const SAT_IDS: [&str; 6] = [
+const SAT_IDS: [&str; 16] = [
     "sat_pre_drive",
+    "sat_pre_bias",
+    "sat_pre_fold",
+    "sat_pre_soften",
+    "sat_pre_hysteresis",
+    "sat_pre_memory",
     "sat_pre_mix",
     "sat_pre_trim",
     "sat_post_drive",
+    "sat_post_bias",
+    "sat_post_fold",
+    "sat_post_soften",
+    "sat_post_hysteresis",
+    "sat_post_memory",
     "sat_post_mix",
     "sat_post_trim",
 ];
@@ -41,7 +51,7 @@ const SAT_IDS: [&str; 6] = [
 fn param_map_lists_every_band_parameter_with_unique_ids() {
     let params = EqParams::default();
     let map = params.param_map();
-    // 1 global bypass + 24 bands × (3 filter + 4×13 dynamics + 6 saturation + 1 mix) host
+    // 1 global bypass + 24 bands × (3 filter + 4×13 dynamics + 16 saturation + 1 mix) host
     // parameters.
     assert_eq!(
         map.len(),

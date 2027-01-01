@@ -2,6 +2,16 @@ use core::f64::consts::PI;
 
 use eq_core::saturate::*;
 
+const TUBE: SaturationKind = SaturationKind::Tube { bias: 0.28 };
+const DIODE: SaturationKind = SaturationKind::DiodeFold {
+    fold: 0.6,
+    soften: 0.2,
+};
+const TAPE: SaturationKind = SaturationKind::Tape {
+    hysteresis: 0.45,
+    memory_ms: 0.1,
+};
+
 fn params(
     kind: SaturationKind,
     drive_db: f64,
@@ -170,12 +180,7 @@ fn low_frequency_gain_is_unchanged_by_oversampling() {
 fn all_saturation_algorithms_are_stable_and_distinct() {
     let fs = 48_000.0;
     let mut outputs = Vec::new();
-    for kind in [
-        SaturationKind::SoftClip,
-        SaturationKind::Tube,
-        SaturationKind::DiodeFold,
-        SaturationKind::Tape,
-    ] {
+    for kind in [SaturationKind::SoftClip, TUBE, DIODE, TAPE] {
         let mut sat = Saturator::new();
         let p = params(kind, 18.0, 1.0, 0.0, OversampleFactor::X2);
         let mut peak = 0.0f64;
@@ -212,7 +217,7 @@ fn all_saturation_algorithms_are_stable_and_distinct() {
 #[test]
 fn tube_dc_blocker_removes_offset() {
     let mut sat = Saturator::new();
-    let p = params(SaturationKind::Tube, 24.0, 1.0, 0.0, OversampleFactor::X1);
+    let p = params(TUBE, 24.0, 1.0, 0.0, OversampleFactor::X1);
     let mut last = 0.0;
     for _ in 0..20_000 {
         last = sat.process(0.0, &p);
@@ -223,12 +228,7 @@ fn tube_dc_blocker_removes_offset() {
 #[test]
 fn low_drive_normalization_keeps_small_signal_gain_near_unity() {
     let fs = 48_000.0;
-    for kind in [
-        SaturationKind::SoftClip,
-        SaturationKind::Tube,
-        SaturationKind::DiodeFold,
-        SaturationKind::Tape,
-    ] {
+    for kind in [SaturationKind::SoftClip, TUBE, DIODE, TAPE] {
         let p = params(kind, -24.0, 1.0, 0.0, OversampleFactor::X1);
         let mut sat = Saturator::new();
         let mut acc_out = 0.0;
@@ -252,12 +252,7 @@ fn low_drive_normalization_keeps_small_signal_gain_near_unity() {
 #[test]
 fn full_scale_normalization_boosts_quiet_signals_and_bounds_full_scale_peaks() {
     let fs = 48_000.0;
-    for kind in [
-        SaturationKind::SoftClip,
-        SaturationKind::Tube,
-        SaturationKind::DiodeFold,
-        SaturationKind::Tape,
-    ] {
+    for kind in [SaturationKind::SoftClip, TUBE, DIODE, TAPE] {
         let p = params(kind, 18.0, 1.0, 0.0, OversampleFactor::X1);
         let mut quiet = Saturator::new();
         let mut acc_out = 0.0;
@@ -290,6 +285,85 @@ fn full_scale_normalization_boosts_quiet_signals_and_bounds_full_scale_peaks() {
             "{kind:?}: full-scale peak {peak:.3} is not bounded near full scale"
         );
     }
+}
+
+#[test]
+fn tape_memory_time_is_independent_of_oversampling() {
+    let fs = 48_000.0;
+    let mut base = Saturator::new();
+    base.set_sample_rate(fs);
+    let p1 = params(
+        SaturationKind::Tape {
+            hysteresis: 0.45,
+            memory_ms: 0.5,
+        },
+        12.0,
+        1.0,
+        0.0,
+        OversampleFactor::X1,
+    );
+    let mut os = Saturator::new();
+    os.set_sample_rate(fs);
+    let p8 = SaturatorParams {
+        oversample: OversampleFactor::X8,
+        ..p1
+    };
+    // Low-frequency signal where the memory lag matters but the oversampling filters are transparent.
+    let n = 4000;
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    for i in 0..n {
+        let x = 0.3 * (2.0 * PI * 80.0 * i as f64 / fs).sin();
+        a.push(base.process(x, &p1));
+        b.push(os.process(x, &p8));
+    }
+    let mut worst = 0.0f64;
+    for i in 500..(n - OS_LATENCY) {
+        worst = worst.max((a[i] - b[i + OS_LATENCY]).abs());
+    }
+    assert!(
+        worst < 0.01,
+        "tape output drifted with oversampling factor: max diff {worst}"
+    );
+}
+
+#[test]
+fn tube_bias_adds_even_harmonics() {
+    fn second_harmonic_ratio(p: &SaturatorParams) -> f64 {
+        let fs = 48_000.0;
+        let mut sat = Saturator::new();
+        sat.set_sample_rate(fs);
+        let n = 4096;
+        let mut sin_acc = 0.0;
+        let mut cos_acc = 0.0;
+        for i in 0..(2 * n) {
+            let x = 0.3 * (2.0 * PI * 220.0 * i as f64 / fs).sin();
+            let y = sat.process(x, p);
+            if i >= n {
+                let phase = 2.0 * 2.0 * PI * 220.0 * i as f64 / fs;
+                sin_acc += y * phase.sin();
+                cos_acc += y * phase.cos();
+            }
+        }
+        (sin_acc * sin_acc + cos_acc * cos_acc).sqrt() / n as f64
+    }
+    let symmetric = params(
+        SaturationKind::Tube { bias: 0.0 },
+        6.0,
+        1.0,
+        0.0,
+        OversampleFactor::X4,
+    );
+    let biased = SaturatorParams {
+        kind: SaturationKind::Tube { bias: 0.65 },
+        ..symmetric
+    };
+    let h2_sym = second_harmonic_ratio(&symmetric);
+    let h2_biased = second_harmonic_ratio(&biased);
+    assert!(
+        h2_biased > 0.02 && h2_biased > h2_sym * 10.0,
+        "bias should add strong even harmonics: symmetric {h2_sym}, biased {h2_biased}"
+    );
 }
 
 #[test]

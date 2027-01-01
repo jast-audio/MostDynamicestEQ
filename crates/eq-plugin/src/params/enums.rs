@@ -3,7 +3,7 @@
 use eq_core::BandKind;
 use eq_core::dynamics::{BallisticsShape, DynamicsMode, Weighting};
 use eq_core::params::{KernelPreset, PhaseMode};
-use eq_core::saturate::{OversampleFactor, SaturationKind};
+use eq_core::saturate::OversampleFactor;
 use nice_plug::prelude::*;
 
 /// Generate the `to_core` conversion for a parameter enum whose variants match an `eq_core`
@@ -378,8 +378,6 @@ pub enum SaturationKindParam {
     Tape,
 }
 
-map_to_core!(SaturationKindParam => SaturationKind { Off, SoftClip, Tube, DiodeFold, Tape });
-
 impl SaturationKindParam {
     pub const ALL: [SaturationKindParam; 5] = [
         SaturationKindParam::Off,
@@ -398,7 +396,13 @@ impl SaturationKindParam {
     }
 
     pub fn label(self) -> &'static str {
-        self.to_core().label()
+        match self {
+            SaturationKindParam::Off => "Off",
+            SaturationKindParam::SoftClip => "Soft clip",
+            SaturationKindParam::Tube => "Tube (asymmetric)",
+            SaturationKindParam::DiodeFold => "Diode / fold",
+            SaturationKindParam::Tape => "Tape",
+        }
     }
 
     /// Compact button label for the editor; `label()` is the tooltip / full name.

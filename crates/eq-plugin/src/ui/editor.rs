@@ -541,6 +541,60 @@ impl EqUi {
             drive,
             sat_input_db + drive.value(),
         );
+        match kind_of {
+            SaturationKindParam::Tube => {
+                slider_row(
+                    ui,
+                    "Bias",
+                    "",
+                    Precision::General,
+                    "Tube bias: lower values sound cleaner and more symmetrical; higher values add warm, thick even harmonics",
+                    setter,
+                    b.sat_bias(pre),
+                );
+            }
+            SaturationKindParam::DiodeFold => {
+                slider_row(
+                    ui,
+                    "Fold",
+                    " %",
+                    Precision::General,
+                    "From smooth, creamy diode clipping at 0 % to bright, metallic wavefolded tones at 100 %",
+                    setter,
+                    b.sat_fold(pre),
+                );
+                slider_row(
+                    ui,
+                    "Soften",
+                    " %",
+                    Precision::General,
+                    "Higher values take the edge off the fold for a rounder, less harsh tone",
+                    setter,
+                    b.sat_soften(pre),
+                );
+            }
+            SaturationKindParam::Tape => {
+                slider_row(
+                    ui,
+                    "Hysteresis",
+                    " %",
+                    Precision::General,
+                    "Higher values add low-end weight and softer, more tape-like compression; lower values stay tighter and cleaner",
+                    setter,
+                    b.sat_hysteresis(pre),
+                );
+                slider_row(
+                    ui,
+                    "Memory time",
+                    " ms",
+                    Precision::General,
+                    "Longer memory times give a slower, thicker low end; shorter times keep the tape response tight and quick",
+                    setter,
+                    b.sat_memory(pre),
+                );
+            }
+            SaturationKindParam::Off | SaturationKindParam::SoftClip => {}
+        }
         slider_row(
             ui,
             "Mix",

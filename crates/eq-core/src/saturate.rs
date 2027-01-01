@@ -92,51 +92,60 @@ impl OversampleFactor {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SaturationKind {
     Off,
     SoftClip,
-    Tube,
-    DiodeFold,
-    Tape,
+    Tube { bias: f64 },
+    DiodeFold { fold: f64, soften: f64 },
+    Tape { hysteresis: f64, memory_ms: f64 },
 }
 
 impl SaturationKind {
-    pub const ALL: [SaturationKind; 5] = [
-        SaturationKind::Off,
-        SaturationKind::SoftClip,
-        SaturationKind::Tube,
-        SaturationKind::DiodeFold,
-        SaturationKind::Tape,
-    ];
-
     pub fn label(self) -> &'static str {
         match self {
             SaturationKind::Off => "Off",
             SaturationKind::SoftClip => "Soft clip",
-            SaturationKind::Tube => "Tube (asymmetric)",
-            SaturationKind::DiodeFold => "Diode / fold",
-            SaturationKind::Tape => "Tape",
+            SaturationKind::Tube { .. } => "Tube (asymmetric)",
+            SaturationKind::DiodeFold { .. } => "Diode / fold",
+            SaturationKind::Tape { .. } => "Tape",
         }
+    }
+
+    /// Whether two kinds select the same algorithm, ignoring their shape parameters.
+    pub fn same_algorithm(self, other: Self) -> bool {
+        core::mem::discriminant(&self) == core::mem::discriminant(&other)
     }
 }
 
-const TUBE_BIAS: f64 = 0.28;
 const TUBE_SCALE: f64 = 1.15;
+const TUBE_DC_CUTOFF_HZ: f64 = 7.0;
 const DIODE_SCALE: f64 = 0.85;
 const DIODE_BIAS: f64 = 0.12;
 const TAPE_SCALE: f64 = 1.15;
-const TAPE_MEM_GAIN: f64 = 0.45;
-const TAPE_MEM_COEFF: f64 = 0.35;
+
+/// Base curve of the diode/fold algorithm before the outer asymmetric conduction stage.
+fn diode_base(v: f64, fold: f64, soften: f64) -> f64 {
+    let u = v * DIODE_SCALE;
+    let soft = u.tanh();
+    let sine = u.sin();
+    let folded = sine + soften * (soft - sine);
+    soft + fold * (folded - soft)
+}
+
+fn diode_curve(v: f64, fold: f64, soften: f64) -> f64 {
+    let base = diode_base(v, fold, soften);
+    0.5 * (base + (base + DIODE_BIAS).tanh() - DIODE_BIAS.tanh())
+}
 
 /// Small-signal gain of each nonlinearity at zero input.
 fn small_signal_slope(kind: SaturationKind) -> f64 {
     let sech2 = |x: f64| 1.0 - x.tanh().powi(2);
     match kind {
         SaturationKind::Off | SaturationKind::SoftClip => 1.0,
-        SaturationKind::Tube => TUBE_SCALE * sech2(TUBE_BIAS),
-        SaturationKind::DiodeFold => 0.5 * DIODE_SCALE * (1.0 + sech2(DIODE_BIAS)),
-        SaturationKind::Tape => TAPE_SCALE * (1.0 + TAPE_MEM_GAIN),
+        SaturationKind::Tube { bias } => TUBE_SCALE * sech2(bias.max(0.0)),
+        SaturationKind::DiodeFold { .. } => 0.5 * DIODE_SCALE * (1.0 + sech2(DIODE_BIAS)),
+        SaturationKind::Tape { hysteresis, .. } => TAPE_SCALE * (1.0 + hysteresis.clamp(0.0, 1.0)),
     }
 }
 
@@ -144,20 +153,29 @@ fn small_signal_slope(kind: SaturationKind) -> f64 {
 fn full_scale_output(kind: SaturationKind, drive: f64) -> f64 {
     match kind {
         SaturationKind::Off | SaturationKind::SoftClip => drive.tanh(),
-        SaturationKind::Tube => {
-            let curve = |v: f64| (v * TUBE_SCALE + TUBE_BIAS).tanh() - TUBE_BIAS.tanh();
+        SaturationKind::Tube { bias } => {
+            let bias = bias.max(0.0);
+            let curve = |v: f64| (v * TUBE_SCALE + bias).tanh() - bias.tanh();
             curve(drive).abs().max(curve(-drive).abs())
         }
-        SaturationKind::DiodeFold => {
-            // The fold is periodic, so use the largest fold reached over the driven range
-            // instead of evaluating at a single point that could sit on a zero crossing.
-            let folded = (drive * DIODE_SCALE).min(std::f64::consts::FRAC_PI_2).sin();
-            let curve = |v: f64| 0.5 * (v + (v + DIODE_BIAS).tanh() - DIODE_BIAS.tanh());
-            curve(folded).abs().max(curve(-folded).abs())
+        SaturationKind::DiodeFold { fold, soften } => {
+            let fold = fold.clamp(0.0, 1.0);
+            let soften = soften.clamp(0.0, 1.0);
+            // The fold is periodic and may contain many folds at high drive, so scan the driven
+            // range instead of evaluating a single point that could sit on a zero crossing.
+            const STEPS: usize = 512;
+            let mut peak = 0.0f64;
+            for i in 0..=STEPS {
+                let v = -drive + 2.0 * drive * i as f64 / STEPS as f64;
+                peak = peak.max(diode_curve(v, fold, soften).abs());
+            }
+            peak
         }
         // Tape's memory makes its small-signal gain frequency-dependent; use the static
         // low-frequency curve where the memory follows the driven signal.
-        SaturationKind::Tape => (drive * TAPE_SCALE * (1.0 + TAPE_MEM_GAIN)).tanh(),
+        SaturationKind::Tape { hysteresis, .. } => {
+            (drive * TAPE_SCALE * (1.0 + hysteresis.clamp(0.0, 1.0))).tanh()
+        }
     }
 }
 
@@ -406,6 +424,9 @@ struct SaturatorInner {
     wet_gain: f64,
     out_gain: f64,
     mix: f64,
+    sample_rate: f64,
+    tube_dc_coeff: f64,
+    tape_coeff: f64,
 }
 
 /// Per-channel saturator state. The linear drive / trim / mix gains are derived from
@@ -440,6 +461,9 @@ impl Saturator {
                 wet_gain: 1.0,
                 out_gain: 1.0,
                 mix: 1.0,
+                sample_rate: 48_000.0,
+                tube_dc_coeff: 0.999,
+                tape_coeff: 0.35,
             }),
             dc_x1: 0.0,
             dc_y1: 0.0,
@@ -466,7 +490,28 @@ impl Saturator {
         };
         inner.out_gain = 10f64.powf(p.output_db / 20.0);
         inner.mix = p.mix.clamp(0.0, 1.0);
+        // Time-based coefficients are computed at the nonlinearity's real processing rate so
+        // the same setting has the same time behaviour at every sample rate and oversample
+        // factor.
+        let fs = inner.sample_rate.max(1.0);
+        let factor = p.oversample.factor().clamp(1, MAX_FACTOR) as f64;
+        let fs_eff = fs * factor;
+        inner.tube_dc_coeff = (-2.0 * PI * TUBE_DC_CUTOFF_HZ / fs_eff).exp();
+        let memory_ms = match p.kind {
+            SaturationKind::Tape { memory_ms, .. } => memory_ms.max(0.001),
+            _ => 1.0,
+        };
+        inner.tape_coeff = 1.0 - (-1.0 / (fs_eff * memory_ms / 1000.0)).exp();
         inner.prepared = Some(*p);
+    }
+
+    /// Set the base-rate sample rate used by time-based saturation parameters.
+    pub fn set_sample_rate(&mut self, sample_rate: f64) {
+        let sample_rate = sample_rate.max(1.0);
+        if sample_rate != self.inner.sample_rate {
+            self.inner.sample_rate = sample_rate;
+            self.inner.prepared = None;
+        }
     }
 
     pub fn reset(&mut self) {
@@ -479,28 +524,29 @@ impl Saturator {
 
     #[inline]
     fn nonlinear(&mut self, kind: SaturationKind, v: f64) -> f64 {
+        let tube_dc_coeff = self.inner.tube_dc_coeff;
+        let tape_coeff = self.inner.tape_coeff;
         match kind {
             SaturationKind::Off => v,
             SaturationKind::SoftClip => v.tanh(),
-            SaturationKind::Tube => {
+            SaturationKind::Tube { bias } => {
                 // Asymmetric softness + DC blocker (keeps the asymmetric offset out of the mix).
-                let y = (v * TUBE_SCALE + TUBE_BIAS).tanh() - TUBE_BIAS.tanh();
-                let out = y - self.dc_x1 + 0.999 * self.dc_y1;
+                let bias = bias.max(0.0);
+                let y = (v * TUBE_SCALE + bias).tanh() - bias.tanh();
+                let out = y - self.dc_x1 + tube_dc_coeff * self.dc_y1;
                 self.dc_x1 = y;
                 self.dc_y1 = out;
                 out
             }
-            SaturationKind::DiodeFold => {
-                // Smooth diode-like conduction that folds over smoothly past full scale.
-                let folded = (v * DIODE_SCALE).sin();
-                // Slight asymmetry biases toward the positive half like a diode.
-                0.5 * (folded + (folded + DIODE_BIAS).tanh() - DIODE_BIAS.tanh())
+            SaturationKind::DiodeFold { fold, soften } => {
+                diode_curve(v, fold.clamp(0.0, 1.0), soften.clamp(0.0, 1.0))
             }
-            SaturationKind::Tape => {
+            SaturationKind::Tape { hysteresis, .. } => {
                 // Hysteresis-ish magnetic memory before the soft clip.
+                let hysteresis = hysteresis.clamp(0.0, 1.0);
                 let driven = v * TAPE_SCALE;
-                let y = (self.tape_mem + TAPE_MEM_GAIN * driven).tanh();
-                self.tape_mem += TAPE_MEM_COEFF * (driven - self.tape_mem);
+                let y = (self.tape_mem + hysteresis * driven).tanh();
+                self.tape_mem += tape_coeff * (driven - self.tape_mem);
                 y
             }
         }

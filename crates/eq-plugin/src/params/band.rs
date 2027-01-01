@@ -3,7 +3,7 @@
 use eq_core::params::{
     F_MAX, F_MIN, GAIN_MAX_DB, ORDER_MAX, ORDER_MIN, Q_MAX, Q_MIN, SLOPE_STEP_DB_OCT,
 };
-use eq_core::saturate::SaturatorParams;
+use eq_core::saturate::{SaturationKind, SaturatorParams};
 use eq_core::{BandParams as CoreBandParams, NEUTRAL_Q};
 use nice_plug::prelude::*;
 
@@ -71,12 +71,32 @@ pub struct BandParamSet {
     // --- Saturation (pre-filter and post-filter slots) ------------------------------------
     #[id = "sat_pre_drive"]
     pub sat_pre_drive: FloatParam,
+    #[id = "sat_pre_bias"]
+    pub sat_pre_bias: FloatParam,
+    #[id = "sat_pre_fold"]
+    pub sat_pre_fold: FloatParam,
+    #[id = "sat_pre_soften"]
+    pub sat_pre_soften: FloatParam,
+    #[id = "sat_pre_hysteresis"]
+    pub sat_pre_hysteresis: FloatParam,
+    #[id = "sat_pre_memory"]
+    pub sat_pre_memory: FloatParam,
     #[id = "sat_pre_mix"]
     pub sat_pre_mix: FloatParam,
     #[id = "sat_pre_trim"]
     pub sat_pre_trim: FloatParam,
     #[id = "sat_post_drive"]
     pub sat_post_drive: FloatParam,
+    #[id = "sat_post_bias"]
+    pub sat_post_bias: FloatParam,
+    #[id = "sat_post_fold"]
+    pub sat_post_fold: FloatParam,
+    #[id = "sat_post_soften"]
+    pub sat_post_soften: FloatParam,
+    #[id = "sat_post_hysteresis"]
+    pub sat_post_hysteresis: FloatParam,
+    #[id = "sat_post_memory"]
+    pub sat_post_memory: FloatParam,
     #[id = "sat_post_mix"]
     pub sat_post_mix: FloatParam,
     #[id = "sat_post_trim"]
@@ -153,6 +173,52 @@ impl BandParamSet {
             )
             .with_unit(" dB")
             .with_step_size(0.01),
+            sat_pre_bias: FloatParam::new(
+                name("Pre bias"),
+                0.28,
+                FloatRange::Linear {
+                    min: 0.0,
+                    max: 0.75,
+                },
+            )
+            .with_step_size(0.001),
+            sat_pre_fold: FloatParam::new(
+                name("Pre fold"),
+                60.0,
+                FloatRange::Linear {
+                    min: 0.0,
+                    max: 100.0,
+                },
+            )
+            .with_step_size(0.1),
+            sat_pre_soften: FloatParam::new(
+                name("Pre soften"),
+                20.0,
+                FloatRange::Linear {
+                    min: 0.0,
+                    max: 100.0,
+                },
+            )
+            .with_step_size(0.1),
+            sat_pre_hysteresis: FloatParam::new(
+                name("Pre hysteresis"),
+                45.0,
+                FloatRange::Linear {
+                    min: 0.0,
+                    max: 100.0,
+                },
+            )
+            .with_step_size(0.1),
+            sat_pre_memory: FloatParam::new(
+                name("Pre memory time"),
+                0.1,
+                FloatRange::Skewed {
+                    min: 0.01,
+                    max: 5.0,
+                    factor: FloatRange::skew_factor(-2.0),
+                },
+            )
+            .with_step_size(0.001),
             sat_pre_mix: FloatParam::new(
                 name("Pre mix"),
                 100.0,
@@ -182,6 +248,52 @@ impl BandParamSet {
             )
             .with_unit(" dB")
             .with_step_size(0.01),
+            sat_post_bias: FloatParam::new(
+                name("Post bias"),
+                0.28,
+                FloatRange::Linear {
+                    min: 0.0,
+                    max: 0.75,
+                },
+            )
+            .with_step_size(0.001),
+            sat_post_fold: FloatParam::new(
+                name("Post fold"),
+                60.0,
+                FloatRange::Linear {
+                    min: 0.0,
+                    max: 100.0,
+                },
+            )
+            .with_step_size(0.1),
+            sat_post_soften: FloatParam::new(
+                name("Post soften"),
+                20.0,
+                FloatRange::Linear {
+                    min: 0.0,
+                    max: 100.0,
+                },
+            )
+            .with_step_size(0.1),
+            sat_post_hysteresis: FloatParam::new(
+                name("Post hysteresis"),
+                45.0,
+                FloatRange::Linear {
+                    min: 0.0,
+                    max: 100.0,
+                },
+            )
+            .with_step_size(0.1),
+            sat_post_memory: FloatParam::new(
+                name("Post memory time"),
+                0.1,
+                FloatRange::Skewed {
+                    min: 0.01,
+                    max: 5.0,
+                    factor: FloatRange::skew_factor(-2.0),
+                },
+            )
+            .with_step_size(0.001),
             sat_post_mix: FloatParam::new(
                 name("Post mix"),
                 100.0,
@@ -310,6 +422,46 @@ impl BandParamSet {
         }
     }
 
+    pub fn sat_bias(&self, pre: bool) -> &FloatParam {
+        if pre {
+            &self.sat_pre_bias
+        } else {
+            &self.sat_post_bias
+        }
+    }
+
+    pub fn sat_fold(&self, pre: bool) -> &FloatParam {
+        if pre {
+            &self.sat_pre_fold
+        } else {
+            &self.sat_post_fold
+        }
+    }
+
+    pub fn sat_soften(&self, pre: bool) -> &FloatParam {
+        if pre {
+            &self.sat_pre_soften
+        } else {
+            &self.sat_post_soften
+        }
+    }
+
+    pub fn sat_hysteresis(&self, pre: bool) -> &FloatParam {
+        if pre {
+            &self.sat_pre_hysteresis
+        } else {
+            &self.sat_post_hysteresis
+        }
+    }
+
+    pub fn sat_memory(&self, pre: bool) -> &FloatParam {
+        if pre {
+            &self.sat_pre_memory
+        } else {
+            &self.sat_post_memory
+        }
+    }
+
     pub fn sat_mix(&self, pre: bool) -> &FloatParam {
         if pre {
             &self.sat_pre_mix
@@ -367,41 +519,37 @@ impl BandParamSet {
         self.used_state.set(used);
     }
 
-    /// Effective saturation parameters of one slot from its plain values.
-    fn sat_params_from(
-        kind: SaturationKindParam,
-        drive: f32,
-        mix: f32,
-        trim: f32,
-        os: OversampleParam,
-    ) -> SaturatorParams {
+    fn sat_params(&self, pre: bool) -> SaturatorParams {
+        let kind = match self.sat_kind(pre) {
+            SaturationKindParam::Off => SaturationKind::Off,
+            SaturationKindParam::SoftClip => SaturationKind::SoftClip,
+            SaturationKindParam::Tube => SaturationKind::Tube {
+                bias: self.sat_bias(pre).value().clamp(0.0, 0.75) as f64,
+            },
+            SaturationKindParam::DiodeFold => SaturationKind::DiodeFold {
+                fold: (self.sat_fold(pre).value().clamp(0.0, 100.0) / 100.0) as f64,
+                soften: (self.sat_soften(pre).value().clamp(0.0, 100.0) / 100.0) as f64,
+            },
+            SaturationKindParam::Tape => SaturationKind::Tape {
+                hysteresis: (self.sat_hysteresis(pre).value().clamp(0.0, 100.0) / 100.0) as f64,
+                memory_ms: self.sat_memory(pre).value().max(0.001) as f64,
+            },
+        };
         SaturatorParams {
-            kind: kind.to_core(),
-            drive_db: drive as f64,
-            mix: (mix.clamp(0.0, 100.0) / 100.0) as f64,
-            output_db: trim as f64,
-            oversample: os.to_core(),
+            kind,
+            drive_db: self.sat_drive(pre).value() as f64,
+            mix: (self.sat_mix(pre).value().clamp(0.0, 100.0) / 100.0) as f64,
+            output_db: self.sat_trim(pre).value() as f64,
+            oversample: self.sat_os(pre).to_core(),
         }
     }
 
     pub fn pre_sat(&self) -> SaturatorParams {
-        Self::sat_params_from(
-            self.sat_pre_type(),
-            self.sat_pre_drive.value(),
-            self.sat_pre_mix.value(),
-            self.sat_pre_trim.value(),
-            self.sat_pre_os(),
-        )
+        self.sat_params(true)
     }
 
     pub fn post_sat(&self) -> SaturatorParams {
-        Self::sat_params_from(
-            self.sat_post_type(),
-            self.sat_post_drive.value(),
-            self.sat_post_mix.value(),
-            self.sat_post_trim.value(),
-            self.sat_post_os(),
-        )
+        self.sat_params(false)
     }
 
     /// Current filter values mapped into the DSP core. Clamping (including the tilt gain limit)

@@ -837,6 +837,9 @@ impl Plugin for EqPlugin {
         self.sample_rate_bits
             .store(buffer_config.sample_rate.to_bits(), Ordering::Relaxed);
         self.linear.set_sample_rate(self.sample_rate);
+        for band in &mut self.bands {
+            band.sat.set_sample_rate(self.sample_rate);
+        }
         self.reset_bands();
         self.delta_delay.clear();
         self.audition_delay.clear();

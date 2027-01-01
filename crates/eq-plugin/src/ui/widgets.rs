@@ -1189,7 +1189,10 @@ pub(super) fn reset_band(setter: &ParamSetter, b: &BandParamSet, index: usize) {
         bool [];
         f32 [
             freq, gain, q, mix,
-            sat_pre_drive, sat_pre_mix, sat_pre_trim, sat_post_drive, sat_post_mix, sat_post_trim,
+            sat_pre_drive, sat_pre_bias, sat_pre_fold, sat_pre_soften, sat_pre_hysteresis,
+            sat_pre_memory, sat_pre_mix, sat_pre_trim,
+            sat_post_drive, sat_post_bias, sat_post_fold, sat_post_soften, sat_post_hysteresis,
+            sat_post_memory, sat_post_mix, sat_post_trim,
         ];
         enum []
     );
@@ -1303,9 +1306,19 @@ mod tests {
             q,
             mix,
             sat_pre_drive,
+            sat_pre_bias,
+            sat_pre_fold,
+            sat_pre_soften,
+            sat_pre_hysteresis,
+            sat_pre_memory,
             sat_pre_mix,
             sat_pre_trim,
             sat_post_drive,
+            sat_post_bias,
+            sat_post_fold,
+            sat_post_soften,
+            sat_post_hysteresis,
+            sat_post_memory,
             sat_post_mix,
             sat_post_trim,
         );
@@ -1346,7 +1359,7 @@ mod tests {
         }
         assert_eq!(
             ctx.writes.lock().unwrap().len(),
-            10 + MAX_DYN_INSTANCES * 13,
+            20 + MAX_DYN_INSTANCES * 13,
             "every host parameter must be written"
         );
         for instance in &b.dynamics {
